@@ -2589,6 +2589,7 @@ export function getItemCategoriesAnalytics(
     .all(activeBatch.id) as Array<{ sector_name: string; rep_code: string; supervisor_name: string }>;
   const branchSupRepsMap = new Map<string, Set<string>>();
   const branchSupDisplayMap = new Map<string, Map<string, string>>();
+  const branchSupByRepMap = new Map<string, string>();
   for (const b of branchRows) {
     const sec = canonicalizeSectorName(b.sector_name);
     const supClean = b.supervisor_name.trim();
@@ -2604,6 +2605,9 @@ export function getItemCategoriesAnalytics(
         const set = branchSupRepsMap.get(k) ?? new Set<string>();
         set.add(repKey);
         branchSupRepsMap.set(k, set);
+        if (!branchSupByRepMap.has(`${sec}::${repKey}`)) {
+          branchSupByRepMap.set(`${sec}::${repKey}`, supClean);
+        }
       }
     }
   }
@@ -2709,7 +2713,9 @@ export function getItemCategoriesAnalytics(
 
   const sectorCatAgg = new Map<string, SalesTaxBucket>();
   const sectorChainsCatAgg = new Map<string, SalesTaxBucket>();
+  const sectorActiveCats = new Map<string, Map<string, string>>();
   const repCatAgg = new Map<string, SalesTaxBucket>();
+  const unlinkedRepCatAgg = new Map<string, SalesTaxBucket>();
   const supCatAgg = new Map<string, SalesTaxBucket>();
   const deptCatAgg = new Map<string, SalesTaxBucket>();
   const chainCatAgg = new Map<string, SalesTaxBucket>();
@@ -2726,6 +2732,13 @@ export function getItemCategoriesAnalytics(
     const normCat = normalizeCategoryText(cleanCat) || UNCLASSIFIED_CAT_NORM;
 
     addBucket(sectorCatAgg, `${sec}::${normCat}`, r.sales, r.tax);
+    if (r.sales !== 0 || r.tax !== 0) {
+      const secActiveMap = sectorActiveCats.get(sec) ?? new Map<string, string>();
+      if (!secActiveMap.has(normCat)) {
+        secActiveMap.set(normCat, cleanCat);
+      }
+      sectorActiveCats.set(sec, secActiveMap);
+    }
 
     // Unified `تصنيف السلاسل` aggregation per sector (used by `مدير ادارة`)
     const rawChainsCat = itemDef ? itemDef.chains_category.trim() : '';
@@ -2747,6 +2760,8 @@ export function getItemCategoriesAnalytics(
         });
       }
       activeRepsBySector.set(sec, secReps);
+    } else if (r.sales !== 0 || r.tax !== 0) {
+      addBucket(unlinkedRepCatAgg, `${sec}::${normCat}`, r.sales, r.tax);
     }
 
     if (normCat === UNCLASSIFIED_CAT_NORM) {
@@ -2760,7 +2775,11 @@ export function getItemCategoriesAnalytics(
     const chainDef =
       (normPayer ? chainByExact.get(normPayer) ?? chainByTrimmed.get(stripLeadingZeros(normPayer)) : undefined) ??
       (r.chain_name ? chainByNormName.get(normalizeArabic(r.chain_name)) : undefined);
-    const supNorm = normalizeArabic(chainDef?.supervisor_name || repDef?.supervisor_name || '');
+    const resolvedSupName =
+      (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '') ||
+      (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد' ? repDef.supervisor_name : '') ||
+      (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '');
+    const supNorm = normalizeArabic(resolvedSupName);
     if (supNorm) {
       addBucket(supCatAgg, `${sec}::${supNorm}::${normCat}`, r.sales, r.tax);
     }
@@ -2915,6 +2934,38 @@ export function getItemCategoriesAnalytics(
         }
       }
     }
+
+    // Capture any active sales in `sec` that had an empty/missing `rep_code` so rep totals match exact sector totals
+    const secActiveCatsMap = sectorActiveCats.get(sec);
+    if (secActiveCatsMap) {
+      for (const [normCat, activeDisplayCat] of secActiveCatsMap.entries()) {
+        const unlinkedBucket = unlinkedRepCatAgg.get(`${sec}::${normCat}`);
+        if (!unlinkedBucket || (Math.abs(unlinkedBucket.sales) <= 0.005 && Math.abs(unlinkedBucket.tax) <= 0.005)) {
+          continue;
+        }
+        const displayCat = secCatsMap.get(normCat) ?? activeDisplayCat ?? 'غير مصنف';
+        const sales = Number(unlinkedBucket.sales.toFixed(2));
+        const tax = Number(unlinkedBucket.tax.toFixed(2));
+        const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, 'فواتير بدون كود مندوب', displayCat);
+        const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+        allMatrixRows.push({
+          targetKey,
+          sectorName: sec,
+          managedSectors: [sec],
+          isDepartmentManager: false,
+          roleTier: 'rep',
+          jobTitle: repJobLabel,
+          employeeCode: 'غير محدد',
+          employeeName: 'فواتير بدون كود مندوب',
+          categoryName: displayCat,
+          normCat,
+          sales,
+          tax,
+          target,
+          isAutoTarget: false,
+        });
+      }
+    }
   }
 
   // 6B. Sector-scoped Supervisors (`مشرف قطاع` / `مشرف مبيعات`) & Sector Managers (`مدير قطاع` / `قائد قطاع الجيش`)
@@ -2973,19 +3024,24 @@ export function getItemCategoriesAnalytics(
   };
 
   // Register non-rep, non-dept-manager roster entries from `category_targets` WITH their assigned categories
+  const secSupervisorJobLabel = new Map<string, string>();
   for (const ct of resolvedRoster) {
     if (ct.isDepartmentManager || isSalesRepJobTitle(ct.jobTitle)) continue;
     if (!ct.sectorName || !authSectorSet.has(ct.sectorName)) continue;
     const tier: 'sec_mgr' | 'sup' = isSupervisorJobTitle(ct.jobTitle) ? 'sup' : 'sec_mgr';
+    if (tier === 'sup' && !secSupervisorJobLabel.has(ct.sectorName)) {
+      secSupervisorJobLabel.set(ct.sectorName, ct.jobTitle.trim());
+    }
     registerSectorStaff(ct.sectorName, tier, ct.jobTitle, ct.employeeCode, ct.employeeName, ct.categoryName);
   }
 
   // Supplement supervisors from `departments_chains`, and if a sector still lacks supervisors, fall back to `branches`/`sales_reps`
   for (const sec of authorizedSectors) {
+    const supJobTitle = secSupervisorJobLabel.get(sec) || 'مشرف قطاع';
     const chainSups = chainSupervisorsBySector.get(sec);
     if (chainSups) {
       for (const displaySup of chainSups.values()) {
-        registerSectorStaff(sec, 'sup', 'مشرف قطاع', '', displaySup);
+        registerSectorStaff(sec, 'sup', supJobTitle, '', displaySup);
       }
     }
     const hasSupForSec = Array.from(sectorStaffMap.values()).some(
@@ -2995,13 +3051,13 @@ export function getItemCategoriesAnalytics(
       const brSups = branchSupDisplayMap.get(sec);
       if (brSups) {
         for (const displaySup of brSups.values()) {
-          registerSectorStaff(sec, 'sup', 'مشرف قطاع', '', displaySup);
+          registerSectorStaff(sec, 'sup', supJobTitle, '', displaySup);
         }
       }
       const rSups = repSupDisplayMap.get(sec);
       if (rSups) {
         for (const displaySup of rSups.values()) {
-          registerSectorStaff(sec, 'sup', 'مشرف قطاع', '', displaySup);
+          registerSectorStaff(sec, 'sup', supJobTitle, '', displaySup);
         }
       }
     }
@@ -3009,6 +3065,8 @@ export function getItemCategoriesAnalytics(
 
   const staffRenderedCats = new Map<SectorStaffMember, Map<string, string>>();
   const tierCategoryAssigneeCount = new Map<string, number>();
+  const tierCategoryHasDeptChainAttr = new Map<string, boolean>();
+  const staffBySectorJob = new Map<string, { sectorName: string; roleTier: 'sec_mgr' | 'sup'; jobTitle: string; members: SectorStaffMember[] }>();
 
   for (const staff of sectorStaffMap.values()) {
     const catsToRender = staff.hasExplicitCategories
@@ -3016,20 +3074,45 @@ export function getItemCategoriesAnalytics(
       : sectorCategoriesMap.get(staff.sectorName) ?? new Map<string, string>();
     staffRenderedCats.set(staff, catsToRender);
 
-    const tierGroupKey = staff.roleTier === 'sup' ? 'SUP' : normalizeArabic(staff.jobTitle);
+    const normJob = normalizeArabic(staff.jobTitle);
+    const secJobKey = `${staff.sectorName}::${normJob}`;
+    let grp = staffBySectorJob.get(secJobKey);
+    if (!grp) {
+      grp = {
+        sectorName: staff.sectorName,
+        roleTier: staff.roleTier,
+        jobTitle: staff.jobTitle,
+        members: [],
+      };
+      staffBySectorJob.set(secJobKey, grp);
+    }
+    grp.members.push(staff);
+
+    const empNorm = normalizeArabic(staff.employeeName);
+    const hasDeptChainMatch =
+      staff.roleTier === 'sec_mgr' &&
+      ((departmentsBySector.get(staff.sectorName)?.has(empNorm) ?? false) ||
+        (chainsBySector.get(staff.sectorName)?.has(empNorm) ?? false));
+
     for (const normCat of catsToRender.keys()) {
-      const k = `${staff.sectorName}::${tierGroupKey}::${normCat}`;
+      const k = `${staff.sectorName}::${normJob}::${normCat}`;
       tierCategoryAssigneeCount.set(k, (tierCategoryAssigneeCount.get(k) ?? 0) + 1);
+      if (hasDeptChainMatch) {
+        tierCategoryHasDeptChainAttr.set(k, true);
+      }
     }
   }
+
+  const assignedFallbackCatKeys = new Set<string>();
 
   const lookupSectorStaffSalesTax = (staff: SectorStaffMember, normCat: string): SalesTaxBucket => {
     const sec = staff.sectorName;
     const empNorm = normalizeArabic(staff.employeeName);
-    const tierGroupKey = staff.roleTier === 'sup' ? 'SUP' : normalizeArabic(staff.jobTitle);
-    const assigneeCount = tierCategoryAssigneeCount.get(`${sec}::${tierGroupKey}::${normCat}`) ?? 0;
+    const normJob = normalizeArabic(staff.jobTitle);
+    const groupCatKey = `${sec}::${normJob}::${normCat}`;
+    const assigneeCount = tierCategoryAssigneeCount.get(groupCatKey) ?? 0;
 
-    // If ONLY ONE employee in this `(sector, jobTitle/tier)` owns `normCat`, they account for the full
+    // If ONLY ONE employee in this `(sector, jobTitle)` owns `normCat`, they account for the full
     // sector sales & tax of that category so sector totals stay identical across Rep / Supervisor / Manager.
     if (assigneeCount <= 1) {
       return sectorCatAgg.get(`${sec}::${normCat}`) ?? { sales: 0, tax: 0 };
@@ -3073,34 +3156,102 @@ export function getItemCategoriesAnalytics(
     if (chainsBySector.get(sec)?.has(empNorm)) {
       return chainCatAgg.get(`${sec}::${empNorm}::${normCat}`) ?? { sales: 0, tax: 0 };
     }
+    // If other managers in this `(sec, jobTitle, normCat)` use dept/chain matching, this manager doesn't match any dept/chain
+    if (tierCategoryHasDeptChainAttr.get(groupCatKey)) {
+      return { sales: 0, tax: 0 };
+    }
+    // Otherwise avoid double-counting sector total across multiple unattributed managers
+    if (assignedFallbackCatKeys.has(groupCatKey)) {
+      return { sales: 0, tax: 0 };
+    }
+    assignedFallbackCatKeys.add(groupCatKey);
     return sectorCatAgg.get(`${sec}::${normCat}`) ?? { sales: 0, tax: 0 };
   };
 
-  for (const staff of sectorStaffMap.values()) {
-    const catsToRender = staffRenderedCats.get(staff) ?? new Map<string, string>();
-    for (const [normCat, displayCat] of catsToRender.entries()) {
-      const st = lookupSectorStaffSalesTax(staff, normCat);
-      const sales = Number(st.sales.toFixed(2));
-      const tax = Number(st.tax.toFixed(2));
-      const targetKey = buildItemCategoryTargetKey(staff.sectorName, staff.jobTitle, staff.employeeName, displayCat);
-      const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+  for (const grp of staffBySectorJob.values()) {
+    const sec = grp.sectorName;
+    const renderedSumByCat = new Map<string, SalesTaxBucket>();
 
-      allMatrixRows.push({
-        targetKey,
-        sectorName: staff.sectorName,
-        managedSectors: [staff.sectorName],
-        isDepartmentManager: false,
-        roleTier: staff.roleTier,
-        jobTitle: staff.jobTitle,
-        employeeCode: staff.employeeCode,
-        employeeName: staff.employeeName,
-        categoryName: displayCat,
-        normCat,
-        sales,
-        tax,
-        target,
-        isAutoTarget: false,
-      });
+    for (const staff of grp.members) {
+      const catsToRender = staffRenderedCats.get(staff) ?? new Map<string, string>();
+      for (const [normCat, displayCat] of catsToRender.entries()) {
+        const st = lookupSectorStaffSalesTax(staff, normCat);
+        const sales = Number(st.sales.toFixed(2));
+        const tax = Number(st.tax.toFixed(2));
+        addBucket(renderedSumByCat, normCat, sales, tax);
+        const targetKey = buildItemCategoryTargetKey(staff.sectorName, staff.jobTitle, staff.employeeName, displayCat);
+        const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+
+        allMatrixRows.push({
+          targetKey,
+          sectorName: staff.sectorName,
+          managedSectors: [staff.sectorName],
+          isDepartmentManager: false,
+          roleTier: staff.roleTier,
+          jobTitle: staff.jobTitle,
+          employeeCode: staff.employeeCode,
+          employeeName: staff.employeeName,
+          categoryName: displayCat,
+          normCat,
+          sales,
+          tax,
+          target,
+          isAutoTarget: false,
+        });
+      }
+    }
+
+    // Reconcile any active sector categories (including `'غير مصنف'` or unattributed chain/supervisor sales)
+    // so total sales & tax for `(sec, jobTitle)` ALWAYS equal 100% of `sec` sector totals!
+    const secActiveMap = sectorActiveCats.get(sec);
+    if (secActiveMap && secActiveMap.size > 0) {
+      const nonExplicitMember = grp.members.find((m) => !m.hasExplicitCategories);
+      for (const [normCat, activeDisplayCat] of secActiveMap.entries()) {
+        const expected = sectorCatAgg.get(`${sec}::${normCat}`);
+        if (!expected) continue;
+        const isCoveredByGroup =
+          normCat === UNCLASSIFIED_CAT_NORM ||
+          renderedSumByCat.has(normCat) ||
+          grp.members.some((m) => !m.hasExplicitCategories);
+        if (!isCoveredByGroup) continue;
+        const rendered = renderedSumByCat.get(normCat) ?? { sales: 0, tax: 0 };
+        const diffSales = Number((expected.sales - rendered.sales).toFixed(2));
+        const diffTax = Number((expected.tax - rendered.tax).toFixed(2));
+        if (Math.abs(diffSales) <= 0.005 && Math.abs(diffTax) <= 0.005) continue;
+
+        const canonicalDisplay =
+          sectorCategoriesMap.get(sec)?.get(normCat) ??
+          activeDisplayCat ??
+          (normCat === UNCLASSIFIED_CAT_NORM ? 'غير مصنف' : normCat);
+
+        const targetOwner = rendered.sales === 0 && rendered.tax === 0 && nonExplicitMember ? nonExplicitMember : null;
+        const employeeCode = targetOwner ? targetOwner.employeeCode : '';
+        const employeeName = targetOwner
+          ? targetOwner.employeeName
+          : normCat === UNCLASSIFIED_CAT_NORM
+            ? 'فواتير غير مصنفة'
+            : 'غير مسند لموظف';
+        const jobTitleForRow = targetOwner ? targetOwner.jobTitle : grp.jobTitle;
+        const targetKey = buildItemCategoryTargetKey(sec, jobTitleForRow, employeeName, canonicalDisplay);
+        const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+
+        allMatrixRows.push({
+          targetKey,
+          sectorName: sec,
+          managedSectors: [sec],
+          isDepartmentManager: false,
+          roleTier: grp.roleTier,
+          jobTitle: jobTitleForRow,
+          employeeCode,
+          employeeName,
+          categoryName: canonicalDisplay,
+          normCat,
+          sales: diffSales,
+          tax: diffTax,
+          target,
+          isAutoTarget: false,
+        });
+      }
     }
   }
 

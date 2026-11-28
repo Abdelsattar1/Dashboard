@@ -8,17 +8,11 @@ import {
   Upload,
 } from 'lucide-react';
 import {
-  Bar,
-  BarChart,
-  CartesianGrid,
   Cell,
-  Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
   Tooltip,
-  XAxis,
-  YAxis,
 } from 'recharts';
 import type { DashboardSummaryResponse, SalesSource, UserProfile } from '../types/bi';
 import {
@@ -139,7 +133,6 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   const sectors = data?.sectors ?? [];
   const aggregations = data?.aggregations ?? [];
   const pieChartContainerRef = useRef<HTMLDivElement>(null);
-  const barChartContainerRef = useRef<HTMLDivElement>(null);
 
   const pieData = useMemo(() => {
     const positive = sectors.filter((s) => s.sales > 0);
@@ -150,18 +143,6 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
       sharePct: total > 0 ? Number(((s.sales / total) * 100).toFixed(1)) : 0,
       color: getSectorColor(s.sectorName, idx),
     }));
-  }, [sectors]);
-
-  const barData = useMemo(() => {
-    return [...sectors]
-      .sort((a, b) => b.target - a.target || b.sales - a.sales)
-      .map((s) => ({
-        sectorName: s.sectorName,
-        salesMillions: Number((s.sales / 1_000_000).toFixed(2)),
-        targetMillions: Number((s.target / 1_000_000).toFixed(2)),
-        rawSales: s.sales,
-        rawTarget: s.target,
-      }));
   }, [sectors]);
 
   const tableRows = useMemo<TableDisplayRow[]>(() => {
@@ -426,10 +407,8 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
         ]
       : [];
 
-    const [pieCapture, barCapture] = await Promise.all([
-      pieData.length > 0 ? captureChartSvgToPng(pieChartContainerRef.current, { scale: 3 }) : Promise.resolve(null),
-      barData.length > 0 ? captureChartSvgToPng(barChartContainerRef.current, { scale: 3 }) : Promise.resolve(null),
-    ]);
+    const pieCapture =
+      pieData.length > 0 ? await captureChartSvgToPng(pieChartContainerRef.current, { scale: 3 }) : null;
 
     const charts: PdfChartItem[] = [];
     if (pieCapture) {
@@ -444,19 +423,6 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           color: entry.color,
           valueText: `${entry.sharePct.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`,
         })),
-      });
-    }
-    if (barCapture) {
-      charts.push({
-        title: 'المبيعات مقابل الهدف',
-        subtitle: 'بالمليون EGP',
-        imageDataUrl: barCapture.dataUrl,
-        width: barCapture.width,
-        height: barCapture.height,
-        legend: [
-          { label: 'المبيعات', color: '#0F5A78' },
-          { label: 'الهدف', color: '#E06D2B' },
-        ],
       });
     }
 
@@ -692,7 +658,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
         </div>
       </div>
 
-      {/* Main Executive Section: Details by Sector Table (Right) + Pie Chart (Center) + Grouped Bar Chart (Left) */}
+      {/* Main Executive Section: Expanded Details by Sector Table (Right) + Sector Share Pie Chart (Left) */}
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -708,20 +674,20 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           />
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-[minmax(470px,1.45fr)_minmax(240px,0.85fr)_minmax(280px,1fr)] gap-4 items-stretch">
-          {/* Right: Sector Details Table */}
-          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col lg:col-span-2 xl:col-span-1">
-            <div className="overflow-x-auto flex-1">
-              <table className="w-full text-xs text-right border-collapse">
+        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_300px] 2xl:grid-cols-[minmax(0,1fr)_330px] gap-4 items-stretch">
+          {/* Right: Expanded Sector Details Table (No Horizontal Scroll) */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden flex flex-col min-w-0">
+            <div className="flex-1 w-full">
+              <table className="w-full text-[11px] sm:text-xs text-right border-collapse">
                 <thead className="bg-slate-100 border-b border-slate-200 text-slate-700 font-bold">
                   <tr>
-                    <th className="py-2.5 px-3 whitespace-nowrap">القطاع</th>
-                    <th className="py-2.5 px-2.5 whitespace-nowrap">إجمالي قيمة المبيعات</th>
-                    <th className="py-2.5 px-2.5 whitespace-nowrap">صافي قيمة المبيعات</th>
-                    <th className="py-2.5 px-2.5 whitespace-nowrap">الضريبة</th>
-                    <th className="py-2.5 px-2.5 whitespace-nowrap">الهدف</th>
-                    <th className="py-2.5 px-2.5 whitespace-nowrap">الفرق</th>
-                    <th className="py-2.5 px-3 whitespace-nowrap">نسبة التحقيق</th>
+                    <th className="py-2.5 px-2 sm:px-3 leading-snug">القطاع</th>
+                    <th className="py-2.5 px-1.5 sm:px-2.5 leading-snug">إجمالي قيمة المبيعات</th>
+                    <th className="py-2.5 px-1.5 sm:px-2.5 leading-snug">صافي قيمة المبيعات</th>
+                    <th className="py-2.5 px-1.5 sm:px-2.5 leading-snug">الضريبة</th>
+                    <th className="py-2.5 px-1.5 sm:px-2.5 leading-snug">الهدف</th>
+                    <th className="py-2.5 px-1.5 sm:px-2.5 leading-snug">الفرق</th>
+                    <th className="py-2.5 px-2 sm:px-3 leading-snug">نسبة التحقيق</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -740,25 +706,25 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
 
                     return (
                       <tr key={row.key} className={`${rowBg} transition-colors`}>
-                        <td className="py-2.5 px-3 whitespace-nowrap">{row.label}</td>
-                        <td className="py-2.5 px-2.5 font-num tabular-nums whitespace-nowrap" dir="ltr" title={formatEGP(row.sales)}>
+                        <td className="py-2.5 px-2 sm:px-3 break-words sm:whitespace-nowrap">{row.label}</td>
+                        <td className="py-2.5 px-1.5 sm:px-2.5 font-num tabular-nums whitespace-nowrap" dir="ltr" title={formatEGP(row.sales)}>
                           {formatNum(row.sales, 0)}
                         </td>
-                        <td className="py-2.5 px-2.5 font-num tabular-nums whitespace-nowrap text-teal-800" dir="ltr" title={formatEGP(row.netSales)}>
+                        <td className="py-2.5 px-1.5 sm:px-2.5 font-num tabular-nums whitespace-nowrap text-teal-800" dir="ltr" title={formatEGP(row.netSales)}>
                           {formatNum(row.netSales, 0)}
                         </td>
                         <td
-                          className="py-2.5 px-2.5 font-num tabular-nums whitespace-nowrap text-slate-700"
+                          className="py-2.5 px-1.5 sm:px-2.5 font-num tabular-nums whitespace-nowrap text-slate-700"
                           dir="ltr"
                           title={formatEGP(row.tax)}
                         >
                           {formatNum(row.tax, 0)}
                         </td>
-                        <td className="py-2.5 px-2.5 font-num tabular-nums whitespace-nowrap" dir="ltr" title={formatEGP(row.target)}>
+                        <td className="py-2.5 px-1.5 sm:px-2.5 font-num tabular-nums whitespace-nowrap" dir="ltr" title={formatEGP(row.target)}>
                           {formatNum(row.target, 0)}
                         </td>
                         <td
-                          className={`py-2.5 px-2.5 font-num tabular-nums whitespace-nowrap font-semibold ${
+                          className={`py-2.5 px-1.5 sm:px-2.5 font-num tabular-nums whitespace-nowrap font-semibold ${
                             varPositive ? 'text-emerald-700' : 'text-rose-700'
                           }`}
                           dir="ltr"
@@ -766,7 +732,7 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
                         >
                           {formatNum(row.variance, 0)}
                         </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap">
+                        <td className="py-2.5 px-2 sm:px-3 whitespace-nowrap">
                           <div className="inline-flex items-center gap-1 font-num tabular-nums">
                             {row.achievementPct !== null &&
                               (achPositive ? (
@@ -848,43 +814,6 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
                 </div>
               </>
             )}
-          </div>
-
-          {/* Left: Grouped Bar Chart — Sales vs Target (Millions) */}
-          <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-col justify-between">
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <h3 className="text-sm font-bold text-slate-900">المبيعات مقابل الهدف</h3>
-              <span className="text-[11px] text-slate-500">بالمليون EGP</span>
-            </div>
-
-            <div ref={barChartContainerRef} className="h-64 w-full" dir="ltr">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={barData} margin={{ top: 10, right: 8, left: -12, bottom: 26 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                  <XAxis
-                    dataKey="sectorName"
-                    interval={0}
-                    tick={{ fontSize: 10, fill: '#334155' }}
-                    angle={-15}
-                    textAnchor="end"
-                    height={46}
-                  />
-                  <YAxis tick={{ fontSize: 11, fill: '#64748B' }} />
-                  <Tooltip
-                    formatter={(value, name) => [`${Number(value ?? 0).toFixed(2)} مليون EGP`, String(name ?? '')]}
-                    contentStyle={{
-                      borderRadius: '8px',
-                      borderColor: '#E2E8F0',
-                      fontSize: '12px',
-                      direction: 'rtl',
-                    }}
-                  />
-                  <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '2px' }} />
-                  <Bar dataKey="salesMillions" name="المبيعات" fill="#0F5A78" radius={[3, 3, 0, 0]} maxBarSize={22} />
-                  <Bar dataKey="targetMillions" name="الهدف" fill="#E06D2B" radius={[3, 3, 0, 0]} maxBarSize={22} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
           </div>
         </div>
       </div>

@@ -3376,7 +3376,155 @@ function runTests() {
   assert.equal(allManual.find((r) => r.repCode === '602')!.target, 180000);
   assert.equal(allManual.reduce((s, r) => s + r.target, 0), 385000); // 115000 + 180000 + 90000
 
-  console.log('All Sales BI Engine tests PASSED (27/27 assertion groups verified).');
+  // =========================================================================
+  // 28. Unified Sector Totals in `التوب ريتيل` & `الجيش` Across ALL Job Titles
+  //     (Including Unclassified Items, Multi-Supervisor Invoices, and Unlinked Invoices)
+  // =========================================================================
+  const catParityDb = createSeededTestDb();
+  const catParityWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S3', 'التوب ريتيل'],
+      ['S4', 'الجيش'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوب ريتيل', 500000],
+      ['الجيش', 800000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+      ['0064000051', 'سلسلة ريتيل أ', 'ادارة ريتيل', 'مشرف ريتيل 1', 'التوب ريتيل'],
+      ['0064000052', 'سلسلة ريتيل ب', 'ادارة ريتيل', '', 'التوب ريتيل'],
+      ['0064000053', 'سلسلة جيش أ', 'ادارة جيش', 'مشرف جيش 1', 'الجيش'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      ['التوب ريتيل', '0064000951', 'فرع ريتيل 1', '0064000051', 'سلسلة ريتيل أ', '701', 'مندوب ريتيل', 'مشرف ريتيل 1', 100000],
+      ['الجيش', '0064000952', 'فرع جيش 1', '0064000053', 'سلسلة جيش أ', '702', 'مندوب جيش', 'مشرف جيش 1', 200000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'الهدف'],
+      ['701', 'مندوب ريتيل', 'التوب ريتيل', 0],
+      ['702', 'مندوب جيش', 'الجيش', 0],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+      ['P-TR1', 'صنف ريتيل مصنف', 'تجارى', 'بسكويت', '', 'منتجات مميزة'],
+      // Item with EMPTY `التوب ريتيل` & `تصنيف الجيش` -> falls back to `'غير مصنف'`
+      ['P-UNCAT', 'صنف غير مصنف بالقطاعات', 'تجارى', 'بسكويت', '', ''],
+      ['P-AR1', 'صنف جيش مصنف', 'صناعى', 'شيكولاتة', 'حصص جيش', ''],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+      ['0064000951', '0064000051', '2026-11-24', '701', 1181.47, 118146.9],
+      ['0064000952', '0064000053', '2026-11-24', '702', 2306.57, 230656.8],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+      // Top Retail: classified (100,000) + unclassified item P-UNCAT (10,000) + unknown item P-UNKNOWN with empty rep (8,146.90) -> total = 118,146.90
+      ['24.11.2026', '0064000051', 'P-TR1', '701', 100, 1000, 100000],
+      ['24.11.2026', '0064000052', 'P-UNCAT', '701', 10, 100, 10000],
+      ['24.11.2026', '0064000052', 'P-UNKNOWN', '', 5, 81.47, 8146.9],
+      // Army: classified (200,000) + unclassified P-UNCAT (30,656.80) -> total = 230,656.80
+      ['24.11.2026', '0064000053', 'P-AR1', '702', 200, 2000, 200000],
+      ['24.11.2026', '0064000053', 'P-UNCAT', '702', 30, 306.57, 30656.8],
+    ]),
+    'Zsales_Price (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    catParityWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم القطاع', 'المسمى الوظيفى', 'اسم الموظف', 'الفئة', 'الهدف'],
+      ['التوب ريتيل', 'مدير قطاع', 'مدير التوب ريتيل', 'منتجات مميزة', 0],
+      ['التوب ريتيل', 'مشرف قطاع', 'مشرف ريتيل 1', 'منتجات مميزة', 0],
+      ['التوب ريتيل', 'مشرف قطاع', 'مشرف ريتيل 2', 'منتجات مميزة', 0],
+      ['الجيش', 'مدير قطاع', 'مدير الجيش', 'حصص جيش', 0],
+      ['الجيش', 'مشرف قطاع', 'مشرف جيش 1', 'حصص جيش', 0],
+    ]),
+    'اهداف الفئات'
+  );
+  const catParityReport = validateExcelBuffer(
+    XLSX.write(catParityWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    'Category_Parity_Fix.xlsx'
+  );
+  assert.equal(catParityReport.canCommit, true);
+  commitValidatedImport(catParityDb, catParityReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const catParityDash = getDashboardSummary(catParityDb, adminUser, { source: 'ZSALES', sector: 'ALL' });
+  const trDashSec = catParityDash.sectors.find((s) => s.sectorName === 'التوب ريتيل')!;
+  const arDashSec = catParityDash.sectors.find((s) => s.sectorName === 'الجيش')!;
+  assert.equal(trDashSec.sales, 118146.9);
+  assert.equal(arDashSec.sales, 230656.8);
+
+  for (const jt of ['مندوب مبيعات', 'مشرف قطاع', 'مدير قطاع'] as const) {
+    const trCats = getItemCategoriesAnalytics(catParityDb, adminUser, { source: 'ZSALES', sector: 'التوب ريتيل', jobTitle: jt });
+    const arCats = getItemCategoriesAnalytics(catParityDb, adminUser, { source: 'ZSALES', sector: 'الجيش', jobTitle: jt });
+    assert.equal(
+      Number(trCats.rows.reduce((s, r) => s + r.sales, 0).toFixed(2)),
+      trDashSec.sales,
+      `Top Retail sales under ${jt} must strictly match sector total ${trDashSec.sales}`
+    );
+    assert.equal(
+      Number(trCats.rows.reduce((s, r) => s + r.tax, 0).toFixed(2)),
+      trDashSec.tax,
+      `Top Retail tax under ${jt} must strictly match sector total ${trDashSec.tax}`
+    );
+    assert.equal(
+      Number(arCats.rows.reduce((s, r) => s + r.sales, 0).toFixed(2)),
+      arDashSec.sales,
+      `Army sales under ${jt} must strictly match sector total ${arDashSec.sales}`
+    );
+    assert.equal(
+      Number(arCats.rows.reduce((s, r) => s + r.tax, 0).toFixed(2)),
+      arDashSec.tax,
+      `Army tax under ${jt} must strictly match sector total ${arDashSec.tax}`
+    );
+  }
+
+  const parityAudit = runSmartAudit(catParityDb, adminUser);
+  assert.equal(
+    parityAudit.findings.some((f) => f.code === 'SECTOR_TOTALS_MISMATCH'),
+    false,
+    'Smart Audit must report zero SECTOR_TOTALS_MISMATCH after reconciling unclassified/unattributed category rows'
+  );
+
+  console.log('All Sales BI Engine tests PASSED (28/28 assertion groups verified).');
 }
 
 runTests();
