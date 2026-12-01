@@ -4047,7 +4047,221 @@ function runTests() {
     'احمد زينهم must still appear under his rightful sector التوريد المباشر'
   );
 
-  console.log('All Sales BI Engine tests PASSED (31/31 assertion groups verified).');
+  // =========================================================================
+  // 32. Regression: Top Retail (`التوب ريتيل`) Competition Calculation Accuracy
+  //     - `أحمد زينهم` (`مشرف قطاع`) assigned ["كيك + حلويات", "متنوع", "مشروبات باردة", "مشروبات ساخنة"]
+  //     - 9 competition items (5 صناعى, 4 تجارى) with per-item equivalentFactor
+  //     - Handles category variants ("كيك & حلويات", "کیک + حلويات", "مشروبات بارده"),
+  //       Unicode minus returns ("−10"), trailing minus returns ("4-"), chains with blank supervisor,
+  //       excludes other sectors and out-of-category items from supervisor totals,
+  //       and computes exact summary & achievement percentages
+  // =========================================================================
+  const topCompDb = createSeededTestDb();
+  const buildTopRetailWb = () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['S1', 'التوريد المباشر'],
+        ['S3', 'التوب ريتيل'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 50000],
+        ['التوب ريتيل', 250000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+        ['TR-C1', 'سلسلة التوب 1', 'ادارة التوب', 'أحمد زينهم', 'التوب ريتيل'],
+        ['TR-C2', 'سلسلة التوب 2', 'ادارة التوب', 'غير محدد', 'التوب ريتيل'],
+        ['DR-C1', 'سلسلة مباشر', 'ادارة مباشر', 'مشرف مباشر', 'التوريد المباشر'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+        ['التوب ريتيل', 'TR-B1', 'فرع توب 1', 'TR-C1', 'سلسلة التوب 1', 'REP-TR1', 'مندوب توب 1', 'أحمد زينهم', 10000],
+        ['التوب ريتيل', 'TR-B2', 'فرع توب 2', 'TR-C2', 'سلسلة التوب 2', 'REP-TR1', 'مندوب توب 1', '', 5000],
+        ['التوريد المباشر', 'DR-B1', 'فرع مباشر 1', 'DR-C1', 'سلسلة مباشر', 'REP-DR1', 'مندوب مباشر', 'مشرف مباشر', 5000],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['REP-TR1', 'مندوب توب 1', 'التوب ريتيل', 'أحمد زينهم', 15000],
+        ['REP-DR1', 'مندوب مباشر', 'التوريد المباشر', 'مشرف مباشر', 5000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف التوب ريتيل'],
+        // 5 Industrial items within أحمد زينهم's 4 categories (testing normalization variants)
+        ['TR-IND-1', 'صنف صناعي كيك 1', 'صناعى', 'بسكويت', 'كيك + حلويات'],
+        ['TR-IND-2', 'صنف صناعي كيك 2', 'صناعى', 'بسكويت', 'كيك & حلويات'],
+        ['TR-IND-3', 'صنف صناعي كيك 3', 'صناعي', 'بسكويت', 'کیک + حلويات'],
+        ['TR-IND-4', 'صنف صناعي متنوع', 'صناعى', 'بسكويت', 'متنوع'],
+        ['TR-IND-5', 'صنف صناعي بارد', 'صناعى', 'بسكويت', 'مشروبات  بارده'],
+        // 4 Commercial items within أحمد زينهم's 4 categories
+        ['TR-COM-1', 'صنف تجاري ساخن 1', 'تجارى', 'مشروبات', 'مشروبات ساخنة'],
+        ['TR-COM-2', 'صنف تجاري ساخن 2', 'تجارى', 'مشروبات', 'مشروبات ساخنه'],
+        ['TR-COM-3', 'صنف تجاري بارد', 'تجاري', 'مشروبات', 'مشروبات باردة'],
+        ['TR-COM-4', 'صنف تجاري متنوع', 'تجارى', 'مشروبات', 'متنوع'],
+        // Excluded from أحمد زينهم's assigned categories (even though in Top Retail)
+        ['TR-OUT-IND', 'صنف صناعي خارج الفئات', 'صناعى', 'بسكويت', 'ويفر'],
+        // Non-competition item
+        ['TR-NON-COMP', 'صنف غير مسابقة', 'تجارى', 'متنوع', 'متنوع'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['TR-B1', 'TR-C1', '2026-11-28', 'REP-TR1', 100, 1000],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        // 5 Industrial in Top Retail:
+        // TR-IND-1 (factor 1.5): 100 - 10 (Unicode minus) = 90 => 90 * 1.5 = 135
+        ['2026-11-28', 'TR-C1', 'TR-IND-1', 'REP-TR1', 100, 0, 1000],
+        ['2026-11-28', 'TR-C1', 'TR-IND-1', 'REP-TR1', '\u221210', 0, -100],
+        // TR-IND-2 (factor 2): 50 on TR-C2 (blank supervisor chain in Top Retail) => 50 * 2 = 100
+        ['2026-11-28', 'TR-C2', 'TR-IND-2', 'REP-TR1', 50, 0, 500],
+        // TR-IND-3 (factor 0.5): 80 => 80 * 0.5 = 40
+        ['2026-11-28', 'TR-C1', 'TR-IND-3', 'REP-TR1', 80, 0, 400],
+        // TR-IND-4 (factor 1.25): 40 => 40 * 1.25 = 50
+        ['2026-11-28', 'TR-C1', 'TR-IND-4', 'REP-TR1', 40, 0, 400],
+        // TR-IND-5 (factor 1): 60.5 - 4 (trailing minus) = 56.5 => 56.5 * 1 = 56.5
+        ['2026-11-28', 'TR-C1', 'TR-IND-5', 'REP-TR1', 60.5, 0, 605],
+        ['2026-11-28', 'TR-C1', 'TR-IND-5', 'REP-TR1', '4-', 0, -40],
+        // Expected Industrial for أحمد زينهم = 135 + 100 + 40 + 50 + 56.5 = 381.5
+
+        // 4 Commercial in Top Retail:
+        // TR-COM-1 (factor 1): 120 => 120
+        ['2026-11-28', 'TR-C1', 'TR-COM-1', 'REP-TR1', 120, 0, 1200],
+        // TR-COM-2 (factor 1.5): 40 => 60
+        ['2026-11-28', 'TR-C2', 'TR-COM-2', 'REP-TR1', 40, 0, 400],
+        // TR-COM-3 (factor 2): 30.25 => 60.5
+        ['2026-11-28', 'TR-C1', 'TR-COM-3', 'REP-TR1', 30.25, 0, 302.5],
+        // TR-COM-4 (factor 0.5): 99.416 => 49.708
+        ['2026-11-28', 'TR-C1', 'TR-COM-4', 'REP-TR1', 99.416, 0, 994.16],
+        // Expected Commercial for أحمد زينهم = 120 + 60 + 60.5 + 49.708 = 290.208
+
+        // Same item in التوريد المباشر must NOT leak into التوب ريتيل
+        ['2026-11-28', 'DR-C1', 'TR-IND-1', 'REP-DR1', 500, 0, 5000],
+        ['2026-11-28', 'DR-C1', 'TR-COM-1', 'REP-DR1', 300, 0, 3000],
+
+        // Out-of-category item (ignored by topRetailComp, included by topCompWithOutCat)
+        ['2026-11-28', 'TR-C1', 'TR-OUT-IND', 'REP-TR1', 100, 0, 1000],
+
+        // Non-competition item must NOT be counted
+        ['2026-11-28', 'TR-C1', 'TR-NON-COMP', 'REP-TR1', 999, 0, 9990],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'كيك + حلويات', 0],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'متنوع', 0],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'مشروبات باردة', 0],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'مشروبات ساخنة', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'SUP-DR', 'مشرف مباشر', 'بسكويت', 0],
+      ]),
+      'اهداف الفئات'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const topRetailRep = validateExcelBuffer(buildTopRetailWb(), 'Top_Retail_Comp.xlsx');
+  assert.equal(topRetailRep.canCommit, true);
+  commitValidatedImport(topCompDb, topRetailRep.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const topRetailComp = createCompetition(
+    topCompDb,
+    { id: 1 },
+    {
+      name: 'مسابقة التوب ريتيل 9 أصناف',
+      items: [
+        { itemCode: 'TR-IND-1', itemName: 'صنف صناعي كيك 1', equivalentFactor: 1.5 },
+        { itemCode: 'TR-IND-2', itemName: 'صنف صناعي كيك 2', equivalentFactor: 2 },
+        { itemCode: 'TR-IND-3', itemName: 'صنف صناعي كيك 3', equivalentFactor: 0.5 },
+        { itemCode: 'TR-IND-4', itemName: 'صنف صناعي متنوع', equivalentFactor: 1.25 },
+        { itemCode: 'TR-IND-5', itemName: 'صنف صناعي بارد', equivalentFactor: 1 },
+        { itemCode: 'TR-COM-1', itemName: 'صنف تجاري ساخن 1', equivalentFactor: 1 },
+        { itemCode: 'TR-COM-2', itemName: 'صنف تجاري ساخن 2', equivalentFactor: 1.5 },
+        { itemCode: 'TR-COM-3', itemName: 'صنف تجاري بارد', equivalentFactor: 2 },
+        { itemCode: 'TR-COM-4', itemName: 'صنف تجاري متنوع', equivalentFactor: 0.5 },
+      ],
+    }
+  );
+
+  // Set targets on أحمد زينهم and verify exact sold qtys + achievement % + KPI summary
+  saveCompetitionTargets(topCompDb, topRetailComp.id, [
+    {
+      participantKey: 'SUP::التوب ريتيل::احمد زينهم',
+      industrialTargetQty: 763,
+      commercialTargetQty: 580.416,
+    },
+  ]);
+
+  const topRes = getCompetitionAnalytics(topCompDb, adminUser, topRetailComp.id, { sector: 'التوب ريتيل' });
+  const topSups = topRes.participants.filter((p) => p.roleKind === 'supervisor');
+  assert.equal(topSups.length, 1);
+  const zeinhomTop = topSups[0];
+  assert.equal(zeinhomTop.employeeName, 'أحمد زينهم');
+  assert.equal(zeinhomTop.industrialSoldQty, 381.5, 'أحمد زينهم industrial qty must equal exact SUM(QTY * factor) = 381.5');
+  assert.equal(zeinhomTop.commercialSoldQty, 290.208, 'أحمد زينهم commercial qty must equal exact SUM(QTY * factor) = 290.208');
+  assert.equal(zeinhomTop.soldStandardQty, 671.708);
+  assert.equal(zeinhomTop.industrialAchievementPct, 50);
+  assert.equal(zeinhomTop.commercialAchievementPct, 50);
+  assert.equal(zeinhomTop.achievementPct, 50);
+
+  assert.equal(topRes.summary.totalSelectedItems, 9);
+  assert.equal(topRes.summary.totalIndustrialSoldQty, 381.5);
+  assert.equal(topRes.summary.totalCommercialSoldQty, 290.208);
+  assert.equal(topRes.summary.totalStandardSoldQty, 671.708);
+  assert.equal(topRes.summary.overallAchievementPct, 50);
+
+  // Competition including out-of-category item (`TR-OUT-IND` = ويفر) verifies supervisor excludes it while sector summary includes it
+  const topCompWithOutCat = createCompetition(
+    topCompDb,
+    { id: 1 },
+    {
+      name: 'مسابقة التوب ريتيل مع صنف خارج الفئة',
+      items: [
+        { itemCode: 'TR-IND-1', itemName: 'صنف صناعي كيك 1', equivalentFactor: 1.5 },
+        { itemCode: 'TR-OUT-IND', itemName: 'صنف صناعي خارج الفئات', equivalentFactor: 1 },
+      ],
+    }
+  );
+  const topOutRes = getCompetitionAnalytics(topCompDb, adminUser, topCompWithOutCat.id, { sector: 'التوب ريتيل' });
+  const zeinhomOut = topOutRes.participants.find((p) => p.roleKind === 'supervisor')!;
+  assert.equal(zeinhomOut.industrialSoldQty, 135, 'Out-of-category item TR-OUT-IND (ويفر) must NOT count toward أحمد زينهم');
+  assert.equal(topOutRes.summary.totalIndustrialSoldQty, 235, 'Sector summary includes all selected competition items sold in التوب ريتيل');
+
+  console.log('All Sales BI Engine tests PASSED (32/32 assertion groups verified).');
 }
 
 runTests();

@@ -46,7 +46,8 @@ export function normalizeArabic(input: string): string {
     .trim()
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
     .replace(/[أإآٱ]/g, 'ا')
-    .replace(/ى/g, 'ي')
+    .replace(/[ىی]/g, 'ي')
+    .replace(/ک/g, 'ك')
     .replace(/ة/g, 'ه')
     .replace(/\s+/g, ' ')
     .toLowerCase();
@@ -133,10 +134,12 @@ export function parseNumericValue(raw: unknown): number | null {
   let s = String(raw).trim();
   if (!s) return null;
 
-  // Convert Arabic-Indic digits to Western 0-9 if present and clean invisible/whitespace marks
+  // Convert Arabic/Persian digits to Western 0-9, normalize Unicode minus signs, and clean invisible marks
   s = s
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/[\u00A0\u200E\u200F]/g, '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[\u2212\u2013\u2014]/g, '-')
+    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
     .trim();
 
   let negative = false;
@@ -1113,10 +1116,14 @@ export function validateExcelBuffer(
       'التوب ريتيل',
       'تصنيف التوب ريتيل',
       'فئة التوب ريتيل',
+      'فئات التوب ريتيل',
       'توب ريتيل',
+      'التوب ريتل',
+      'توب ريتل',
       'التجزئة المميزة',
       'التجزئه المميزه',
       'تصنيف التجزئة المميزة',
+      'فئات التجزئة المميزة',
       'تجزئة مميزة',
       'Top Retail',
       'Top Retail Category',
@@ -1625,7 +1632,17 @@ export function validateExcelBuffer(
     const colItem = findColumnHeader(table.headers, ['Material', 'Material Code', 'Item Code', 'كود الصنف']);
     const colItemName = findColumnHeader(table.headers, ['Material Description', 'Item Name', 'Description', 'اسم الصنف']);
     const colRep = findColumnHeader(table.headers, ['Sales Emp.', 'Sales Emp', 'Sales Employee Code', 'Sales Employee', 'Sales Rep', 'Rep Code', 'كود المندوب']);
-    const colQty = findColumnHeader(table.headers, ['Billed Quantity', 'Qty', 'Quantity', 'الكمية']);
+    const colQty = findColumnHeader(table.headers, [
+      'Billed Quantity',
+      'Qty',
+      'Quantity',
+      'الكمية',
+      'Billed Qty',
+      'Actual Invoiced Quantity',
+      'Invoiced Quantity',
+      'Sales Qty',
+      'الكمية المفوترة',
+    ]);
 
     const missing: string[] = [];
     if (!colSales) missing.push('New Growth Value BD&T');

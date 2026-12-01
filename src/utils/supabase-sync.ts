@@ -501,13 +501,27 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     const byBatchAsc = <T extends { batch_id: number; id: number }>(arr: T[]) =>
       [...arr].sort((a, b) => a.batch_id - b.batch_id || a.id - b.id);
 
-    batchSectors = dedupeByKey(byBatchAsc(rawSectors), (s) => s.sector_name);
-    batchChains = dedupeByKey(byBatchAsc(rawChains), (c) => c.chain_code);
-    batchBranches = dedupeByKey(byBatchAsc(rawBranches), (b) => b.branch_code);
-    batchReps = dedupeByKey(byBatchAsc(rawReps), (r) => r.rep_code);
-    batchItems = dedupeByKey(byBatchAsc(rawItems), (it) => it.item_code);
-    batchCatTargets = dedupeByKey(
-      byBatchAsc(rawCatTargets),
+    const activeOnlyOrMerged = <T extends { batch_id: number; id: number }>(
+      rows: T[],
+      keyFn: (row: T) => string
+    ): T[] => {
+      const hasCurrentBatchRows = rows.some((r) => r.batch_id === remoteBatch.id);
+      if (hasCurrentBatchRows) {
+        return dedupeByKey(
+          byBatchAsc(rows.filter((r) => r.batch_id === remoteBatch.id)),
+          keyFn
+        );
+      }
+      return dedupeByKey(byBatchAsc(rows), keyFn);
+    };
+
+    batchSectors = activeOnlyOrMerged(rawSectors, (s) => s.sector_name);
+    batchChains = activeOnlyOrMerged(rawChains, (c) => c.chain_code);
+    batchBranches = activeOnlyOrMerged(rawBranches, (b) => b.branch_code);
+    batchReps = activeOnlyOrMerged(rawReps, (r) => r.rep_code);
+    batchItems = activeOnlyOrMerged(rawItems, (it) => it.item_code);
+    batchCatTargets = activeOnlyOrMerged(
+      rawCatTargets,
       (ct) => `${(ct.sector_name || '').trim()}\u0000${(ct.job_title || '').trim()}\u0000${(ct.employee_name || '').trim()}\u0000${(ct.category_name || '').trim()}`
     );
 
@@ -985,6 +999,10 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
     (ct) => `${String(ct.sector_name)}\u0000${String(ct.job_title)}\u0000${String(ct.employee_name)}\u0000${String(ct.category_name)}`
   );
   await upsertInChunks('category_targets', upsertCatTargets, 'sector_name,job_title,employee_name,category_name');
+  if (batchRow.has_category_targets_sheet === 1 || upsertCatTargets.length > 0) {
+    const { error: delCatErr } = await sb.from('category_targets').delete().neq('batch_id', remoteBatchId);
+    if (delCatErr) throw formatSupabaseError(delCatErr, 'تعذر تنظيف أهداف الفئات السابقة في Supabase');
+  }
 
   // 2. Partitioned Monthly Sales Sync using billing_date (YYYY-MM):
   //    Delete ONLY overlapping months from Supabase, leaving all other months untouched,

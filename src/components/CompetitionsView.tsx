@@ -98,6 +98,13 @@ function formatClassALabel(classAType?: ClassAType, raw?: string): string {
   return raw?.trim() || '—';
 }
 
+function getSectorItemCategoryLabel(cat: CompetitionCatalogItem | undefined, selectedSector: string): string {
+  if (!cat) return '';
+  if (selectedSector === 'التوب ريتيل') return cat.topRetailCategory || cat.chainsCategory || '';
+  if (selectedSector === 'الجيش') return cat.armyCategory || cat.chainsCategory || '';
+  return cat.chainsCategory || cat.topRetailCategory || cat.armyCategory || '';
+}
+
 function computeSectorRollupSplitFromList(
   rows: Array<{
     roleKind: CompetitionParticipantRow['roleKind'];
@@ -837,7 +844,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         itemCode: it.itemCode,
         itemName: it.itemName,
         classA: formatClassALabel(cat?.classAType, cat?.categoryName),
-        category: cat?.chainsCategory || '—',
+        category: getSectorItemCategoryLabel(cat, selectedSector) || '—',
         factor: Number.isFinite(factorNum) ? factorNum : 1,
       };
     });
@@ -849,11 +856,18 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     if (!competition) return;
     const { meta, columns, exportRows, totalRow, itemRows } = getExportMeta();
 
+    const itemCategoryHeader =
+      selectedSector === 'التوب ريتيل'
+        ? 'تصنيف التوب ريتيل'
+        : selectedSector === 'الجيش'
+          ? 'تصنيف الجيش'
+          : 'الفئة / التصنيف';
+
     const itemColumns: ExportColumn[] = [
       { header: 'كود الصنف', key: 'itemCode', type: 'string', minWidth: 16 },
       { header: 'اسم الصنف', key: 'itemName', type: 'string', minWidth: 32 },
       { header: 'التصنيف A', key: 'classA', type: 'string', minWidth: 14 },
-      { header: 'تصنيف السلاسل', key: 'category', type: 'string', minWidth: 20 },
+      { header: itemCategoryHeader, key: 'category', type: 'string', minWidth: 20 },
       { header: 'معامل الشدة المعيارية', key: 'factor', type: 'qty', minWidth: 20 },
     ];
 
@@ -1316,7 +1330,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         filteredCatalog.map((item) => {
                           const checked = selectedCodesSet.has(item.itemCode);
                           const classALabel = formatClassALabel(item.classAType, item.categoryName);
-                          const subParts = [item.itemCode, classALabel, item.chainsCategory, item.unitName]
+                          const sectorCat = getSectorItemCategoryLabel(item, selectedSector);
+                          const subParts = [item.itemCode, classALabel, sectorCat, item.unitName]
                             .filter((p) => p && p !== '—')
                             .join(' · ');
                           return (
@@ -1376,6 +1391,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                           {selectedItemDrafts.map((item) => {
                             const cat = catalogByCode.get(item.itemCode);
                             const classALabel = formatClassALabel(cat?.classAType, cat?.categoryName);
+                            const sectorCat = getSectorItemCategoryLabel(cat, selectedSector);
                             return (
                               <tr key={item.itemCode} className="hover:bg-slate-50/70">
                                 <td className="py-2 px-3 font-num text-slate-600 whitespace-nowrap" dir="ltr">
@@ -1383,8 +1399,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                 </td>
                                 <td className="py-2 px-3 font-medium text-slate-900">
                                   <div>{item.itemName}</div>
-                                  {cat?.chainsCategory && (
-                                    <div className="text-[11px] text-slate-500">{cat.chainsCategory}</div>
+                                  {sectorCat && (
+                                    <div className="text-[11px] text-slate-500">{sectorCat}</div>
                                   )}
                                 </td>
                                 <td className="py-2 px-3 whitespace-nowrap font-semibold text-slate-700">

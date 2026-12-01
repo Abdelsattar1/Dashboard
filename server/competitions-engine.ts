@@ -26,7 +26,10 @@ export function classifyClassA(rawClassA: string): ClassAType {
 }
 
 function normalizeCategoryText(raw: string): string {
-  return normalizeArabic(raw).replace(/\s+/g, '');
+  return normalizeArabic(raw)
+    .replace(/\s+(?:و|&|\+|\/|\\)\s+/g, '+')
+    .replace(/[+&/\\،,\-–—]+/g, '+')
+    .replace(/\s+/g, '');
 }
 
 const UNCLASSIFIED_CAT_NORM = normalizeCategoryText('غير مصنف');
@@ -198,19 +201,29 @@ export function listCompetitions(db: Database.Database): CompetitionSummary[] {
 
   const batchId = getActiveBatchId(db);
   const activeItemMetaMap = new Map<string, { itemName: string; classificationA: string; classAType: ClassAType }>();
+  const activeItemMetaTrimmedMap = new Map<
+    string,
+    { itemName: string; classificationA: string; classAType: ClassAType }
+  >();
   if (batchId) {
     const itemRows = db
       .prepare(`SELECT item_code, item_name, COALESCE(category_name, '') AS category_name FROM items WHERE batch_id = ?`)
       .all(batchId) as Array<{ item_code: string; item_name: string; category_name: string }>;
     for (const ir of itemRows) {
       const code = normalizeCode(ir.item_code);
-      if (code && !activeItemMetaMap.has(code)) {
-        const classA = ir.category_name.trim();
-        activeItemMetaMap.set(code, {
-          itemName: (ir.item_name || code).trim(),
-          classificationA: classA,
-          classAType: classifyClassA(classA),
-        });
+      if (!code) continue;
+      const classA = ir.category_name.trim();
+      const meta = {
+        itemName: (ir.item_name || code).trim(),
+        classificationA: classA,
+        classAType: classifyClassA(classA),
+      };
+      if (!activeItemMetaMap.has(code)) {
+        activeItemMetaMap.set(code, meta);
+      }
+      const trimmed = stripLeadingZeros(code);
+      if (trimmed && !activeItemMetaTrimmedMap.has(trimmed)) {
+        activeItemMetaTrimmedMap.set(trimmed, meta);
       }
     }
   }
@@ -232,7 +245,7 @@ export function listCompetitions(db: Database.Database): CompetitionSummary[] {
   for (const it of allItems) {
     const list = itemsByComp.get(it.competition_id) ?? [];
     const code = normalizeCode(it.item_code);
-    const meta = activeItemMetaMap.get(code);
+    const meta = activeItemMetaMap.get(code) ?? activeItemMetaTrimmedMap.get(stripLeadingZeros(code));
     list.push({
       itemCode: code,
       itemName: meta?.itemName || it.item_name || code,
