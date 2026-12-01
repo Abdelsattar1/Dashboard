@@ -451,6 +451,47 @@ export interface ImportPeriodSummary {
   action: 'replace' | 'add';
 }
 
+export type DiagnosticLevelKey =
+  | 'sector'
+  | 'department'
+  | 'supervision'
+  | 'sales_rep'
+  | 'branch'
+  | 'items_categories';
+
+export interface DiagnosticIssueExample {
+  codeOrName: string;
+  issueType: string;
+  detail: string;
+  recordCount: number;
+  salesValue: number;
+}
+
+export interface ValidationDiagnosticLevel {
+  key: DiagnosticLevelKey;
+  title: string;
+  subtitle: string;
+  status: 'clean' | 'warning';
+  hasIssues: boolean;
+  checkedRecords: number;
+  affectedRecords: number;
+  affectedSalesValue: number;
+  distinctIssueCount: number;
+  summaryMessage: string;
+  examples: DiagnosticIssueExample[];
+}
+
+export interface ComprehensiveAuditReport {
+  checkedAt: string;
+  totalSalesRecordsScanned: number;
+  totalMasterEntitiesScanned: number;
+  cleanLevelsCount: number;
+  warningLevelsCount: number;
+  totalAffectedRecords: number;
+  hasAnyIssues: boolean;
+  levels: ValidationDiagnosticLevel[];
+}
+
 export interface ImportValidationReport {
   validationToken: string;
   filename: string;
@@ -482,6 +523,7 @@ export interface ImportValidationReport {
     directBranchCount: number;
   };
   usersFound: Array<{ username: string; fullName: string; role: UserRole; allowedSectors: string[] }>;
+  comprehensiveAudit?: ComprehensiveAuditReport;
 }
 
 export interface ImportBatchHistoryItem {

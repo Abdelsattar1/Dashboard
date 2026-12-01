@@ -505,7 +505,7 @@ async function startServer() {
       const decodedFilename = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
       const filename = /[\u0600-\u06FF]/.test(decodedFilename) ? decodedFilename : req.file.originalname;
       const existingPeriods = getActiveSalesPeriods(db);
-      const report = validateExcelBuffer(req.file.buffer, filename, existingPeriods);
+      const report = validateExcelBuffer(req.file.buffer, filename, existingPeriods, db);
       res.json(report);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'تعذر تحليل ملف Excel';

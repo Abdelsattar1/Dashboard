@@ -36,10 +36,13 @@ import {
 } from '../server/competitions-engine.ts';
 import { initDatabase } from '../server/db.ts';
 import {
+  canonicalCompareCode,
   commitValidatedImport,
   excelSerialToIsoDate,
   getActiveSalesPeriods,
+  normalizeCode,
   rollbackToBatch,
+  stripLeadingZeros,
   validateExcelBuffer,
 } from '../server/excel-engine.ts';
 import { executeAutoFix, recordRuntimeError, rollbackAutoFix, runSmartAudit } from '../server/smart-auditor.ts';
@@ -4261,7 +4264,306 @@ function runTests() {
   assert.equal(zeinhomOut.industrialSoldQty, 135, 'Out-of-category item TR-OUT-IND (ويفر) must NOT count toward أحمد زينهم');
   assert.equal(topOutRes.summary.totalIndustrialSoldQty, 235, 'Sector summary includes all selected competition items sold in التوب ريتيل');
 
-  console.log('All Sales BI Engine tests PASSED (32/32 assertion groups verified).');
+  // =========================================================================
+  // 33. Comprehensive 6-Level Pre-Commit Diagnostic Audit
+  //     - Clean workbook reports 6/6 clean levels
+  //     - Workbook with gaps across all 6 levels (sector, department, supervision,
+  //       sales_rep, branch, items_categories + DB competition factor check)
+  //       reports exact affected counts, EGP values, and concrete examples
+  //       while keeping canCommit === true (non-blocking)
+  // =========================================================================
+  assert.ok(topRetailRep.comprehensiveAudit, 'comprehensiveAudit must be present on every validation report');
+  assert.equal(topRetailRep.comprehensiveAudit!.levels.length, 6);
+  // Note: buildTopRetailWb intentionally sets `غير محدد` / blank supervisor on TR-C2 / TR-B2, so supervision catches it while the other 5 levels are clean!
+  assert.equal(topRetailRep.comprehensiveAudit!.cleanLevelsCount, 5);
+  assert.equal(topRetailRep.comprehensiveAudit!.warningLevelsCount, 1);
+  assert.equal(topRetailRep.comprehensiveAudit!.levels.find((l) => l.key === 'supervision')?.hasIssues, true);
+
+  // Completely clean workbook -> 6/6 clean levels
+  const cleanRep = validateExcelBuffer(
+    buildCentralRegWb(false).length ? (() => {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود القطاع', 'القطاع'], ['S3', 'التوب ريتيل']]), 'القطاعات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['القطاع', 'الهدف'], ['التوب ريتيل', 100000]]), 'اهداف القطاعات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'], ['C-1', 'سلسلة 1', 'إدارة 1', 'أحمد زينهم', 'التوب ريتيل']]), 'تعريف الادارات والقطاعات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['القطاع', 'كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'], ['التوب ريتيل', 'B-1', 'فرع 1', 'C-1', 'سلسلة 1', 'R-1', 'مندوب 1', 'أحمد زينهم', 5000]]), 'تعريف الفروع و الاهداف');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'], ['R-1', 'مندوب 1', 'التوب ريتيل', 'أحمد زينهم', 5000]]), 'تعريف مندوبى البيع');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف التوب ريتيل'], ['I-1', 'صنف 1', 'صناعى', 'بسكويت', 'كيك + حلويات']]), 'تعريف الاصناف');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'], ['B-1', 'C-1', '2026-11-28', 'R-1', 100, 1000]]), 'VF05N (2)');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'], ['2026-11-28', 'C-1', 'I-1', 'R-1', 10, 100, 1000]]), 'Zsales_Price (2)');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'], ['التوب ريتيل', 'مشرف قطاع', 'SUP-1', 'أحمد زينهم', 'كيك + حلويات', 0]]), 'اهداف الفئات');
+      return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    })() : Buffer.alloc(0),
+    'Clean_6_Of_6.xlsx'
+  );
+  assert.equal(cleanRep.comprehensiveAudit!.cleanLevelsCount, 6);
+  assert.equal(cleanRep.comprehensiveAudit!.warningLevelsCount, 0);
+  assert.equal(cleanRep.comprehensiveAudit!.hasAnyIssues, false);
+
+  // Inject an active competition with a zero-factor item in topCompDb to verify Level 6 checks active competitions via db
+  topCompDb
+    .prepare(
+      `INSERT INTO competition_items (competition_id, item_code, item_name, equivalent_factor)
+       VALUES (?, 'COMP-ZERO-FAC', 'صنف بمعامل صفر', 0)`
+    )
+    .run(topRetailComp.id);
+
+  const buildAuditGapsWb = () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['S3', 'التوب ريتيل'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوب ريتيل', 100000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+        ['CH-OK', 'سلسلة سليمة', 'إدارة التجزئة', 'أحمد زينهم', 'التوب ريتيل'],
+        ['CH-NODEPT', 'سلسلة بلا إدارة', '', 'أحمد زينهم', 'التوب ريتيل'],
+        ['CH-NOSUP', 'سلسلة بلا مشرف', 'إدارة التجزئة', 'غير محدد', 'التوب ريتيل'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+        ['التوب ريتيل', 'BR-OK', 'فرع سليم', 'CH-OK', 'سلسلة سليمة', 'REP-OK', 'مندوب سليم', 'أحمد زينهم', 5000],
+        ['التوب ريتيل', 'BR-NOSUP', 'فرع بلا مشرف', 'CH-NOSUP', 'سلسلة بلا مشرف', 'REP-NOSUP', 'مندوب بلا مشرف', '', 2000],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['REP-OK', 'مندوب سليم', 'التوب ريتيل', 'أحمد زينهم', 5000],
+        ['REP-NOSUP', 'مندوب بلا مشرف', 'التوب ريتيل', '', 2000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف التوب ريتيل'],
+        ['IT-OK', 'صنف سليم', 'صناعى', 'بسكويت', 'كيك + حلويات'],
+        ['IT-NOCLASS', 'صنف بلا تصنيف', '', 'بسكويت', 'كيك + حلويات'],
+        ['IT-NOSECCAT', 'صنف بلا فئة توب', 'تجارى', 'مشروبات', ''],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['BR-OK', 'CH-OK', '2026-11-28', 'REP-OK', 100, 1000],
+        ['BR-UNKNOWN', 'UNL-CH', '2026-11-28', 'REP-UNKNOWN', 50, 1250],
+        ['BR-OK', 'CH-NODEPT', '2026-11-28', 'REP-OK', 20, 500],
+        ['BR-NOSUP', 'CH-NOSUP', '2026-11-28', 'REP-NOSUP', 10, 300],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['2026-11-28', 'CH-OK', 'IT-OK', 'REP-OK', 10, 100, 1000],
+        ['2026-11-28', 'UNL-CH', 'ITEM-404', 'REP-UNKNOWN', 5, 50, 750],
+        ['2026-11-28', 'CH-OK', 'IT-NOCLASS', 'REP-OK', 4, 20, 400],
+        ['2026-11-28', 'CH-OK', 'IT-NOSECCAT', 'REP-OK', 3, 15, 350],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'كيك + حلويات', 0],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'فئة غير موجودة بالاصناف', 0],
+      ]),
+      'اهداف الفئات'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const auditRep = validateExcelBuffer(buildAuditGapsWb(), 'Audit_Gaps.xlsx', [], topCompDb);
+  assert.equal(auditRep.canCommit, true, 'Diagnostic 6-level audit must NEVER block canCommit');
+  const audit = auditRep.comprehensiveAudit!;
+  assert.ok(audit);
+  assert.equal(audit.levels.length, 6);
+  assert.equal(audit.warningLevelsCount, 6, 'All 6 levels should flag the deliberate test gaps');
+  assert.equal(audit.cleanLevelsCount, 0);
+
+  const lvlByKey = Object.fromEntries(audit.levels.map((l) => [l.key, l]));
+  assert.ok(lvlByKey.sector.hasIssues && lvlByKey.sector.affectedSalesValue === 2000);
+  assert.ok(lvlByKey.sector.examples.some((ex) => ex.codeOrName.includes('UNL-CH')));
+
+  assert.ok(lvlByKey.department.hasIssues);
+  assert.ok(lvlByKey.department.examples.some((ex) => ex.codeOrName.includes('CH-NODEPT')));
+
+  assert.ok(lvlByKey.supervision.hasIssues);
+  assert.ok(lvlByKey.supervision.examples.some((ex) => ex.codeOrName.includes('CH-NOSUP')));
+
+  assert.ok(lvlByKey.sales_rep.hasIssues && lvlByKey.sales_rep.affectedSalesValue === 2000);
+  assert.ok(lvlByKey.sales_rep.examples.some((ex) => ex.codeOrName.includes('REP-UNKNOWN')));
+
+  assert.ok(lvlByKey.branch.hasIssues && lvlByKey.branch.affectedSalesValue === 1250);
+  assert.ok(lvlByKey.branch.examples.some((ex) => ex.codeOrName.includes('BR-UNKNOWN')));
+
+  assert.ok(lvlByKey.items_categories.hasIssues);
+  assert.ok(lvlByKey.items_categories.examples.some((ex) => ex.codeOrName.includes('ITEM-404')));
+  assert.ok(lvlByKey.items_categories.examples.some((ex) => ex.codeOrName.includes('IT-NOCLASS')));
+  assert.ok(lvlByKey.items_categories.examples.some((ex) => ex.codeOrName.includes('IT-NOSECCAT')));
+  assert.ok(lvlByKey.items_categories.examples.some((ex) => ex.codeOrName.includes('COMP-ZERO-FAC')));
+
+  // =========================================================================
+  // 34. Code Normalization Across Sheets + Same-Code Branch/Chain + Multi-Sector مدير إدارة
+  // =========================================================================
+  assert.equal(normalizeCode("  '001050 "), '001050');
+  assert.equal(stripLeadingZeros("  '001050 "), '1050');
+  assert.equal(canonicalCompareCode("  '001050 "), '1050');
+  assert.equal(normalizeCode('1,050.00'), '1050');
+  assert.equal(normalizeCode('1.05E+3'), '1050');
+  assert.equal(canonicalCompareCode('  br-01 '), 'BR-01');
+
+  const buildNormAndMultiSectorWb = (badDeptMgrRows = false): Buffer => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['SEC-1', 'التوريد المباشر'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف الشهرى'],
+        ['التوريد المباشر', 50000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+        // Chain code with leading apostrophe, leading zeros, and whitespace
+        [" '001050 ", 'سلسلة النور', 'ادارة المباشر', 'التوريد المباشر', 'أحمد زينهم'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'القطاع', 'كود السلسلة', 'كود المندوب', 'اسم المشرف', 'الهدف'],
+        // Branch shares exact same code (1050 vs '001050) with chain/dept and leaves chain code blank
+        [1050, 'فرع النور الرئيسي', 'التوريد المباشر', '', '  00700 ', 'أحمد زينهم', 25000],
+        // Branch formatted with comma & decimal .00 referencing chain in scientific notation 1.05E+3
+        ['1,051.00', 'فرع النور 2', 'التوريد المباشر', '1.05E+3', '0700.0', 'أحمد زينهم', 25000],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['700', 'محمد حسن', 'التوريد المباشر', 'أحمد زينهم', 50000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'اسم الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+        ["'0004501", 'بسكويت سادة', 'صناعى', 'بسكويت', 'بسكويت', 'بسكويت'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['1,050.00', '1.05E+3', '2026-11-28', '700.00', 140, 1000],
+        ['001051', ' 1050 ', '2026-11-28', "'00700", 70, 500],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['2026-11-28', ' 1050 ', '4.501E+3', '00700', 10, 140, 1000],
+        ['2026-11-28', '001050', '4,501.00', ' 700 ', 5, 70, 500],
+      ]),
+      'Zsales_Price (2)'
+    );
+    const catRows = badDeptMgrRows
+      ? [
+          ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+          ['', 'مدير إدارة', 'DM-1', 'عبدالستار مصطفى', 'فئة غير صالحة تماما', 5000],
+          ['', 'مدير إدارة', 'DM-1', 'عبدالستار مصطفى', 'بسكويت', 'قيمة نصية'],
+          ['', 'مدير إدارة', '', '', 'بسكويت', 1000],
+        ]
+      : [
+          ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+          ['', 'مدير إدارة', 'DM-1', 'عبدالستار مصطفى', 'بسكويت', 0],
+        ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(catRows), 'اهداف الفئات');
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const cleanNormRep = validateExcelBuffer(buildNormAndMultiSectorWb(false), 'Norm_MultiSector_Clean.xlsx');
+  assert.equal(cleanNormRep.canCommit, true);
+  assert.equal(
+    cleanNormRep.comprehensiveAudit!.cleanLevelsCount,
+    6,
+    `All 6 audit levels must be clean when codes normalize cleanly & multi-sector مدير إدارة has valid row; got warnings: ${JSON.stringify(cleanNormRep.comprehensiveAudit!.levels.filter((l) => l.hasIssues))}`
+  );
+  assert.equal(cleanNormRep.comprehensiveAudit!.warningLevelsCount, 0);
+  assert.equal(cleanNormRep.linkStats.vf05nSectorUnlinkedRows, 0);
+  assert.equal(cleanNormRep.linkStats.vf05nBranchUnlinkedRows, 0);
+
+  const badDmRep = validateExcelBuffer(buildNormAndMultiSectorWb(true), 'Norm_MultiSector_InvalidFields.xlsx');
+  assert.equal(badDmRep.canCommit, true);
+  const badDmLevels = Object.fromEntries(badDmRep.comprehensiveAudit!.levels.map((l) => [l.key, l]));
+  assert.ok(
+    !badDmLevels.department.examples.some((ex) => ex.issueType.includes('قطاع غير معرف')),
+    'Multi-sector مدير إدارة with blank sector MUST NOT trigger قطاع غير معرف false warning'
+  );
+  assert.ok(
+    badDmLevels.department.examples.some((ex) => ex.issueType.includes('فئة غير مطابقة')),
+    'Multi-sector مدير إدارة must still validate category name against defined items'
+  );
+  assert.ok(
+    badDmLevels.department.examples.some((ex) => ex.issueType.includes('قيمة هدف غير صالحة')),
+    'Multi-sector مدير إدارة must still validate numeric target value'
+  );
+  assert.ok(
+    badDmLevels.department.examples.some((ex) => ex.issueType.includes('بدون اسم أو كود موظف')),
+    'Multi-sector مدير إدارة must still validate employee identity presence'
+  );
+  assert.ok(
+    badDmLevels.items_categories.examples.some((ex) => ex.codeOrName.includes('فئة غير صالحة تماما')),
+    'Level 6 items_categories must also catch invalid category on multi-sector مدير إدارة'
+  );
+
+  console.log('All Sales BI Engine tests PASSED (34/34 assertion groups verified).');
 }
 
 runTests();

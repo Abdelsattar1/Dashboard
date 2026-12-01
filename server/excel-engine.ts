@@ -1,6 +1,9 @@
 import type Database from 'better-sqlite3';
 import * as XLSXModule from 'xlsx';
 import type {
+  ComprehensiveAuditReport,
+  DiagnosticIssueExample,
+  DiagnosticLevelKey,
   ImportBatchHistoryItem,
   ImportPeriodSummary,
   ImportValidationReport,
@@ -11,6 +14,7 @@ import type {
   SourceMismatchEntityRow,
   SourceMismatchSectorRow,
   UserRole,
+  ValidationDiagnosticLevel,
   ValidationIssue,
 } from '../src/types/bi.ts';
 
@@ -54,13 +58,25 @@ export function normalizeArabic(input: string): string {
 }
 
 export function normalizeCode(raw: string): string {
-  const cleaned = String(raw || '')
+  let cleaned = String(raw || '')
     .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
     .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
     .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .trim()
+    .replace(/^'+/, '')
     .trim();
+  if (!cleaned) return '';
+  if (/^\d{1,3}(?:,\d{3})+(?:\.0+)?$/.test(cleaned)) {
+    return cleaned.replace(/,/g, '').replace(/\.0+$/, '');
+  }
   if (/^\d+\.0+$/.test(cleaned)) {
     return cleaned.replace(/\.0+$/, '');
+  }
+  if (/^(?:\d+\.\d+[eE][+-]?\d+|\d+[eE]\+\d+)$/.test(cleaned)) {
+    const num = Number(cleaned);
+    if (Number.isFinite(num) && Number.isInteger(num) && num >= 0 && num <= Number.MAX_SAFE_INTEGER) {
+      return String(num);
+    }
   }
   return cleaned;
 }
@@ -70,6 +86,12 @@ export function stripLeadingZeros(code: string): string {
   if (!norm) return '';
   if (/^0+$/.test(norm)) return '0';
   return norm.replace(/^0+/, '');
+}
+
+export function canonicalCompareCode(raw: string): string {
+  const stripped = stripLeadingZeros(raw);
+  if (!stripped) return '';
+  return stripped.replace(/\s+/g, ' ').toUpperCase();
 }
 
 export function canonicalizeSectorName(raw: string): string {
@@ -115,13 +137,18 @@ function readCellAsCode(cell: XLSXModule.CellObject | undefined): string {
   if (!cell || cell.v === undefined || cell.v === null) return '';
   if (cell.t === 's') return normalizeCode(String(cell.v));
   if (cell.t === 'n') {
+    const numVal = Number(cell.v);
     if (cell.w !== undefined && cell.w !== null) {
-      const w = normalizeCode(String(cell.w));
-      if (/^\d+$/.test(w)) {
-        return w;
+      const rawW = String(cell.w);
+      const wNorm = normalizeCode(rawW);
+      if (/^\d+$/.test(wNorm) && (!/[eE]/.test(rawW) || Number(wNorm) === numVal)) {
+        return wNorm;
       }
     }
-    return normalizeCode(String(Math.trunc(Number(cell.v)) === Number(cell.v) ? Number(cell.v) : cell.v));
+    if (Number.isFinite(numVal) && Math.abs(numVal - Math.round(numVal)) < 1e-9 && Math.abs(numVal) <= Number.MAX_SAFE_INTEGER) {
+      return normalizeCode(String(Math.round(numVal)));
+    }
+    return normalizeCode(String(cell.v));
   }
   return normalizeCode(String(cell.w ?? cell.v));
 }
@@ -609,7 +636,8 @@ function pruneExpiredStages() {
 export function validateExcelBuffer(
   buffer: Uint8Array | ArrayBuffer,
   filename: string,
-  existingPeriods: string[] = []
+  existingPeriods: string[] = [],
+  db?: Database.Database
 ): ImportValidationReport {
   pruneExpiredStages();
 
@@ -815,6 +843,7 @@ export function validateExcelBuffer(
     departmentName: string;
     sectorName: string;
     supervisorName: string;
+    hasExplicitDept?: boolean;
   };
   const chainMap = new Map<string, ChainEntry>();
   const chainTrimmedMap = new Map<string, ChainEntry>();
@@ -867,9 +896,10 @@ export function validateExcelBuffer(
           departmentName: deptName || supervisorName || sector,
           sectorName: sector,
           supervisorName,
+          hasExplicitDept: colDept ? Boolean(deptName.trim()) : true,
         };
         chainMap.set(code, entry);
-        const trimmedCode = stripLeadingZeros(code);
+        const trimmedCode = canonicalCompareCode(code);
         if (trimmedCode && !chainTrimmedMap.has(trimmedCode)) {
           chainTrimmedMap.set(trimmedCode, entry);
         }
@@ -970,8 +1000,9 @@ export function validateExcelBuffer(
         const rawChainName = colChainName ? readCellAsText(row[colChainName]) : '';
         const chainDef =
           (rawChainCode ? chainMap.get(rawChainCode) : undefined) ??
-          (rawChainCode ? chainTrimmedMap.get(stripLeadingZeros(rawChainCode)) : undefined) ??
-          (rawChainName ? chainByNameMap.get(normalizeArabic(rawChainName)) : undefined);
+          (rawChainCode ? chainTrimmedMap.get(canonicalCompareCode(rawChainCode)) : undefined) ??
+          (rawChainName ? chainByNameMap.get(normalizeArabic(rawChainName)) : undefined) ??
+          (!rawChainCode ? (chainMap.get(code) ?? chainTrimmedMap.get(canonicalCompareCode(code))) : undefined);
         const resolvedChainCode = rawChainCode || chainDef?.chainCode || '';
         const resolvedChainName = rawChainName || (!colChainName ? chainDef?.chainName || '' : '');
         // Supervisor MUST come strictly from `تعريف الفروع و الاهداف` (`اسم المشرف`) — never inferred from chain or rep
@@ -989,7 +1020,7 @@ export function validateExcelBuffer(
           supervisorName: resolvedSupervisor,
         };
         branchMap.set(code, entry);
-        const trimmedBranchCode = stripLeadingZeros(code);
+        const trimmedBranchCode = canonicalCompareCode(code);
         if (trimmedBranchCode && !branchTrimmedMap.has(trimmedBranchCode)) {
           branchTrimmedMap.set(trimmedBranchCode, entry);
         }
@@ -1009,6 +1040,7 @@ export function validateExcelBuffer(
 
   // Parse Sales Reps (`تعريف مندوبى البيع`)
   const repMap = new Map<string, { repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }>();
+  const repTrimmedMap = new Map<string, { repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }>();
   const repsList: Array<{ repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }> = [];
   const repsTable = sheetTables.get('تعريف مندوبى البيع');
   if (repsTable) {
@@ -1047,6 +1079,10 @@ export function validateExcelBuffer(
           monthlyTarget: colTarget ? (readCellAsNumber(row[colTarget]) ?? 0) : 0,
         };
         repMap.set(code, entry);
+        const trimmedRepCode = canonicalCompareCode(code);
+        if (trimmedRepCode && !repTrimmedMap.has(trimmedRepCode)) {
+          repTrimmedMap.set(trimmedRepCode, entry);
+        }
         repsList.push(entry);
       }
       if (dupes.length > 0) {
@@ -1064,7 +1100,7 @@ export function validateExcelBuffer(
   // Enrich branch repName from parsed repMap ONLY if `اسم المندوب` was blank in `تعريف الفروع و الاهداف` (never override supervisor!)
   for (const b of branchesList) {
     if (b.repCode && !b.repName) {
-      const repDef = repMap.get(b.repCode);
+      const repDef = repMap.get(b.repCode) ?? repTrimmedMap.get(canonicalCompareCode(b.repCode));
       if (repDef) {
         b.repName = repDef.repName;
       }
@@ -1083,6 +1119,7 @@ export function validateExcelBuffer(
     topRetailCategory: string;
   }
   const itemMap = new Map<string, ParsedItemDef>();
+  const itemTrimmedMap = new Map<string, ParsedItemDef>();
   const itemsList: ParsedItemDef[] = [];
   const itemsTable = sheetTables.get('تعريف الاصناف');
   if (itemsTable) {
@@ -1163,6 +1200,10 @@ export function validateExcelBuffer(
           topRetailCategory: colTopRetailCat ? readCellAsText(row[colTopRetailCat]) : '',
         };
         itemMap.set(code, entry);
+        const trimmedItemCode = canonicalCompareCode(code);
+        if (trimmedItemCode && !itemTrimmedMap.has(trimmedItemCode)) {
+          itemTrimmedMap.set(trimmedItemCode, entry);
+        }
         itemsList.push(entry);
       }
       if (dupes.length > 0) {
@@ -1186,6 +1227,7 @@ export function validateExcelBuffer(
     categoryName: string;
     targetValue: number;
   }> = [];
+  const invalidCatTargetKeys = new Set<string>();
 
   const requiredNormSet = new Set(REQUIRED_SHEETS.map((s) => normalizeArabic(s)));
   const categoryTargetSheets = wb.SheetNames.filter((sName) => {
@@ -1366,7 +1408,13 @@ export function validateExcelBuffer(
           (rawJobTitle !== 'غير محدد' ? rawJobTitle : '');
         const categoryName = readCellAsText(row[colCategory]);
         if (!categoryName || (!empName && !empCode)) continue;
-        const targetVal = readCellAsNumber(row[colTarget]) ?? 0;
+        const rawTargetText = readCellAsText(row[colTarget]);
+        const parsedTarget = readCellAsNumber(row[colTarget]);
+        if (rawTargetText && !/^[-–—]+$/.test(rawTargetText) && parsedTarget === null) {
+          const ctKey = `${sectorName.trim()}\u0000${rawJobTitle.trim()}\u0000${empName.trim()}\u0000${categoryName.trim()}`;
+          invalidCatTargetKeys.add(ctKey);
+        }
+        const targetVal = parsedTarget ?? 0;
         categoryTargetsList.push({
           sectorName,
           jobTitle: rawJobTitle,
@@ -1736,21 +1784,25 @@ export function validateExcelBuffer(
       const rawRepCode = colRep ? readCellAsCode(row[colRep]) : '';
 
       // Join 1: Payer (or Customer in Zsales_Price) -> Chain/Department -> Sector
-      // Priority: exact preserved-leading-zero code -> zero-trimmed normalized code -> normalized chain name (`السلسلة`)
+      // Priority: exact preserved-leading-zero code -> canonical normalized code (leading-zero/case-insensitive) -> normalized chain name (`السلسلة`)
       const chainMatch =
         (payerCode ? chainMap.get(payerCode) : undefined) ??
-        (payerCode ? chainTrimmedMap.get(stripLeadingZeros(payerCode)) : undefined) ??
+        (payerCode ? chainTrimmedMap.get(canonicalCompareCode(payerCode)) : undefined) ??
         (payerName ? chainByNameMap.get(normalizeArabic(payerName)) : undefined);
       // Join 2: Sold-to Party -> Branch (VF05N only; Zsales_Price has no Sold-to Party)
-      // Priority: exact preserved-leading-zero code -> zero-trimmed normalized code
+      // Priority: exact preserved-leading-zero code -> canonical normalized code
       const branchMatch =
         (soldToCode ? branchMap.get(soldToCode) : undefined) ??
-        (soldToCode ? branchTrimmedMap.get(stripLeadingZeros(soldToCode)) : undefined);
+        (soldToCode ? branchTrimmedMap.get(canonicalCompareCode(soldToCode)) : undefined);
       // Join 3: Rep code (Sales Emp. / Sales Employee or branch metadata if defined)
       const effectiveRepCode = rawRepCode || branchMatch?.repCode || '';
-      const repMatch = effectiveRepCode ? repMap.get(effectiveRepCode) : undefined;
+      const repMatch = effectiveRepCode
+        ? repMap.get(effectiveRepCode) ?? repTrimmedMap.get(canonicalCompareCode(effectiveRepCode))
+        : undefined;
       // Join 4: Item code (Material)
-      const itemMatch = itemCode ? itemMap.get(itemCode) : undefined;
+      const itemMatch = itemCode
+        ? itemMap.get(itemCode) ?? itemTrimmedMap.get(canonicalCompareCode(itemCode))
+        : undefined;
 
       records.push({
         sourceType,
@@ -2418,6 +2470,1195 @@ export function validateExcelBuffer(
     return a.period.localeCompare(b.period);
   });
 
+  const hasGlobalCategoryTargetsSheet = categoryTargetSheets.some((sName) => inferSectorFromName(sName) === '');
+  const categoryTargetSectors = Array.from(
+    new Set(
+      [
+        ...categoryTargetSheets.map((sName) => inferSectorFromName(sName)).filter(Boolean),
+        ...dedupedCategoryTargetsList.map((ct) => canonicalizeSectorName(ct.sectorName)).filter(Boolean),
+      ]
+    )
+  );
+
+  // ==================== COMPREHENSIVE 6-LEVEL DIAGNOSTIC AUDIT (NON-BLOCKING) ====================
+  const buildComprehensiveAudit = (): ComprehensiveAuditReport => {
+    const normCatText = (v: string) =>
+      normalizeArabic(
+        String(v || '')
+          .replace(/\s+(?:و|&|\+|\/|\\)\s+/g, '+')
+          .replace(/[+&/\\،,\-–—]+/g, '+')
+      ).replace(/\s+/g, '');
+
+    const classifyClassA = (raw: string): 'industrial' | 'commercial' | 'other' => {
+      const norm = normalizeArabic(raw || '');
+      if (!norm) return 'other';
+      if (norm.includes('صناع') || norm.includes('industrial')) return 'industrial';
+      if (norm.includes('تجار') || norm.includes('commercial')) return 'commercial';
+      return 'other';
+    };
+
+    const isValidSup = (s: string | null | undefined) => {
+      const clean = String(s || '').trim();
+      return Boolean(clean) && clean !== 'غير محدد';
+    };
+
+    const isDeptMgrTitle = (raw: string) => {
+      const n = normalizeArabic(raw);
+      return n.includes('مدير ادار') || n.includes('department manager');
+    };
+    const isSupTitle = (raw: string) => {
+      const n = normalizeArabic(raw);
+      return n.includes('مشرف') || n.includes('supervisor');
+    };
+    const isRepTitle = (raw: string) => {
+      const n = normalizeArabic(raw);
+      return n.includes('مندوب') || n.includes('sales rep') || n.includes('rep');
+    };
+
+    // Merge active DB references (if available) with workbook definitions for realistic post-merge checking
+    const effSectorsSet = new Set<string>(ORIGINAL_SECTORS);
+    for (const s of sectorsList) {
+      const canon = canonicalizeSectorName(s.sectorName);
+      if (canon) effSectorsSet.add(canon);
+    }
+
+    const effChainsMap = new Map<string, ChainEntry>();
+    const effChainsTrimmed = new Map<string, ChainEntry>();
+    const effChainsByName = new Map<string, ChainEntry>();
+    const addEffChain = (entry: ChainEntry) => {
+      const key = normalizeCode(entry.chainCode);
+      if (!key) return;
+      effChainsMap.set(key, entry);
+      const trimmed = canonicalCompareCode(key);
+      if (trimmed) effChainsTrimmed.set(trimmed, entry);
+      const nName = normalizeArabic(entry.chainName);
+      if (nName) effChainsByName.set(nName, entry);
+    };
+
+    type EffBranch = {
+      branchCode: string;
+      branchName: string;
+      sectorName: string;
+      branchTarget: number;
+      chainCode: string;
+      chainName: string;
+      repCode: string;
+      repName: string;
+      supervisorName: string;
+    };
+    const effBranchesMap = new Map<string, EffBranch>();
+    const effBranchesTrimmed = new Map<string, EffBranch>();
+    const addEffBranch = (entry: EffBranch) => {
+      const key = normalizeCode(entry.branchCode);
+      if (!key) return;
+      effBranchesMap.set(key, entry);
+      const trimmed = canonicalCompareCode(key);
+      if (trimmed) effBranchesTrimmed.set(trimmed, entry);
+    };
+
+    type EffRep = {
+      repCode: string;
+      repName: string;
+      sectorName: string;
+      supervisorName: string;
+      monthlyTarget: number;
+    };
+    const effRepsMap = new Map<string, EffRep>();
+    const effRepsTrimmed = new Map<string, EffRep>();
+    const addEffRep = (entry: EffRep) => {
+      const key = normalizeCode(entry.repCode);
+      if (!key) return;
+      effRepsMap.set(key, entry);
+      const trimmed = canonicalCompareCode(key);
+      if (trimmed) effRepsTrimmed.set(trimmed, entry);
+    };
+
+    const effItemsMap = new Map<string, ParsedItemDef>();
+    const effItemsTrimmed = new Map<string, ParsedItemDef>();
+    const addEffItem = (entry: ParsedItemDef) => {
+      const key = normalizeCode(entry.itemCode);
+      if (!key) return;
+      effItemsMap.set(key, entry);
+      const trimmed = canonicalCompareCode(key);
+      if (trimmed) effItemsTrimmed.set(trimmed, entry);
+    };
+
+    const effCatTargetsMap = new Map<string, (typeof dedupedCategoryTargetsList)[number]>();
+    let activeCompItems: Array<{ compName: string; itemCode: string; itemName: string; equivalentFactor: number }> = [];
+
+    if (db) {
+      try {
+        const prevBatch = db
+          .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
+          .get() as { id: number } | undefined;
+        if (prevBatch) {
+          const prevSectors = db
+            .prepare(`SELECT sector_name FROM sectors WHERE batch_id = ?`)
+            .all(prevBatch.id) as Array<{ sector_name: string }>;
+          for (const s of prevSectors) {
+            const canon = canonicalizeSectorName(s.sector_name);
+            if (canon) effSectorsSet.add(canon);
+          }
+
+          const prevChains = db
+            .prepare(`SELECT chain_code, chain_name, department_name, sector_name, supervisor_name FROM departments_chains WHERE batch_id = ?`)
+            .all(prevBatch.id) as Array<{
+            chain_code: string;
+            chain_name: string;
+            department_name: string;
+            sector_name: string;
+            supervisor_name: string;
+          }>;
+          for (const c of prevChains) {
+            const dept = String(c.department_name || '').trim();
+            addEffChain({
+              chainCode: normalizeCode(c.chain_code),
+              chainName: c.chain_name || c.chain_code,
+              departmentName: dept,
+              sectorName: canonicalizeSectorName(c.sector_name),
+              supervisorName: c.supervisor_name || '',
+              hasExplicitDept: Boolean(dept),
+            });
+          }
+
+          const prevBranches = db
+            .prepare(
+              `SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name
+               FROM branches WHERE batch_id = ?`
+            )
+            .all(prevBatch.id) as Array<{
+            branch_code: string;
+            branch_name: string;
+            sector_name: string;
+            branch_target: number;
+            chain_code: string | null;
+            chain_name: string;
+            rep_code: string | null;
+            rep_name: string;
+            supervisor_name: string;
+          }>;
+          for (const b of prevBranches) {
+            addEffBranch({
+              branchCode: normalizeCode(b.branch_code),
+              branchName: b.branch_name || b.branch_code,
+              sectorName: canonicalizeSectorName(b.sector_name),
+              branchTarget: Number(b.branch_target || 0),
+              chainCode: normalizeCode(b.chain_code || ''),
+              chainName: b.chain_name || '',
+              repCode: normalizeCode(b.rep_code || ''),
+              repName: b.rep_name || '',
+              supervisorName: b.supervisor_name || '',
+            });
+          }
+
+          const prevReps = db
+            .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+            .all(prevBatch.id) as Array<{
+            rep_code: string;
+            rep_name: string;
+            sector_name: string | null;
+            supervisor_name: string | null;
+            monthly_target: number;
+          }>;
+          for (const r of prevReps) {
+            addEffRep({
+              repCode: normalizeCode(r.rep_code),
+              repName: r.rep_name || r.rep_code,
+              sectorName: r.sector_name ? canonicalizeSectorName(r.sector_name) : '',
+              supervisorName: r.supervisor_name || '',
+              monthlyTarget: Number(r.monthly_target || 0),
+            });
+          }
+
+          const prevItems = db
+            .prepare(
+              `SELECT item_code, item_name, category_name, brand_name, unit_name, chains_category, army_category, top_retail_category
+               FROM items WHERE batch_id = ?`
+            )
+            .all(prevBatch.id) as Array<{
+            item_code: string;
+            item_name: string;
+            category_name: string | null;
+            brand_name: string | null;
+            unit_name: string | null;
+            chains_category: string;
+            army_category: string;
+            top_retail_category: string;
+          }>;
+          for (const it of prevItems) {
+            addEffItem({
+              itemCode: normalizeCode(it.item_code),
+              itemName: it.item_name || it.item_code,
+              categoryName: it.category_name || '',
+              brandName: it.brand_name || '',
+              unitName: it.unit_name || '',
+              chainsCategory: it.chains_category || '',
+              armyCategory: it.army_category || '',
+              topRetailCategory: it.top_retail_category || '',
+            });
+          }
+
+          const prevCatTargets = db
+            .prepare(`SELECT sector_name, job_title, employee_code, employee_name, category_name, target_value FROM category_targets WHERE batch_id = ?`)
+            .all(prevBatch.id) as Array<{
+            sector_name: string;
+            job_title: string;
+            employee_code: string;
+            employee_name: string;
+            category_name: string;
+            target_value: number;
+          }>;
+          const replacedCatSectors = new Set(categoryTargetSectors);
+          const hasCatSheet = categoryTargetSheets.length > 0;
+          if (!hasCatSheet || !hasGlobalCategoryTargetsSheet) {
+            for (const ct of prevCatTargets) {
+              const canonSec = canonicalizeSectorName(ct.sector_name || '');
+              if (hasCatSheet && canonSec && replacedCatSectors.has(canonSec)) continue;
+              const cleanCt = {
+                sectorName: (ct.sector_name || '').trim(),
+                jobTitle: (ct.job_title || '').trim(),
+                employeeCode: (ct.employee_code || '').trim(),
+                employeeName: (ct.employee_name || '').trim(),
+                categoryName: (ct.category_name || '').trim(),
+                targetValue: Number(ct.target_value || 0),
+              };
+              const k = `${cleanCt.sectorName}\u0000${cleanCt.jobTitle}\u0000${cleanCt.employeeName}\u0000${cleanCt.categoryName}`;
+              effCatTargetsMap.set(k, cleanCt);
+            }
+          }
+        }
+
+        const compRows = db
+          .prepare(
+            `SELECT c.name AS comp_name, ci.item_code, ci.item_name, ci.equivalent_factor
+             FROM competition_items ci
+             JOIN competitions c ON c.id = ci.competition_id
+             WHERE c.is_active = 1`
+          )
+          .all() as Array<{
+          comp_name: string;
+          item_code: string;
+          item_name: string;
+          equivalent_factor: number;
+        }>;
+        activeCompItems = compRows.map((row) => ({
+          compName: row.comp_name,
+          itemCode: normalizeCode(row.item_code),
+          itemName: row.item_name || row.item_code,
+          equivalentFactor: Number(row.equivalent_factor),
+        }));
+      } catch {
+        // Ignore optional DB lookup failure during validation
+      }
+    }
+
+    // Apply uploaded workbook definitions on top of DB active state
+    for (const c of chainsList) addEffChain(c);
+    for (const b of branchesList) addEffBranch(b);
+    for (const r of repsList) addEffRep(r);
+    for (const it of itemsList) addEffItem(it);
+    for (const ct of dedupedCategoryTargetsList) {
+      const k = `${ct.sectorName}\u0000${ct.jobTitle}\u0000${ct.employeeName}\u0000${ct.categoryName}`;
+      effCatTargetsMap.set(k, ct);
+    }
+    const effCatTargets = Array.from(effCatTargetsMap.values());
+
+    // Helper accumulator for each of the 6 diagnostic levels
+    interface LevelBucket {
+      salesAffected: number;
+      masterAffected: number;
+      salesValue: number;
+      examples: Map<string, DiagnosticIssueExample>;
+    }
+    const createBucket = (): LevelBucket => ({
+      salesAffected: 0,
+      masterAffected: 0,
+      salesValue: 0,
+      examples: new Map(),
+    });
+    const addIssueExample = (
+      bucket: LevelBucket,
+      key: string,
+      codeOrName: string,
+      issueType: string,
+      detail: string,
+      recordDelta: number,
+      salesDelta: number
+    ) => {
+      const existing = bucket.examples.get(key);
+      if (existing) {
+        existing.recordCount += recordDelta;
+        existing.salesValue += salesDelta;
+      } else {
+        bucket.examples.set(key, {
+          codeOrName,
+          issueType,
+          detail,
+          recordCount: recordDelta,
+          salesValue: salesDelta,
+        });
+      }
+    };
+
+    const sectorBucket = createBucket();
+    const deptBucket = createBucket();
+    const supBucket = createBucket();
+    const repBucket = createBucket();
+    const branchBucket = createBucket();
+    const itemBucket = createBucket();
+
+    const lookupChain = (payerCode: string, payerName: string): ChainEntry | undefined => {
+      const code = normalizeCode(payerCode);
+      const canon = code ? canonicalCompareCode(code) : '';
+      return (
+        (code ? effChainsMap.get(code) ?? (canon ? effChainsTrimmed.get(canon) : undefined) : undefined) ??
+        (payerName ? effChainsByName.get(normalizeArabic(payerName)) : undefined)
+      );
+    };
+    const lookupBranch = (soldToCode: string): EffBranch | undefined => {
+      const code = normalizeCode(soldToCode);
+      if (!code) return undefined;
+      const canon = canonicalCompareCode(code);
+      return effBranchesMap.get(code) ?? (canon ? effBranchesTrimmed.get(canon) : undefined);
+    };
+    const lookupRep = (repCode: string): EffRep | undefined => {
+      const code = normalizeCode(repCode);
+      if (!code) return undefined;
+      const canon = canonicalCompareCode(code);
+      return effRepsMap.get(code) ?? (canon ? effRepsTrimmed.get(canon) : undefined);
+    };
+    const lookupItem = (itemCode: string): ParsedItemDef | undefined => {
+      const code = normalizeCode(itemCode);
+      if (!code) return undefined;
+      const canon = canonicalCompareCode(code);
+      return effItemsMap.get(code) ?? (canon ? effItemsTrimmed.get(canon) : undefined);
+    };
+
+    const allSalesRows = [...vf05nRows, ...zsalesRows];
+    const seenSectorsWithSales = new Set<string>();
+    const hasExplicitCatTargets = effCatTargets.length > 0;
+    const catTargetSectorsAvailable = new Set<string>();
+    const catTargetNormCatsBySector = new Map<string, Set<string>>();
+    const supAssignedSectorsInCatTargets = new Map<string, Set<string>>();
+
+    for (const ct of effCatTargets) {
+      const sec = canonicalizeSectorName(ct.sectorName);
+      if (sec) {
+        catTargetSectorsAvailable.add(sec);
+        const normCat = normCatText(ct.categoryName);
+        if (normCat) {
+          const set = catTargetNormCatsBySector.get(sec) ?? new Set<string>();
+          set.add(normCat);
+          catTargetNormCatsBySector.set(sec, set);
+        }
+        if (isSupTitle(ct.jobTitle)) {
+          const supN = normalizeArabic(ct.employeeName);
+          if (supN) {
+            const sSet = supAssignedSectorsInCatTargets.get(supN) ?? new Set<string>();
+            sSet.add(sec);
+            supAssignedSectorsInCatTargets.set(supN, sSet);
+          }
+        }
+      }
+    }
+
+    // Build item-defined normalized categories per sector + global union for multi-sector مدير إدارة
+    const itemNormCatsBySector = new Map<string, Set<string>>();
+    const allDefinedChainsNormCats = new Set<string>();
+    const allDefinedItemNormCats = new Set<string>();
+    for (const it of effItemsMap.values()) {
+      const cChain = normCatText(it.chainsCategory);
+      if (cChain) {
+        allDefinedChainsNormCats.add(cChain);
+        allDefinedItemNormCats.add(cChain);
+        for (const sec of ['التوريد المباشر', 'التوريد المركزي']) {
+          const sSet = itemNormCatsBySector.get(sec) ?? new Set<string>();
+          sSet.add(cChain);
+          itemNormCatsBySector.set(sec, sSet);
+        }
+      }
+      const cArmy = normCatText(it.armyCategory || it.chainsCategory);
+      if (cArmy) {
+        allDefinedItemNormCats.add(cArmy);
+        const sSet = itemNormCatsBySector.get('الجيش') ?? new Set<string>();
+        sSet.add(cArmy);
+        itemNormCatsBySector.set('الجيش', sSet);
+      }
+      const cTop = normCatText(it.topRetailCategory || it.chainsCategory);
+      if (cTop) {
+        allDefinedItemNormCats.add(cTop);
+        const sSet = itemNormCatsBySector.get('التوب ريتيل') ?? new Set<string>();
+        sSet.add(cTop);
+        itemNormCatsBySector.set('التوب ريتيل', sSet);
+      }
+    }
+
+    const isMultiSectorScope = (rawSector: string): boolean => {
+      const trimmed = String(rawSector || '').trim();
+      if (!trimmed) return true;
+      const n = normalizeArabic(trimmed);
+      if (
+        n === 'الكل' ||
+        n === 'all' ||
+        n.includes('كل القطاعات') ||
+        n.includes('جميع القطاعات') ||
+        n.includes('متعدد القطاعات') ||
+        n === 'متعدد'
+      ) {
+        return true;
+      }
+      if (/[+/\\،,&]/.test(trimmed)) {
+        const parts = trimmed
+          .split(/[+/\\،,&]+/)
+          .map((p) => canonicalizeSectorName(p))
+          .filter(Boolean);
+        if (parts.length >= 2 && parts.every((p) => effSectorsSet.has(p))) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Track sold item codes so master catalog scan avoids duplicate sales-row notifications
+    const soldFlaggedItemKeys = new Set<string>();
+
+    // Single-pass scan across all VF05N & Zsales_Price sales records
+    for (const r of allSalesRows) {
+      const isVf = r.sourceType === 'VF05N';
+      const chainDef = lookupChain(r.payerCode, r.payerName);
+      const branchDef = isVf ? lookupBranch(r.soldToCode) : undefined;
+      const effectiveRepCode = normalizeCode(r.repCode || branchDef?.repCode || '');
+      const repDef = lookupRep(effectiveRepCode);
+      const resolvedSec = chainDef ? canonicalizeSectorName(chainDef.sectorName) : canonicalizeSectorName(r.resolvedSector || '');
+      if (resolvedSec) seenSectorsWithSales.add(resolvedSec);
+
+      // Level 1: Sector
+      if (!resolvedSec) {
+        sectorBucket.salesAffected++;
+        sectorBucket.salesValue += r.salesValue;
+        const idKey = normalizeCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون كود)';
+        addIssueExample(
+          sectorBucket,
+          `UNLINKED::${idKey}`,
+          r.payerCode ? `${r.payerCode} - ${r.payerName || 'بدون اسم'}` : r.payerName || '(بدون كود عميل)',
+          'سجل مبيعات غير مرتبط بقطاع',
+          `المصدر ${r.sourceType}: كود العميل/السلسلة غير معرف في تعريف الادارات والقطاعات`,
+          1,
+          r.salesValue
+        );
+      } else if (!effSectorsSet.has(resolvedSec)) {
+        sectorBucket.salesAffected++;
+        sectorBucket.salesValue += r.salesValue;
+        addIssueExample(
+          sectorBucket,
+          `UNKNOWN_SEC::${resolvedSec}`,
+          resolvedSec,
+          'قطاع غير معرف في جدول القطاعات',
+          `ورد في ${r.sourceType} وغير مدرج في ورقة القطاعات`,
+          1,
+          r.salesValue
+        );
+      }
+
+      // Level 2: Department (chain -> explicit department)
+      if (!chainDef) {
+        deptBucket.salesAffected++;
+        deptBucket.salesValue += r.salesValue;
+        const idKey = normalizeCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون كود)';
+        addIssueExample(
+          deptBucket,
+          `NO_CHAIN::${idKey}`,
+          r.payerCode ? `${r.payerCode} - ${r.payerName || 'بدون اسم'}` : r.payerName || '(بدون كود عميل)',
+          'عميل/سلسلة غير مرتبط بإدارة',
+          `المصدر ${r.sourceType}: لا يوجد تعريف في جدول الإدارات والسلاسل`,
+          1,
+          r.salesValue
+        );
+      } else if (chainDef.hasExplicitDept === false || !String(chainDef.departmentName || '').trim()) {
+        deptBucket.salesAffected++;
+        deptBucket.salesValue += r.salesValue;
+        addIssueExample(
+          deptBucket,
+          `EMPTY_DEPT::${chainDef.chainCode}`,
+          `${chainDef.chainCode} - ${chainDef.chainName}`,
+          'سلسلة بدون اسم إدارة محدد',
+          `القطاع: ${chainDef.sectorName || 'غير محدد'} — عمود الإدارة فارغ`,
+          1,
+          r.salesValue
+        );
+      }
+
+      // Level 3: Supervision (مشرف قطاع / مدير قطاع)
+      const resolvedSup =
+        (isValidSup(chainDef?.supervisorName) ? chainDef!.supervisorName.trim() : '') ||
+        (isValidSup(branchDef?.supervisorName) ? branchDef!.supervisorName.trim() : '') ||
+        (isValidSup(repDef?.supervisorName) ? repDef!.supervisorName.trim() : '');
+      if (!resolvedSup) {
+        supBucket.salesAffected++;
+        supBucket.salesValue += r.salesValue;
+        const entLabel = chainDef
+          ? `${chainDef.chainName} (${chainDef.chainCode})`
+          : r.payerCode || r.payerName || '(بدون جهة)';
+        addIssueExample(
+          supBucket,
+          `NO_SUP::${normalizeCode(chainDef?.chainCode || r.payerCode || entLabel)}`,
+          entLabel,
+          'سجل مبيعات بدون مشرف قطاع',
+          `المصدر ${r.sourceType} (${resolvedSec || 'قطاع غير محدد'}) — لم يُحدد مشرف على السلسلة أو الفرع أو المندوب`,
+          1,
+          r.salesValue
+        );
+      }
+
+      // Level 4: Sales Rep
+      if (!effectiveRepCode) {
+        repBucket.salesAffected++;
+        repBucket.salesValue += r.salesValue;
+        addIssueExample(
+          repBucket,
+          `MISSING_REP_CODE::${r.sourceType}`,
+          `(${r.sourceType}) بدون كود مندوب`,
+          'كود مندوب مفقود في سجل المبيعات',
+          'العمود الخاص بكود المندوب فارغ ولا يوجد إسناد على الفرع',
+          1,
+          r.salesValue
+        );
+      } else if (!repDef) {
+        repBucket.salesAffected++;
+        repBucket.salesValue += r.salesValue;
+        addIssueExample(
+          repBucket,
+          `UNKNOWN_REP::${effectiveRepCode}`,
+          effectiveRepCode,
+          'مندوب غير معرف في تعريف مندوبى البيع',
+          `المصدر ${r.sourceType} (${resolvedSec || 'غير محدد'}) — الكود غير مسجل بجدول المناديب`,
+          1,
+          r.salesValue
+        );
+      }
+
+      // Level 5: Branch (VF05N Sold-to Party)
+      if (isVf) {
+        if (!normalizeCode(r.soldToCode)) {
+          branchBucket.salesAffected++;
+          branchBucket.salesValue += r.salesValue;
+          addIssueExample(
+            branchBucket,
+            'VF_EMPTY_BRANCH',
+            '(بدون كود فرع)',
+            'سجل VF05N بدون Sold-to Party',
+            'عمود كود الفرع فارغ في ورقة VF05N (2)',
+            1,
+            r.salesValue
+          );
+        } else if (!branchDef) {
+          branchBucket.salesAffected++;
+          branchBucket.salesValue += r.salesValue;
+          const bKey = normalizeCode(r.soldToCode);
+          addIssueExample(
+            branchBucket,
+            `UNKNOWN_BRANCH::${bKey}`,
+            `${bKey}${r.soldToName ? ` - ${r.soldToName}` : ''}`,
+            'فرع غير معرف في تعريف الفروع و الاهداف',
+            `غير مرتبط بجدول الفروع (${resolvedSec || 'غير محدد'})`,
+            1,
+            r.salesValue
+          );
+        }
+      }
+
+      // Level 6: Items & Categories (`Zsales_Price (2)`)
+      if (!isVf) {
+        const iCode = normalizeCode(r.itemCode);
+        const itemDef = lookupItem(iCode);
+        if (!iCode) {
+          itemBucket.salesAffected++;
+          itemBucket.salesValue += r.salesValue;
+          addIssueExample(
+            itemBucket,
+            'ZS_EMPTY_ITEM',
+            '(بدون كود صنف)',
+            'سجل مبيعات بدون كود صنف',
+            'عمود Material فارغ في Zsales_Price (2)',
+            1,
+            r.salesValue
+          );
+        } else if (!itemDef) {
+          itemBucket.salesAffected++;
+          itemBucket.salesValue += r.salesValue;
+          soldFlaggedItemKeys.add(iCode);
+          addIssueExample(
+            itemBucket,
+            `UNKNOWN_ITEM::${iCode}`,
+            `${iCode}${r.itemName ? ` - ${r.itemName}` : ''}`,
+            'صنف غير معرف في تعريف الاصناف',
+            'الصنف ورد في Zsales_Price (2) وغير موجود بجدول الأصناف',
+            1,
+            r.salesValue
+          );
+        } else {
+          const classA = classifyClassA(itemDef.categoryName);
+          const needsSectorCat =
+            resolvedSec === 'التوب ريتيل'
+              ? !String(itemDef.topRetailCategory || '').trim()
+              : resolvedSec === 'الجيش'
+                ? !String(itemDef.armyCategory || '').trim()
+                : resolvedSec === 'التوريد المباشر' || resolvedSec === 'التوريد المركزي'
+                  ? !String(itemDef.chainsCategory || '').trim()
+                  : false;
+          if (classA === 'other' || needsSectorCat) {
+            itemBucket.salesAffected++;
+            itemBucket.salesValue += r.salesValue;
+            soldFlaggedItemKeys.add(normalizeCode(itemDef.itemCode));
+            if (classA === 'other') {
+              addIssueExample(
+                itemBucket,
+                `NO_CLASS_A::${itemDef.itemCode}`,
+                `${itemDef.itemCode} - ${itemDef.itemName}`,
+                'نقص التصنيف A (صناعي / تجاري)',
+                `القيمة الحالية: "${itemDef.categoryName || 'فارغ'}"`,
+                1,
+                r.salesValue
+              );
+            } else {
+              const secColLabel =
+                resolvedSec === 'التوب ريتيل'
+                  ? 'التوب ريتيل'
+                  : resolvedSec === 'الجيش'
+                    ? 'تصنيف الجيش'
+                    : 'تصنيف السلاسل';
+              addIssueExample(
+                itemBucket,
+                `NO_SEC_CAT::${itemDef.itemCode}::${resolvedSec}`,
+                `${itemDef.itemCode} - ${itemDef.itemName}`,
+                `نقص ${secColLabel}`,
+                `الصنف مباع في قطاع ${resolvedSec} بدون تحديد الفئة الخاصة بالقطاع`,
+                1,
+                r.salesValue
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Master reference integrity checks across all 6 levels
+    // 1. Master Sector checks
+    for (const c of effChainsMap.values()) {
+      const sec = canonicalizeSectorName(c.sectorName);
+      if (!sec || !effSectorsSet.has(sec)) {
+        sectorBucket.masterAffected++;
+        addIssueExample(
+          sectorBucket,
+          `M_CHAIN_SEC::${c.chainCode}`,
+          `${c.chainCode} - ${c.chainName}`,
+          'سلسلة بقطاع غير معرف',
+          `تعريف الادارات والقطاعات: "${c.sectorName || 'فارغ'}"`,
+          1,
+          0
+        );
+      }
+    }
+    for (const b of effBranchesMap.values()) {
+      const sec = canonicalizeSectorName(b.sectorName);
+      if (!sec || !effSectorsSet.has(sec)) {
+        sectorBucket.masterAffected++;
+        addIssueExample(
+          sectorBucket,
+          `M_BRANCH_SEC::${b.branchCode}`,
+          `${b.branchCode} - ${b.branchName}`,
+          'فرع بقطاع غير معرف',
+          `تعريف الفروع: "${b.sectorName || 'فارغ'}"`,
+          1,
+          0
+        );
+      }
+    }
+    for (const r of effRepsMap.values()) {
+      const sec = canonicalizeSectorName(r.sectorName);
+      if (!sec || !effSectorsSet.has(sec)) {
+        sectorBucket.masterAffected++;
+        addIssueExample(
+          sectorBucket,
+          `M_REP_SEC::${r.repCode}`,
+          `${r.repCode} - ${r.repName}`,
+          'مندوب بدون قطاع معرف',
+          `تعريف مندوبى البيع: "${r.sectorName || 'فارغ'}"`,
+          1,
+          0
+        );
+      }
+    }
+
+    // 2. Master Department & مدير إدارة checks
+    for (const c of effChainsMap.values()) {
+      if (c.hasExplicitDept === false || !String(c.departmentName || '').trim()) {
+        deptBucket.masterAffected++;
+        addIssueExample(
+          deptBucket,
+          `M_CHAIN_DEPT::${c.chainCode}`,
+          `${c.chainCode} - ${c.chainName}`,
+          'تعريف سلسلة بدون إدارة',
+          `ورقة تعريف الادارات والقطاعات — القطاع: ${c.sectorName || 'غير محدد'}`,
+          1,
+          0
+        );
+      }
+    }
+    for (const ct of effCatTargets) {
+      if (!isDeptMgrTitle(ct.jobTitle)) continue;
+      const multiSector = isMultiSectorScope(ct.sectorName);
+      const sec = multiSector ? '' : canonicalizeSectorName(ct.sectorName);
+      const empDisplay = ct.employeeName || ct.employeeCode || '(بدون اسم)';
+      const hasValidEmp =
+        Boolean(ct.employeeCode.trim()) ||
+        (Boolean(ct.employeeName.trim()) && normalizeArabic(ct.employeeName) !== normalizeArabic(ct.jobTitle));
+
+      if (!hasValidEmp) {
+        deptBucket.masterAffected++;
+        addIssueExample(
+          deptBucket,
+          `CT_DM_NO_EMP::${ct.categoryName}::${ct.sectorName}`,
+          `${ct.jobTitle} (${ct.categoryName || 'بدون فئة'})`,
+          'سجل مدير إدارة بدون اسم أو كود موظف',
+          `النطاق: ${multiSector ? 'نطاق متعدد القطاعات' : sec || ct.sectorName || 'غير محدد'}`,
+          1,
+          0
+        );
+      }
+
+      if (!multiSector && (!sec || !effSectorsSet.has(sec))) {
+        deptBucket.masterAffected++;
+        addIssueExample(
+          deptBucket,
+          `CT_DM_SEC::${empDisplay}`,
+          empDisplay,
+          'مدير إدارة بقطاع غير معرف',
+          `أهداف الفئات: "${ct.sectorName || 'فارغ'}"`,
+          1,
+          0
+        );
+      } else if (hasExplicitCatTargets) {
+        const nCat = normCatText(ct.categoryName);
+        if (!nCat) {
+          deptBucket.masterAffected++;
+          addIssueExample(
+            deptBucket,
+            `CT_DM_EMPTY_CAT::${empDisplay}`,
+            empDisplay,
+            'مدير إدارة بدون فئة محددة',
+            `النطاق: ${multiSector ? 'نطاق متعدد القطاعات' : sec}`,
+            1,
+            0
+          );
+        } else if (effItemsMap.size > 0) {
+          const secCats = sec ? itemNormCatsBySector.get(sec) : undefined;
+          const matchesItem = multiSector
+            ? allDefinedItemNormCats.has(nCat)
+            : (secCats?.has(nCat) ?? false) || allDefinedChainsNormCats.has(nCat);
+          if (!matchesItem) {
+            deptBucket.masterAffected++;
+            addIssueExample(
+              deptBucket,
+              `CT_DM_CAT::${empDisplay}::${nCat}`,
+              `${empDisplay} (${ct.categoryName})`,
+              'فئة غير مطابقة لمدير الإدارة',
+              multiSector
+                ? `الفئة "${ct.categoryName}" غير موجودة في جدول الأصناف (نطاق متعدد القطاعات)`
+                : `الفئة "${ct.categoryName}" غير موجودة في أصناف قطاع ${sec}`,
+              1,
+              0
+            );
+          }
+        }
+      }
+
+      const ctKey = `${ct.sectorName}\u0000${ct.jobTitle}\u0000${ct.employeeName}\u0000${ct.categoryName}`;
+      if (invalidCatTargetKeys.has(ctKey) || !Number.isFinite(ct.targetValue) || ct.targetValue < 0) {
+        deptBucket.masterAffected++;
+        addIssueExample(
+          deptBucket,
+          `CT_DM_BAD_TARGET::${empDisplay}::${ct.categoryName}`,
+          `${empDisplay} (${ct.categoryName})`,
+          'قيمة هدف غير صالحة لمدير الإدارة',
+          `النطاق: ${multiSector ? 'نطاق متعدد القطاعات' : sec || ct.sectorName} — يجب أن يكون الهدف رقماً >= 0`,
+          1,
+          0
+        );
+      }
+    }
+
+    // 3. Master Supervision checks (مشرف قطاع / مدير قطاع + conflicts)
+    for (const c of effChainsMap.values()) {
+      if (!isValidSup(c.supervisorName)) {
+        supBucket.masterAffected++;
+        addIssueExample(
+          supBucket,
+          `M_CHAIN_SUP::${c.chainCode}`,
+          `${c.chainCode} - ${c.chainName}`,
+          'سلسلة بدون مشرف قطاع',
+          `تعريف الادارات والقطاعات (${c.sectorName || 'غير محدد'})`,
+          1,
+          0
+        );
+      } else {
+        const supN = normalizeArabic(c.supervisorName);
+        const ctSecs = supAssignedSectorsInCatTargets.get(supN);
+        const cSec = canonicalizeSectorName(c.sectorName);
+        if (ctSecs && cSec && !ctSecs.has(cSec)) {
+          supBucket.masterAffected++;
+          addIssueExample(
+            supBucket,
+            `SUP_CROSS_CHAIN::${supN}::${cSec}`,
+            `${c.supervisorName} (${c.chainName})`,
+            'تعارض قطاع المشرف مع أهداف الفئات',
+            `مسجل على سلسلة في ${cSec} بينما قطاعه في أهداف الفئات: ${Array.from(ctSecs).join('، ')}`,
+            1,
+            0
+          );
+        }
+      }
+    }
+    for (const b of effBranchesMap.values()) {
+      if (!isValidSup(b.supervisorName)) {
+        supBucket.masterAffected++;
+        addIssueExample(
+          supBucket,
+          `M_BR_SUP::${b.branchCode}`,
+          `${b.branchCode} - ${b.branchName}`,
+          'فرع بدون مشرف قطاع',
+          `تعريف الفروع (${b.sectorName || 'غير محدد'})`,
+          1,
+          0
+        );
+      } else {
+        const supN = normalizeArabic(b.supervisorName);
+        const ctSecs = supAssignedSectorsInCatTargets.get(supN);
+        const bSec = canonicalizeSectorName(b.sectorName);
+        if (ctSecs && bSec && !ctSecs.has(bSec)) {
+          supBucket.masterAffected++;
+          addIssueExample(
+            supBucket,
+            `SUP_CROSS_BR::${supN}::${bSec}`,
+            `${b.supervisorName} (فرع ${b.branchCode})`,
+            'تعارض قطاع المشرف على الفرع مع أهداف الفئات',
+            `مسجل على فرع في ${bSec} بينما قطاعه في أهداف الفئات: ${Array.from(ctSecs).join('، ')}`,
+            1,
+            0
+          );
+        }
+      }
+    }
+    for (const ct of effCatTargets) {
+      if (isDeptMgrTitle(ct.jobTitle) || isRepTitle(ct.jobTitle)) continue;
+      const sec = canonicalizeSectorName(ct.sectorName);
+      if (!ct.jobTitle || ct.jobTitle === 'غير محدد') {
+        supBucket.masterAffected++;
+        addIssueExample(
+          supBucket,
+          `CT_NO_JOB::${ct.employeeName}`,
+          ct.employeeName || ct.employeeCode || '(بدون اسم)',
+          'مسمى وظيفي غير محدد في أهداف الفئات',
+          `القطاع: ${sec || 'غير محدد'} — الفئة: ${ct.categoryName}`,
+          1,
+          0
+        );
+      } else if (!sec || !effSectorsSet.has(sec)) {
+        supBucket.masterAffected++;
+        addIssueExample(
+          supBucket,
+          `CT_NO_SEC::${ct.employeeName}::${ct.jobTitle}`,
+          `${ct.employeeName} (${ct.jobTitle})`,
+          'مشرف / مدير قطاع بدون قطاع معرف',
+          `أهداف الفئات: "${ct.sectorName || 'فارغ'}"`,
+          1,
+          0
+        );
+      }
+    }
+
+    // 4. Master Sales Rep checks
+    for (const r of effRepsMap.values()) {
+      if (!isValidSup(r.supervisorName)) {
+        repBucket.masterAffected++;
+        addIssueExample(
+          repBucket,
+          `M_REP_SUP::${r.repCode}`,
+          `${r.repCode} - ${r.repName}`,
+          'مندوب بدون مشرف محدد',
+          `تعريف مندوبى البيع (${r.sectorName || 'غير محدد'})`,
+          1,
+          0
+        );
+      }
+    }
+    for (const b of effBranchesMap.values()) {
+      const bRep = normalizeCode(b.repCode);
+      if (bRep && !lookupRep(bRep)) {
+        repBucket.masterAffected++;
+        addIssueExample(
+          repBucket,
+          `M_BR_UNK_REP::${bRep}`,
+          `${bRep} (فرع ${b.branchCode})`,
+          'كود مندوب بالفرع غير معرف بجدول المناديب',
+          `الفرع "${b.branchName}" يشير لمندوب غير مسجل في تعريف مندوبى البيع`,
+          1,
+          0
+        );
+      }
+    }
+
+    // 5. Master Branch checks
+    for (const b of effBranchesMap.values()) {
+      const chCode = normalizeCode(b.chainCode);
+      const sameCodeChain = !chCode ? lookupChain(b.branchCode, b.chainName || b.branchName) : undefined;
+      const resolvedChain = chCode ? lookupChain(chCode, b.chainName) : sameCodeChain;
+      if (!chCode && !sameCodeChain) {
+        branchBucket.masterAffected++;
+        addIssueExample(
+          branchBucket,
+          `M_BR_NO_CHAIN::${b.branchCode}`,
+          `${b.branchCode} - ${b.branchName}`,
+          'فرع بدون كود سلسلة/إدارة',
+          `القطاع: ${b.sectorName || 'غير محدد'}`,
+          1,
+          0
+        );
+      } else if (chCode && !resolvedChain) {
+        branchBucket.masterAffected++;
+        addIssueExample(
+          branchBucket,
+          `M_BR_UNK_CHAIN::${b.branchCode}`,
+          `${b.branchCode} - ${b.branchName}`,
+          'كود السلسلة المرتبط بالفرع غير معرف',
+          `كود السلسلة "${chCode}" غير موجود في تعريف الادارات والقطاعات`,
+          1,
+          0
+        );
+      }
+    }
+
+    // 6. Master Items, Categories & Competition Equivalent Factors
+    for (const it of effItemsMap.values()) {
+      const code = normalizeCode(it.itemCode);
+      if (soldFlaggedItemKeys.has(code)) continue;
+      if (classifyClassA(it.categoryName) === 'other') {
+        itemBucket.masterAffected++;
+        addIssueExample(
+          itemBucket,
+          `M_NO_CLASS_A::${code}`,
+          `${code} - ${it.itemName}`,
+          'صنف بجدول الأصناف بدون التصنيف A',
+          `التصنيف الحالي: "${it.categoryName || 'فارغ'}" (يجب أن يكون صناعى أو تجارى)`,
+          1,
+          0
+        );
+      }
+    }
+    // Check category_targets category names match defined item categories in that sector (or across all items for multi-sector مدير إدارة)
+    if (effItemsMap.size > 0) {
+      for (const ct of effCatTargets) {
+        if (isRepTitle(ct.jobTitle)) continue;
+        const nCat = normCatText(ct.categoryName);
+        if (!nCat) continue;
+        const isDmMulti = isDeptMgrTitle(ct.jobTitle) && isMultiSectorScope(ct.sectorName);
+        if (isDmMulti) {
+          if (!allDefinedItemNormCats.has(nCat)) {
+            itemBucket.masterAffected++;
+            addIssueExample(
+              itemBucket,
+              `CT_CAT_NOMATCH::MULTI::${nCat}`,
+              `${ct.categoryName} (نطاق متعدد القطاعات)`,
+              'فئة في أهداف الفئات غير مطابقة لفئات الأصناف',
+              `مسندة إلى "${ct.employeeName}" (${ct.jobTitle}) ولا تطابق أي صنف معرف في جدول الأصناف`,
+              1,
+              0
+            );
+          }
+          continue;
+        }
+        const sec = canonicalizeSectorName(ct.sectorName);
+        if (!sec) continue;
+        const secCats = itemNormCatsBySector.get(sec);
+        const isDirectOrCentral = sec === 'التوريد المباشر' || sec === 'التوريد المركزي';
+        const matched =
+          (secCats?.has(nCat) ?? false) || (isDirectOrCentral && allDefinedChainsNormCats.has(nCat));
+        if (!matched) {
+          itemBucket.masterAffected++;
+          addIssueExample(
+            itemBucket,
+            `CT_CAT_NOMATCH::${sec}::${nCat}`,
+            `${ct.categoryName} (${sec})`,
+            'فئة في أهداف الفئات غير مطابقة لفئات الأصناف',
+            `مسندة إلى "${ct.employeeName}" (${ct.jobTitle}) ولا تطابق أي صنف في ${sec}`,
+            1,
+            0
+          );
+        }
+      }
+    }
+    // Check active competition items & equivalent factors
+    for (const ci of activeCompItems) {
+      const matchedItem = lookupItem(ci.itemCode);
+      if (!matchedItem) {
+        itemBucket.masterAffected++;
+        addIssueExample(
+          itemBucket,
+          `COMP_UNK_ITEM::${ci.itemCode}`,
+          `${ci.itemCode} - ${ci.itemName}`,
+          'صنف بالمسابقة غير معرف في تعريف الاصناف',
+          `المسابقة: ${ci.compName}`,
+          1,
+          0
+        );
+      } else {
+        if (!Number.isFinite(ci.equivalentFactor) || ci.equivalentFactor <= 0) {
+          itemBucket.masterAffected++;
+          addIssueExample(
+            itemBucket,
+            `COMP_BAD_FACTOR::${ci.itemCode}`,
+            `${ci.itemCode} - ${matchedItem.itemName}`,
+            'معامل الشدة المعيارية مفقود أو غير صالح',
+            `المسابقة: ${ci.compName} — القيمة الحالية: ${ci.equivalentFactor}`,
+            1,
+            0
+          );
+        }
+        if (classifyClassA(matchedItem.categoryName) === 'other') {
+          itemBucket.masterAffected++;
+          addIssueExample(
+            itemBucket,
+            `COMP_NO_CLASS_A::${ci.itemCode}`,
+            `${ci.itemCode} - ${matchedItem.itemName}`,
+            'صنف بالمسابقة بدون تصنيف A (صناعي / تجاري)',
+            `المسابقة: ${ci.compName}`,
+            1,
+            0
+          );
+        }
+      }
+    }
+
+    const finalizeLevel = (
+      key: DiagnosticLevelKey,
+      title: string,
+      subtitle: string,
+      checkedRecords: number,
+      bucket: LevelBucket,
+      cleanSummary: string
+    ): ValidationDiagnosticLevel => {
+      const examplesArr = Array.from(bucket.examples.values())
+        .map((ex) => ({
+          ...ex,
+          salesValue: Number(ex.salesValue.toFixed(2)),
+        }))
+        .sort((a, b) => {
+          const valDiff = Math.abs(b.salesValue) - Math.abs(a.salesValue);
+          if (Math.abs(valDiff) > 0.01) return valDiff;
+          return b.recordCount - a.recordCount;
+        });
+      const affectedRecords = bucket.salesAffected + bucket.masterAffected;
+      const affectedSalesValue = Number(bucket.salesValue.toFixed(2));
+      const distinctIssueCount = examplesArr.length;
+      const hasIssues = affectedRecords > 0 || distinctIssueCount > 0;
+      const summaryMessage = !hasIssues
+        ? cleanSummary
+        : bucket.salesAffected > 0 && bucket.masterAffected > 0
+          ? `تم رصد ${bucket.salesAffected} سجل مبيعات متأثر و${bucket.masterAffected} تعريف مرجعي ناقص (${distinctIssueCount} حالة).`
+          : bucket.salesAffected > 0
+            ? `تم رصد ${bucket.salesAffected} سجل مبيعات متأثر موزعة على ${distinctIssueCount} قيمة/كود غير مطابق.`
+            : `تم رصد ${bucket.masterAffected} سجل مرجعي ناقص أو غير مطابق (${distinctIssueCount} حالة).`;
+
+      return {
+        key,
+        title,
+        subtitle,
+        status: hasIssues ? 'warning' : 'clean',
+        hasIssues,
+        checkedRecords,
+        affectedRecords,
+        affectedSalesValue,
+        distinctIssueCount,
+        summaryMessage,
+        examples: examplesArr.slice(0, 20),
+      };
+    };
+
+    const levels: ValidationDiagnosticLevel[] = [
+      finalizeLevel(
+        'sector',
+        '1. القطاع (Sectors)',
+        'مطابقة سجلات المبيعات والجداول التعريفية مع جدول القطاعات المعتمد',
+        allSalesRows.length + effChainsMap.size + effBranchesMap.size + effRepsMap.size,
+        sectorBucket,
+        'جميع السجلات والتعريفات مرتبطة بقطاعات معتمدة ومعرفة دون نقص.'
+      ),
+      finalizeLevel(
+        'department',
+        '2. الإدارة (Departments / مدير إدارة)',
+        'التحقق من ربط العملاء والسلاسل بالإدارات وسلامة تعريفات مدير الإدارة',
+        allSalesRows.length + effChainsMap.size,
+        deptBucket,
+        'جميع السلاسل وسجلات المبيعات مرتبطة بإدارات معرفة ومطابقة.'
+      ),
+      finalizeLevel(
+        'supervision',
+        '3. باقي المستويات الإدارية والإشرافية (مدير قطاع / مشرف قطاع)',
+        'فحص إسناد المشرفين ومديري القطاعات ومطابقة قطاعاتهم مع أهداف الفئات',
+        allSalesRows.length + effChainsMap.size + effBranchesMap.size + effCatTargets.length,
+        supBucket,
+        'جميع السجلات والمستويات الإشرافية مسندة بمشرفين ومديرين متطابقين.'
+      ),
+      finalizeLevel(
+        'sales_rep',
+        '4. المندوب (Sales Reps)',
+        'مطابقة أكواد المناديب في المبيعات والفروع مع جدول تعريف مندوبى البيع',
+        allSalesRows.length + effRepsMap.size,
+        repBucket,
+        'جميع أكواد المناديب في الفواتير والفروع معرفة ومطابقة بجدول المناديب.'
+      ),
+      finalizeLevel(
+        'branch',
+        '5. الفرع (Branches / Sold-to Party)',
+        'مطابقة أكواد الفروع في VF05N (2) وربط الفروع بالسلاسل والقطاعات',
+        vf05nRows.length + effBranchesMap.size,
+        branchBucket,
+        'جميع فروع VF05N (2) وجدول الفروع معرفة ومرتبطة بالسلاسل بنجاح.'
+      ),
+      finalizeLevel(
+        'items_categories',
+        '6. الأصناف والفئات والتصنيف A ومعامل الشدة',
+        'فحص أصناف Zsales_Price (2) والتصنيف (صناعي/تجاري) وفئات القطاعات ومعامل الشدة المعيارية',
+        zsalesRows.length + effItemsMap.size + activeCompItems.length,
+        itemBucket,
+        'جميع الأصناف والفئات والتصنيف A ومعاملات الشدة المعيارية سليمة ومطابقة.'
+      ),
+    ];
+
+    const cleanLevelsCount = levels.filter((l) => !l.hasIssues).length;
+    const warningLevelsCount = levels.length - cleanLevelsCount;
+    const totalAffectedRecords = levels.reduce((acc, l) => acc + l.affectedRecords, 0);
+
+    return {
+      checkedAt: new Date().toISOString(),
+      totalSalesRecordsScanned: allSalesRows.length,
+      totalMasterEntitiesScanned:
+        effSectorsSet.size +
+        effChainsMap.size +
+        effBranchesMap.size +
+        effRepsMap.size +
+        effItemsMap.size +
+        effCatTargets.length,
+      cleanLevelsCount,
+      warningLevelsCount,
+      totalAffectedRecords,
+      hasAnyIssues: warningLevelsCount > 0,
+      levels,
+    };
+  };
+
+  const comprehensiveAudit = buildComprehensiveAudit();
+
   const totalSectorTargets = sectorsList.reduce((acc, s) => acc + s.monthlyTarget, 0);
   const directBranchesTargetTotal = branchesList.reduce((acc, b) => acc + b.branchTarget, 0);
 
@@ -2463,17 +3704,8 @@ export function validateExcelBuffer(
       role: u.role,
       allowedSectors: u.allowedSectors,
     })),
+    comprehensiveAudit,
   };
-
-  const hasGlobalCategoryTargetsSheet = categoryTargetSheets.some((sName) => inferSectorFromName(sName) === '');
-  const categoryTargetSectors = Array.from(
-    new Set(
-      [
-        ...categoryTargetSheets.map((sName) => inferSectorFromName(sName)).filter(Boolean),
-        ...dedupedCategoryTargetsList.map((ct) => canonicalizeSectorName(ct.sectorName)).filter(Boolean),
-      ]
-    )
-  );
 
   if (canCommit) {
     stagedImports.set(validationToken, {
@@ -2732,15 +3964,25 @@ export function commitValidatedImport(
     const chainTrimmedLookup = new Map<string, StagedImportPayload['chains'][number]>();
     const chainByNameLookup = new Map<string, StagedImportPayload['chains'][number]>();
     for (const c of mergedChains) {
-      const trimmed = stripLeadingZeros(c.chainCode);
+      const trimmed = canonicalCompareCode(c.chainCode);
       if (trimmed && !chainTrimmedLookup.has(trimmed)) chainTrimmedLookup.set(trimmed, c);
       const normName = normalizeArabic(c.chainName);
       if (normName && !chainByNameLookup.has(normName)) chainByNameLookup.set(normName, c);
     }
     const branchTrimmedLookup = new Map<string, StagedImportPayload['branches'][number]>();
     for (const b of mergedBranches) {
-      const trimmed = stripLeadingZeros(b.branchCode);
+      const trimmed = canonicalCompareCode(b.branchCode);
       if (trimmed && !branchTrimmedLookup.has(trimmed)) branchTrimmedLookup.set(trimmed, b);
+    }
+    const repTrimmedLookup = new Map<string, StagedImportPayload['reps'][number]>();
+    for (const rp of mergedReps) {
+      const trimmed = canonicalCompareCode(rp.repCode);
+      if (trimmed && !repTrimmedLookup.has(trimmed)) repTrimmedLookup.set(trimmed, rp);
+    }
+    const itemTrimmedLookup = new Map<string, StagedImportPayload['items'][number]>();
+    for (const it of mergedItems) {
+      const trimmed = canonicalCompareCode(it.itemCode);
+      if (trimmed && !itemTrimmedLookup.has(trimmed)) itemTrimmedLookup.set(trimmed, it);
     }
 
     // 2. Partition Sales Records by extracted Year-Month (from billing_date):
@@ -2803,14 +4045,18 @@ export function commitValidatedImport(
 
         const chainMatch =
           (pCode ? mergedChainsMap.get(pCode) : undefined) ??
-          (pCode ? chainTrimmedLookup.get(stripLeadingZeros(pCode)) : undefined) ??
+          (pCode ? chainTrimmedLookup.get(canonicalCompareCode(pCode)) : undefined) ??
           (pName ? chainByNameLookup.get(normalizeArabic(pName)) : undefined);
         const branchMatch =
           (sCode ? mergedBranchesMap.get(sCode) : undefined) ??
-          (sCode ? branchTrimmedLookup.get(stripLeadingZeros(sCode)) : undefined);
+          (sCode ? branchTrimmedLookup.get(canonicalCompareCode(sCode)) : undefined);
         const effectiveRepCode = rCode || branchMatch?.repCode || '';
-        const repMatch = effectiveRepCode ? mergedRepsMap.get(effectiveRepCode) : undefined;
-        const itemMatch = iCode ? mergedItemsMap.get(iCode) : undefined;
+        const repMatch = effectiveRepCode
+          ? mergedRepsMap.get(effectiveRepCode) ?? repTrimmedLookup.get(canonicalCompareCode(effectiveRepCode))
+          : undefined;
+        const itemMatch = iCode
+          ? mergedItemsMap.get(iCode) ?? itemTrimmedLookup.get(canonicalCompareCode(iCode))
+          : undefined;
 
         retainedSales.push({
           sourceType: r.source_type,

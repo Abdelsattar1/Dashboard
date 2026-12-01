@@ -18,6 +18,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   Upload,
   Users,
@@ -73,6 +74,8 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   const [importMessage, setImportMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [mismatchPanelOpen, setMismatchPanelOpen] = useState(true);
   const [mismatchTab, setMismatchTab] = useState<'all' | 'sectors' | 'billing' | 'entities' | 'docs'>('all');
+  const [auditPanelOpen, setAuditPanelOpen] = useState(true);
+  const [expandedAuditLevels, setExpandedAuditLevels] = useState<Record<string, boolean>>({});
 
   // History state
   const [batches, setBatches] = useState<ImportBatchHistoryItem[]>([]);
@@ -161,6 +164,8 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
     setImportMessage(null);
     setMismatchPanelOpen(true);
     setMismatchTab('all');
+    setAuditPanelOpen(true);
+    setExpandedAuditLevels({});
     setValidating(true);
 
     try {
@@ -173,6 +178,13 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
       if (!res || !Array.isArray(res.sheets)) {
         throw new Error('استجابة الفحص من الخادم غير مكتملة');
       }
+      const nextExpanded: Record<string, boolean> = {};
+      for (const lvl of res.comprehensiveAudit?.levels ?? []) {
+        if (lvl.hasIssues) {
+          nextExpanded[lvl.key] = true;
+        }
+      }
+      setExpandedAuditLevels(nextExpanded);
       setReport({
         ...res,
         errors: Array.isArray(res.errors) ? res.errors : [],
@@ -1098,6 +1110,178 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Comprehensive 6-Level Diagnostic Audit (Non-blocking) */}
+              {report.comprehensiveAudit && (
+                <div className="p-5 border-b border-slate-200 bg-slate-50/40 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <ShieldCheck
+                        className={`w-5 h-5 shrink-0 mt-0.5 ${
+                          report.comprehensiveAudit.hasAnyIssues ? 'text-amber-600' : 'text-emerald-700'
+                        }`}
+                      />
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h5 className="text-xs font-bold text-slate-900">
+                            الفحص التشخيصي الشامل لمستويات النظام الستة (قبل الاعتماد)
+                          </h5>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                              report.comprehensiveAudit.hasAnyIssues
+                                ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            }`}
+                          >
+                            {report.comprehensiveAudit.cleanLevelsCount} / {report.comprehensiveAudit.levels.length} مستويات سليمة
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            تنبيه تشخيصي لا يمنع الاعتماد أو الإلغاء
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-0.5 font-num">
+                          تم فحص {formatNum(report.comprehensiveAudit.totalSalesRecordsScanned)} سجل مبيعات و
+                          {formatNum(report.comprehensiveAudit.totalMasterEntitiesScanned)} مرجع تعريفي مقابل الجداول المعتمدة في النظام.
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setAuditPanelOpen((v) => !v)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-bold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                    >
+                      <span>{auditPanelOpen ? 'طي التقرير التشخيصي' : 'عرض التقرير التشخيصي'}</span>
+                      {auditPanelOpen ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+
+                  {auditPanelOpen && (
+                    <div className="grid grid-cols-1 gap-2.5">
+                      {report.comprehensiveAudit.levels.map((lvl) => {
+                        const isExpanded = Boolean(expandedAuditLevels[lvl.key]);
+                        return (
+                          <div
+                            key={lvl.key}
+                            className={`rounded-xl border bg-white overflow-hidden ${
+                              lvl.hasIssues ? 'border-amber-200' : 'border-emerald-200/80'
+                            }`}
+                          >
+                            <div className="p-3.5 flex flex-wrap items-center justify-between gap-3">
+                              <div className="flex items-start gap-2.5 min-w-0">
+                                {lvl.hasIssues ? (
+                                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                ) : (
+                                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-xs font-bold text-slate-900">{lvl.title}</span>
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                        lvl.hasIssues
+                                          ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                          : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      }`}
+                                    >
+                                      {lvl.hasIssues ? 'توجد سجلات غير معرفة / غير متطابقة' : 'سليم ومطابق'}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 mt-0.5">{lvl.subtitle}</div>
+                                  <div
+                                    className={`text-[11px] font-medium mt-1 ${
+                                      lvl.hasIssues ? 'text-amber-900' : 'text-emerald-800'
+                                    }`}
+                                  >
+                                    {lvl.summaryMessage}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-4 text-[11px] font-num shrink-0">
+                                <div className="text-right">
+                                  <div className="text-slate-400 text-[10px]">المتأثر / المفحوص</div>
+                                  <div className={`font-bold ${lvl.hasIssues ? 'text-amber-900' : 'text-slate-700'}`}>
+                                    {formatNum(lvl.affectedRecords)} / {formatNum(lvl.checkedRecords)}
+                                  </div>
+                                </div>
+                                <div className="text-right">
+                                  <div className="text-slate-400 text-[10px]">القيمة المالية المتأثرة</div>
+                                  <div className={`font-bold ${lvl.affectedSalesValue !== 0 ? 'text-rose-700' : 'text-slate-600'}`} dir="ltr">
+                                    {lvl.affectedSalesValue !== 0 ? formatEGP(lvl.affectedSalesValue) : '—'}
+                                  </div>
+                                </div>
+                                {lvl.examples.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedAuditLevels((prev) => ({
+                                        ...prev,
+                                        [lvl.key]: !prev[lvl.key],
+                                      }))
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-amber-300 bg-amber-50/70 hover:bg-amber-100 text-amber-900 rounded-md cursor-pointer"
+                                  >
+                                    <span>
+                                      {isExpanded
+                                        ? 'إخفاء الأمثلة'
+                                        : `عرض الأمثلة (${formatNum(lvl.distinctIssueCount)})`}
+                                    </span>
+                                    {isExpanded ? (
+                                      <ChevronUp className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    )}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {isExpanded && lvl.examples.length > 0 && (
+                              <div className="border-t border-amber-100 bg-slate-50/60 overflow-x-auto">
+                                <table className="w-full text-[11px] text-right border-collapse">
+                                  <thead className="bg-slate-100/70 text-slate-600 border-b border-slate-200">
+                                    <tr>
+                                      <th className="py-2 px-3">الكود / الاسم المحدد</th>
+                                      <th className="py-2 px-3">نوع الخلل أو النقص</th>
+                                      <th className="py-2 px-3">التفاصيل والمصدر</th>
+                                      <th className="py-2 px-2.5">السجلات المتأثرة</th>
+                                      <th className="py-2 px-3">القيمة المالية</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-slate-100 bg-white">
+                                    {lvl.examples.map((ex, idx) => (
+                                      <tr key={`${lvl.key}-${idx}`} className="hover:bg-slate-50/70">
+                                        <td className="py-2 px-3 font-bold font-num text-slate-900">{ex.codeOrName}</td>
+                                        <td className="py-2 px-3">
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-[10px]">
+                                            {ex.issueType}
+                                          </span>
+                                        </td>
+                                        <td className="py-2 px-3 text-slate-600">{ex.detail}</td>
+                                        <td className="py-2 px-2.5 font-num font-semibold text-slate-800">
+                                          {formatNum(ex.recordCount)}
+                                        </td>
+                                        <td className="py-2 px-3 font-num font-semibold text-slate-800" dir="ltr">
+                                          {ex.salesValue !== 0 ? formatEGP(ex.salesValue) : '—'}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Monthly Periods Breakdown & Update Policy */}
               {(report.periodsDetected?.length ?? 0) > 0 && (
