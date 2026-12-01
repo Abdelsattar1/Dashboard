@@ -42,10 +42,10 @@ export const ORIGINAL_SECTORS = [
 
 export function normalizeArabic(input: string): string {
   return String(input || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
+    .replace(/[\u00A0\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ')
     .trim()
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآ]/g, 'ا')
+    .replace(/[أإآٱ]/g, 'ا')
     .replace(/ى/g, 'ي')
     .replace(/ة/g, 'ه')
     .replace(/\s+/g, ' ')
@@ -586,6 +586,8 @@ interface StagedImportPayload {
     targetValue: number;
   }>;
   hasCategoryTargetsSheet: boolean;
+  hasGlobalCategoryTargetsSheet: boolean;
+  categoryTargetSectors: string[];
   salesRecords: ParsedSalesRow[];
   importedUsers: Array<{ username: string; fullName: string; email: string | null; role: UserRole; allowedSectors: string[] }>;
 }
@@ -2446,6 +2448,16 @@ export function validateExcelBuffer(
     })),
   };
 
+  const hasGlobalCategoryTargetsSheet = categoryTargetSheets.some((sName) => inferSectorFromName(sName) === '');
+  const categoryTargetSectors = Array.from(
+    new Set(
+      [
+        ...categoryTargetSheets.map((sName) => inferSectorFromName(sName)).filter(Boolean),
+        ...dedupedCategoryTargetsList.map((ct) => canonicalizeSectorName(ct.sectorName)).filter(Boolean),
+      ]
+    )
+  );
+
   if (canCommit) {
     stagedImports.set(validationToken, {
       validationToken,
@@ -2459,6 +2471,8 @@ export function validateExcelBuffer(
       items: itemsList,
       categoryTargets: dedupedCategoryTargetsList,
       hasCategoryTargetsSheet: categoryTargetSheets.length > 0,
+      hasGlobalCategoryTargetsSheet,
+      categoryTargetSectors,
       salesRecords: [...vf05nRows, ...zsalesRows],
       importedUsers,
     });
@@ -2628,17 +2642,26 @@ export function commitValidatedImport(
         category_name: string;
         target_value: number;
       }>;
-      for (const ct of prevCatTargets) {
-        const cleanCt = {
-          sectorName: (ct.sector_name || '').trim(),
-          jobTitle: (ct.job_title || '').trim(),
-          employeeCode: (ct.employee_code || '').trim(),
-          employeeName: (ct.employee_name || '').trim(),
-          categoryName: (ct.category_name || '').trim(),
-          targetValue: ct.target_value,
-        };
-        const key = `${cleanCt.sectorName}\u0000${cleanCt.jobTitle}\u0000${cleanCt.employeeName}\u0000${cleanCt.categoryName}`;
-        mergedCatTargetsMap.set(key, cleanCt);
+      const replacedCatSectors = new Set(staged.categoryTargetSectors);
+      // Only carry over prior batch category_targets if the uploaded workbook omitted category_targets sheets,
+      // or for sectors not covered when only sector-specific category_targets sheets were uploaded.
+      if (!staged.hasCategoryTargetsSheet || !staged.hasGlobalCategoryTargetsSheet) {
+        for (const ct of prevCatTargets) {
+          const canonSec = canonicalizeSectorName(ct.sector_name || '');
+          if (staged.hasCategoryTargetsSheet && canonSec && replacedCatSectors.has(canonSec)) {
+            continue;
+          }
+          const cleanCt = {
+            sectorName: (ct.sector_name || '').trim(),
+            jobTitle: (ct.job_title || '').trim(),
+            employeeCode: (ct.employee_code || '').trim(),
+            employeeName: (ct.employee_name || '').trim(),
+            categoryName: (ct.category_name || '').trim(),
+            targetValue: ct.target_value,
+          };
+          const key = `${cleanCt.sectorName}\u0000${cleanCt.jobTitle}\u0000${cleanCt.employeeName}\u0000${cleanCt.categoryName}`;
+          mergedCatTargetsMap.set(key, cleanCt);
+        }
       }
     }
 

@@ -561,8 +561,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     });
   }, [participants, targetDrafts]);
 
-  // Live summary across visible sectors (non-overlapping)
-  const liveSummary = useMemo(() => {
+  // Base non-overlapping summary across visible sectors (used when roleFilter === 'ALL' and no search query)
+  const baseSectorSummary = useMemo(() => {
     const subRows = liveParticipants.filter((p) => !p.isAutoTarget);
     const sectors = Array.from(new Set(subRows.map((p) => p.sectorName).filter(Boolean)));
     let totalIndTarget = 0;
@@ -581,7 +581,6 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     const soldTotal = data?.summary.totalStandardSoldQty ?? 0;
 
     return {
-      totalSelectedItems: selectedItemDrafts.length,
       totalIndustrialSoldQty: indSoldTotal,
       totalCommercialSoldQty: comSoldTotal,
       totalStandardSoldQty: soldTotal,
@@ -597,7 +596,6 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     data?.summary.totalIndustrialSoldQty,
     data?.summary.totalCommercialSoldQty,
     data?.summary.totalStandardSoldQty,
-    selectedItemDrafts.length,
   ]);
 
   const filteredRows = useMemo(() => {
@@ -641,37 +639,49 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     if (roleFilter !== 'ALL' || distinctRoles.size <= 1) {
       let industrialSoldQty = 0;
       let commercialSoldQty = 0;
+      let totalStandardSoldQty = 0;
       let industrialTargetQty = 0;
       let commercialTargetQty = 0;
+      let totalTargetQty = 0;
       for (const r of filteredRows) {
         industrialSoldQty += r.industrialSoldQty;
         commercialSoldQty += r.commercialSoldQty;
+        totalStandardSoldQty += r.soldStandardQty;
         industrialTargetQty += r.industrialTargetQty;
         commercialTargetQty += r.commercialTargetQty;
+        totalTargetQty += r.targetQty;
       }
       industrialSoldQty = roundQty(industrialSoldQty);
       commercialSoldQty = roundQty(commercialSoldQty);
+      totalStandardSoldQty = roundQty(totalStandardSoldQty);
       industrialTargetQty = roundQty(industrialTargetQty);
       commercialTargetQty = roundQty(commercialTargetQty);
+      totalTargetQty = roundQty(totalTargetQty);
       return {
         industrialSoldQty,
         commercialSoldQty,
+        totalStandardSoldQty,
         industrialTargetQty,
         commercialTargetQty,
+        totalTargetQty,
         industrialAchievementPct: safeAchievementPct(industrialSoldQty, industrialTargetQty),
         commercialAchievementPct: safeAchievementPct(commercialSoldQty, commercialTargetQty),
+        overallAchievementPct: safeAchievementPct(totalStandardSoldQty, totalTargetQty),
         isDeduplicated: false,
       };
     }
 
     if (!searchText.trim()) {
       return {
-        industrialSoldQty: liveSummary.totalIndustrialSoldQty,
-        commercialSoldQty: liveSummary.totalCommercialSoldQty,
-        industrialTargetQty: liveSummary.totalIndustrialTargetQty,
-        commercialTargetQty: liveSummary.totalCommercialTargetQty,
-        industrialAchievementPct: liveSummary.industrialAchievementPct,
-        commercialAchievementPct: liveSummary.commercialAchievementPct,
+        industrialSoldQty: baseSectorSummary.totalIndustrialSoldQty,
+        commercialSoldQty: baseSectorSummary.totalCommercialSoldQty,
+        totalStandardSoldQty: baseSectorSummary.totalStandardSoldQty,
+        industrialTargetQty: baseSectorSummary.totalIndustrialTargetQty,
+        commercialTargetQty: baseSectorSummary.totalCommercialTargetQty,
+        totalTargetQty: baseSectorSummary.totalTargetQty,
+        industrialAchievementPct: baseSectorSummary.industrialAchievementPct,
+        commercialAchievementPct: baseSectorSummary.commercialAchievementPct,
+        overallAchievementPct: baseSectorSummary.overallAchievementPct,
         isDeduplicated: true,
       };
     }
@@ -681,14 +691,17 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     );
     let industrialTargetQty = 0;
     let commercialTargetQty = 0;
+    let totalTargetQty = 0;
     let industrialSoldQty = 0;
     let commercialSoldQty = 0;
+    let totalStandardSoldQty = 0;
 
     if (singleSectors.size > 0) {
       for (const sec of singleSectors) {
         const roll = computeSectorRollupSplitFromList(filteredRows, sec);
         industrialTargetQty += roll.ind;
         commercialTargetQty += roll.com;
+        totalTargetQty += roll.total;
         const secRows = filteredRows.filter((r) => r.sectorName === sec && r.roleKind !== 'department_manager');
         const repRows = secRows.filter((r) => r.roleKind === 'sales_rep');
         const supRows = secRows.filter((r) => r.roleKind === 'supervisor');
@@ -697,30 +710,55 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         for (const tr of tierRows) {
           industrialSoldQty += tr.industrialSoldQty;
           commercialSoldQty += tr.commercialSoldQty;
+          totalStandardSoldQty += tr.soldStandardQty;
         }
       }
     } else {
       for (const r of filteredRows) {
         industrialTargetQty += r.industrialTargetQty;
         commercialTargetQty += r.commercialTargetQty;
+        totalTargetQty += r.targetQty;
         industrialSoldQty += r.industrialSoldQty;
         commercialSoldQty += r.commercialSoldQty;
+        totalStandardSoldQty += r.soldStandardQty;
       }
     }
     industrialSoldQty = roundQty(industrialSoldQty);
     commercialSoldQty = roundQty(commercialSoldQty);
+    totalStandardSoldQty = roundQty(totalStandardSoldQty);
     industrialTargetQty = roundQty(industrialTargetQty);
     commercialTargetQty = roundQty(commercialTargetQty);
+    totalTargetQty = roundQty(totalTargetQty);
     return {
       industrialSoldQty,
       commercialSoldQty,
+      totalStandardSoldQty,
       industrialTargetQty,
       commercialTargetQty,
+      totalTargetQty,
       industrialAchievementPct: safeAchievementPct(industrialSoldQty, industrialTargetQty),
       commercialAchievementPct: safeAchievementPct(commercialSoldQty, commercialTargetQty),
+      overallAchievementPct: safeAchievementPct(totalStandardSoldQty, totalTargetQty),
       isDeduplicated: true,
     };
-  }, [filteredRows, roleFilter, searchText, liveSummary]);
+  }, [filteredRows, roleFilter, searchText, baseSectorSummary]);
+
+  // Keep KPI summary cards 100% consistent with active filters (sector, date range, roleFilter, searchText)
+  const liveSummary = useMemo(
+    () => ({
+      totalSelectedItems: selectedItemDrafts.length,
+      totalIndustrialSoldQty: exportTotals.industrialSoldQty,
+      totalCommercialSoldQty: exportTotals.commercialSoldQty,
+      totalStandardSoldQty: exportTotals.totalStandardSoldQty,
+      totalIndustrialTargetQty: exportTotals.industrialTargetQty,
+      totalCommercialTargetQty: exportTotals.commercialTargetQty,
+      totalTargetQty: exportTotals.totalTargetQty,
+      industrialAchievementPct: exportTotals.industrialAchievementPct,
+      commercialAchievementPct: exportTotals.commercialAchievementPct,
+      overallAchievementPct: exportTotals.overallAchievementPct,
+    }),
+    [selectedItemDrafts.length, exportTotals]
+  );
 
   const getExportMeta = () => {
     const roleFilterLabels: Record<RoleFilter, string> = {

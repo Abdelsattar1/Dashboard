@@ -1689,7 +1689,13 @@ function runTests() {
   // Restore rep301 target to 10 and test sector filter scoping
   saveCompetitionTargets(db, comp1.id, [{ participantKey: rep301.participantKey, targetQty: 10 }]);
   const directScoped = getCompetitionAnalytics(db, adminUser, comp1.id, { sector: 'التوريد المباشر' });
-  assert.ok(directScoped.participants.some((p) => p.roleKind === 'department_manager' && p.targetQty === 80));
+  const abdelDirectScoped = directScoped.participants.find(
+    (p) => p.roleKind === 'department_manager' && (p.employeeName.includes('عبدالستار') || p.employeeName.includes('عبد الستار'))
+  )!;
+  assert.ok(abdelDirectScoped, 'Direct Supply sector filter must include عبدالستار مصطفى');
+  assert.equal(abdelDirectScoped.sectorName, 'التوريد المباشر');
+  assert.equal(abdelDirectScoped.targetQty, 10, 'When filtered to التوريد المباشر, department manager target must reflect ONLY التوريد المباشر');
+  assert.equal(abdelDirectScoped.soldStandardQty, 3.33, 'When filtered to التوريد المباشر, department manager sold qty must reflect ONLY التوريد المباشر');
   assert.ok(!directScoped.participants.some((p) => p.roleKind === 'department_manager' && (p.employeeName.includes('رافت') || p.employeeName.includes('رأفت'))));
 
   // 17c. Zero-quantity preservation: competition with ITM-C (0 sales) keeps every participant with 0
@@ -2402,11 +2408,15 @@ function runTests() {
       ['التوريد المباشر', 'مدير قطاع', 'محمد فؤاد', 'كيك + كرواسون', 0],
       ['التوريد المركزي', 'مدير قطاع', 'مصطفى مناع', 'بسكويت + حلويات', 0],
       ['التوريد المركزي', 'مدير قطاع', 'محمد الملا', 'مشروبات ساخنة', 0],
-      // Army & Top Retail sector managers MUST see full sector even if only one category row appears in category_targets!
-      ['الجيش', 'مدير قطاع', 'قائد الجيش', 'بسكويت + حلويات', 0],
-      ['التوب ريتيل', 'مدير قطاع', 'مدير التوب', 'بسكويت + حلويات', 0],
+      ['الجيش', 'مدير قطاع', 'قائد الجيش', 'جيش صناعى', 0],
+      ['الجيش', 'مدير قطاع', 'قائد الجيش', 'جيش تجارى', 0],
+      ['التوب ريتيل', 'مدير قطاع', 'مدير التوب', 'توب صناعى', 0],
+      ['التوب ريتيل', 'مدير قطاع', 'مدير التوب', 'توب تجارى', 0],
       ['التوريد المركزي', 'مدير إدارة', 'رأفت محمد', 'بسكويت + حلويات', 0],
+      ['التوريد المركزي', 'مدير إدارة', 'رأفت محمد', 'مشروبات ساخنة', 0],
       ['التوريد المباشر + الجيش + التوب ريتيل', 'مدير ادارة', 'عبد الستار مصطفي', 'بسكويت + حلويات', 0],
+      ['التوريد المباشر + الجيش + التوب ريتيل', 'مدير ادارة', 'عبد الستار مصطفي', 'كيك + كرواسون', 0],
+      ['التوريد المباشر + الجيش + التوب ريتيل', 'مدير ادارة', 'عبد الستار مصطفي', 'مشروبات ساخنة', 0],
     ]),
     'اهداف الفئات'
   );
@@ -2463,13 +2473,15 @@ function runTests() {
   assert.equal(mulla.industrialSoldQty, 0);
   assert.equal(mulla.commercialSoldQty, 5); // COM-2
 
-  // Sector Managers in الجيش & التوب ريتيل: full sector (NOT filtered down to a single category)!
+  // Sector Managers in الجيش & التوب ريتيل: scoped to their assigned categories in category_targets
   const armySecMgrCA = caRes1.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'قائد الجيش')!;
   const topSecMgrCA = caRes1.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'مدير التوب')!;
-  assert.equal(armySecMgrCA.industrialSoldQty, 4); // Full Army industrial
-  assert.equal(armySecMgrCA.commercialSoldQty, 2.5); // Full Army commercial (includes COM-2!)
-  assert.equal(topSecMgrCA.industrialSoldQty, 3); // Full Top Retail industrial (includes IND-2!)
-  assert.equal(topSecMgrCA.commercialSoldQty, 9); // Full Top Retail commercial
+  assert.deepEqual(armySecMgrCA.assignedCategories, ['جيش صناعى', 'جيش تجارى']);
+  assert.equal(armySecMgrCA.industrialSoldQty, 4);
+  assert.equal(armySecMgrCA.commercialSoldQty, 2.5);
+  assert.deepEqual(topSecMgrCA.assignedCategories, ['توب صناعى', 'توب تجارى']);
+  assert.equal(topSecMgrCA.industrialSoldQty, 3);
+  assert.equal(topSecMgrCA.commercialSoldQty, 9);
 
   // Department Managers: full scope split into industrial & commercial
   const abdelCA = caRes1.participants.find((p) => p.roleKind === 'department_manager' && p.employeeName.includes('عبد'))!;
@@ -3652,7 +3664,390 @@ function runTests() {
   // Also verify matched report leaves mismatchBreakdown undefined
   assert.equal(catParityReport.comparison.mismatchBreakdown, undefined);
 
-  console.log('All Sales BI Engine tests PASSED (29/29 assertion groups verified).');
+  // =========================================================================
+  // 30. Competitions Role-Based Class A Qty Calculation & Sector Filtering:
+  //     - Leadership (مشرف قطاع -> مدير قطاع -> مدير إدارة): STRICTLY scoped
+  //       to their assigned categories in `category_targets` AND authorized/filtered sector
+  //     - Sales Reps (مندوب مبيعات): NOT restricted by `category_targets` —
+  //       sums ALL actual Zsales_Price (2) competition items sold, split into صناعى / تجارى
+  // =========================================================================
+  const roleCompDb = createSeededTestDb();
+  const roleCompWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S2', 'التوريد المركزي'],
+      ['S3', 'الجيش'],
+      ['S4', 'التوب ريتيل'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 100000],
+      ['التوريد المركزي', 100000],
+      ['الجيش', 100000],
+      ['التوب ريتيل', 100000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+      ['CH-D1', 'سلسلة مباشر أ', 'ادارة مباشر أ', 'مشرف مباشر 1', 'التوريد المباشر'],
+      ['CH-D2', 'سلسلة مباشر ب', 'ادارة مباشر ب', 'مشرف مباشر 2', 'التوريد المباشر'],
+      ['CH-C1', 'سلسلة مركزي', 'ادارة مركزي', 'مشرف مركزي', 'التوريد المركزي'],
+      ['CH-A1', 'سلسلة جيش', 'ادارة جيش', 'مشرف جيش', 'الجيش'],
+      ['CH-T1', 'سلسلة توب', 'ادارة توب', 'مشرف توب', 'التوب ريتيل'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      ['التوريد المباشر', 'BR-D1', 'فرع مباشر 1', 'CH-D1', 'سلسلة مباشر أ', 'REP-D1', 'مندوب مباشر 1', 'مشرف مباشر 1', 1000],
+      ['التوريد المباشر', 'BR-D2', 'فرع مباشر 2', 'CH-D2', 'سلسلة مباشر ب', 'REP-D2', 'مندوب مباشر 2', 'مشرف مباشر 2', 1000],
+      ['التوريد المركزي', 'BR-C1', 'فرع مركزي 1', 'CH-C1', 'سلسلة مركزي', 'REP-C1', 'مندوب مركزي 1', 'مشرف مركزي', 1000],
+      ['الجيش', 'BR-A1', 'فرع جيش 1', 'CH-A1', 'سلسلة جيش', 'REP-A1', 'مندوب جيش 1', 'مشرف جيش', 1000],
+      ['التوب ريتيل', 'BR-T1', 'فرع توب 1', 'CH-T1', 'سلسلة توب', 'REP-T1', 'مندوب توب 1', 'مشرف توب', 1000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+      ['REP-D1', 'مندوب مباشر 1', 'التوريد المباشر', 'مشرف مباشر 1', 0],
+      ['REP-D2', 'مندوب مباشر 2', 'التوريد المباشر', 'مشرف مباشر 2', 0],
+      ['REP-C1', 'مندوب مركزي 1', 'التوريد المركزي', 'مشرف مركزي', 0],
+      ['REP-A1', 'مندوب جيش 1', 'الجيش', 'مشرف جيش', 0],
+      ['REP-T1', 'مندوب توب 1', 'التوب ريتيل', 'مشرف توب', 0],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+      ['C-IND1', 'صناعي بسكويت', 'صناعى', 'فئة بسكويت', 'جيش صناعى أ', 'توب بسكويت'],
+      ['C-COM1', 'تجاري بسكويت', 'تجاري', 'فئة بسكويت', 'جيش تجارى أ', 'توب بسكويت'],
+      ['C-IND2', 'صناعي كيك', 'صناعي', 'فئة كيك', 'جيش صناعى ب', 'توب كيك'],
+      ['C-COM2', 'تجاري مشروبات', 'تجارى', 'فئة مشروبات', 'جيش تجارى ب', 'توب مشروبات'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+      ['BR-D1', 'CH-D1', '2026-11-25', 'REP-D1', 100, 1000],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+      // Direct REP-D1 (مشرف مباشر 1): C-IND1 (10 * 1 = 10), C-COM1 (8 * 1 = 8), C-IND2 (6 * 0.5 = 3), C-COM2 (4 * 2 = 8)
+      ['2026-11-25', 'CH-D1', 'C-IND1', 'REP-D1', 10, 0, 100],
+      ['2026-11-25', 'CH-D1', 'C-COM1', 'REP-D1', 8, 0, 80],
+      ['2026-11-25', 'CH-D1', 'C-IND2', 'REP-D1', 6, 0, 60],
+      ['2026-11-25', 'CH-D1', 'C-COM2', 'REP-D1', 4, 0, 40],
+      // Direct REP-D2 (مشرف مباشر 2): C-IND1 (5 * 1 = 5), C-COM2 (3 * 2 = 6)
+      ['2026-11-26', 'CH-D2', 'C-IND1', 'REP-D2', 5, 0, 50],
+      ['2026-11-26', 'CH-D2', 'C-COM2', 'REP-D2', 3, 0, 30],
+      // Central REP-C1: C-IND1 (2 * 1 = 2), C-COM2 (5 * 2 = 10)
+      ['2026-11-25', 'CH-C1', 'C-IND1', 'REP-C1', 2, 0, 20],
+      ['2026-11-25', 'CH-C1', 'C-COM2', 'REP-C1', 5, 0, 50],
+      // Army REP-A1: C-IND1 (7 * 1 = 7, جيش صناعى أ), C-IND2 (4 * 0.5 = 2, جيش صناعى ب), C-COM1 (9 * 1 = 9, جيش تجارى أ), C-COM2 (1 * 2 = 2, جيش تجارى ب)
+      ['2026-11-25', 'CH-A1', 'C-IND1', 'REP-A1', 7, 0, 70],
+      ['2026-11-25', 'CH-A1', 'C-IND2', 'REP-A1', 4, 0, 40],
+      ['2026-11-25', 'CH-A1', 'C-COM1', 'REP-A1', 9, 0, 90],
+      ['2026-11-25', 'CH-A1', 'C-COM2', 'REP-A1', 1, 0, 10],
+      // Top Retail REP-T1: C-IND1 (4 * 1 = 4, توب بسكويت), C-COM1 (6 * 1 = 6, توب بسكويت), C-COM2 (2 * 2 = 4, توب مشروبات)
+      ['2026-11-25', 'CH-T1', 'C-IND1', 'REP-T1', 4, 0, 40],
+      ['2026-11-25', 'CH-T1', 'C-COM1', 'REP-T1', 6, 0, 60],
+      ['2026-11-25', 'CH-T1', 'C-COM2', 'REP-T1', 2, 0, 20],
+    ]),
+    'Zsales_Price (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    roleCompWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+      // Two Direct Supply supervisors both have `فئة بسكويت`, only sup 1 also has `فئة كيك`
+      ['التوريد المباشر', 'مشرف قطاع', 'SUP-D1', 'مشرف مباشر 1', 'فئة بسكويت', 0],
+      ['التوريد المباشر', 'مشرف قطاع', 'SUP-D1', 'مشرف مباشر 1', 'فئة كيك', 0],
+      ['التوريد المباشر', 'مشرف قطاع', 'SUP-D2', 'مشرف مباشر 2', 'فئة بسكويت', 0],
+      // Army supervisor & sector manager assigned ONLY `جيش صناعى أ` and `جيش تجارى أ` (excludes ب!)
+      ['الجيش', 'مشرف قطاع', 'SUP-A1', 'مشرف جيش', 'جيش صناعى أ', 0],
+      ['الجيش', 'مدير قطاع', 'MGR-A1', 'مدير قطاع الجيش', 'جيش صناعى أ', 0],
+      ['الجيش', 'مدير قطاع', 'MGR-A1', 'مدير قطاع الجيش', 'جيش تجارى أ', 0],
+      // Top Retail sector manager assigned ONLY `توب بسكويت` (excludes `توب مشروبات`)
+      ['التوب ريتيل', 'مدير قطاع', 'MGR-T1', 'مدير قطاع التوب', 'توب بسكويت', 0],
+      // Dept Mgr عبدالستار مصطفى assigned ONLY `فئة بسكويت` (excludes `فئة كيك` & `فئة مشروبات`!)
+      ['التوريد المباشر + الجيش + التوب ريتيل', 'مدير إدارة', 'DM-1', 'عبد الستار مصطفى', 'فئة بسكويت', 0],
+      // Dept Mgr رأفت محمد assigned ONLY `فئة مشروبات` in Central (excludes `فئة بسكويت`!)
+      ['التوريد المركزي', 'مدير إدارة', 'DM-2', 'رأفت محمد', 'فئة مشروبات', 0],
+      // Sales Rep REP-D1 appears in `category_targets` with ONLY `فئة بسكويت` -> MUST STILL see ALL items sold!
+      ['التوريد المباشر', 'مندوب مبيعات', 'REP-D1', 'مندوب مباشر 1', 'فئة بسكويت', 0],
+    ]),
+    'اهداف الفئات'
+  );
+
+  const roleCompReport = validateExcelBuffer(
+    XLSX.write(roleCompWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    'Role_Scoped_Competitions.xlsx'
+  );
+  assert.equal(roleCompReport.canCommit, true);
+  commitValidatedImport(roleCompDb, roleCompReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const roleComp = createCompetition(
+    roleCompDb,
+    { id: 1 },
+    {
+      name: 'مسابقة ضبط الأدوار والفئات',
+      items: [
+        { itemCode: 'C-IND1', itemName: 'صناعي بسكويت', equivalentFactor: 1 },
+        { itemCode: 'C-COM1', itemName: 'تجاري بسكويت', equivalentFactor: 1 },
+        { itemCode: 'C-IND2', itemName: 'صناعي كيك', equivalentFactor: 0.5 },
+        { itemCode: 'C-COM2', itemName: 'تجاري مشروبات', equivalentFactor: 2 },
+      ],
+    }
+  );
+
+  const rcAll = getCompetitionAnalytics(roleCompDb, adminUser, roleComp.id, { sector: 'ALL' });
+
+  // 1) Sales Reps are NOT restricted by `category_targets` -> REP-D1 gets ALL 4 items he actually sold!
+  const rcRepD1 = rcAll.participants.find((p) => p.roleKind === 'sales_rep' && p.employeeCode === 'REP-D1')!;
+  assert.deepEqual(rcRepD1.assignedCategories, [], 'Sales rep must never be restricted by category_targets');
+  assert.equal(rcRepD1.industrialSoldQty, 13, 'REP-D1 industrial: C-IND1(10) + C-IND2(3) = 13');
+  assert.equal(rcRepD1.commercialSoldQty, 16, 'REP-D1 commercial: C-COM1(8) + C-COM2(8) = 16');
+
+  // 2) Supervisors (`مشرف قطاع`) are scoped by `category_targets` + their supervised chains/sector
+  const rcSupD1 = rcAll.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'مشرف مباشر 1')!;
+  const rcSupD2 = rcAll.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'مشرف مباشر 2')!;
+  // `مشرف مباشر 1` has `فئة بسكويت` (shared with D2 -> chain D1 only: ind=10, com=8) + `فئة كيك` (sole assignee: ind=3, com=0) => ind=13, com=8 (excludes `فئة مشروبات` com=8!)
+  assert.deepEqual(rcSupD1.assignedCategories, ['فئة بسكويت', 'فئة كيك']);
+  assert.equal(rcSupD1.industrialSoldQty, 13);
+  assert.equal(rcSupD1.commercialSoldQty, 8);
+  // `مشرف مباشر 2` has ONLY `فئة بسكويت` (chain D2 only: ind=5, com=0; excludes `فئة مشروبات` com=6!)
+  assert.deepEqual(rcSupD2.assignedCategories, ['فئة بسكويت']);
+  assert.equal(rcSupD2.industrialSoldQty, 5);
+  assert.equal(rcSupD2.commercialSoldQty, 0);
+
+  const rcSupArmy = rcAll.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'مشرف جيش')!;
+  assert.deepEqual(rcSupArmy.assignedCategories, ['جيش صناعى أ']);
+  assert.equal(rcSupArmy.industrialSoldQty, 7, 'Army supervisor must only count C-IND1 (جيش صناعى أ), NOT C-IND2');
+  assert.equal(rcSupArmy.commercialSoldQty, 0);
+
+  // 3) Sector Managers (`مدير قطاع`) across Army & Top Retail strictly respect `category_targets`
+  const rcMgrArmy = rcAll.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'مدير قطاع الجيش')!;
+  assert.deepEqual(rcMgrArmy.assignedCategories, ['جيش صناعى أ', 'جيش تجارى أ']);
+  assert.equal(rcMgrArmy.industrialSoldQty, 7, 'Army sector manager excludes C-IND2 (جيش صناعى ب)');
+  assert.equal(rcMgrArmy.commercialSoldQty, 9, 'Army sector manager excludes C-COM2 (جيش تجارى ب)');
+
+  const rcMgrTop = rcAll.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'مدير قطاع التوب')!;
+  assert.deepEqual(rcMgrTop.assignedCategories, ['توب بسكويت']);
+  assert.equal(rcMgrTop.industrialSoldQty, 4);
+  assert.equal(rcMgrTop.commercialSoldQty, 6, 'Top Retail sector manager excludes C-COM2 (توب مشروبات)');
+
+  // 4) Department Managers (`مدير إدارة`) respect `category_targets` under `ALL` AND under single-sector filter!
+  const rcDmAbdelAll = rcAll.participants.find(
+    (p) => p.roleKind === 'department_manager' && p.employeeName.includes('عبد')
+  )!;
+  assert.deepEqual(rcDmAbdelAll.assignedCategories, ['فئة بسكويت']);
+  // `فئة بسكويت` across Direct (10+5=15 ind, 8 com) + Army (7 ind, 9 com) + Top (4 ind, 6 com) => 26 ind, 23 com!
+  assert.equal(rcDmAbdelAll.industrialSoldQty, 26);
+  assert.equal(rcDmAbdelAll.commercialSoldQty, 23);
+
+  const rcDmRafatAll = rcAll.participants.find(
+    (p) => p.roleKind === 'department_manager' && p.employeeName.includes('رأفت')
+  )!;
+  assert.deepEqual(rcDmRafatAll.assignedCategories, ['فئة مشروبات']);
+  assert.equal(rcDmRafatAll.industrialSoldQty, 0, 'رأفت must exclude فئة بسكويت (C-IND1)');
+  assert.equal(rcDmRafatAll.commercialSoldQty, 10, 'رأفت must count ONLY فئة مشروبات in Central Supply');
+
+  // Filter by `sector: 'التوريد المباشر'` -> excludes Central/Army/Top participants & scopes عبدالستار to Direct ONLY!
+  const rcDirectOnly = getCompetitionAnalytics(roleCompDb, adminUser, roleComp.id, { sector: 'التوريد المباشر' });
+  assert.ok(rcDirectOnly.participants.every((p) => p.sectorName === 'التوريد المباشر'));
+  const rcDmAbdelDirect = rcDirectOnly.participants.find((p) => p.roleKind === 'department_manager')!;
+  assert.equal(rcDmAbdelDirect.industrialSoldQty, 15, 'Direct-filtered عبدالستار must count ONLY Direct فئة بسكويت (10+5=15)');
+  assert.equal(rcDmAbdelDirect.commercialSoldQty, 8, 'Direct-filtered عبدالستار must count ONLY Direct فئة بسكويت (8)');
+
+  // Date range filter (`2026-11-26` only -> only REP-D2 has sales on that date!)
+  const rcDateFiltered = getCompetitionAnalytics(roleCompDb, adminUser, roleComp.id, {
+    sector: 'التوريد المباشر',
+    startDate: '2026-11-26',
+    endDate: '2026-11-26',
+  });
+  assert.equal(rcDateFiltered.summary.totalIndustrialSoldQty, 5);
+  assert.equal(rcDateFiltered.summary.totalCommercialSoldQty, 6);
+  assert.equal(rcDateFiltered.participants.find((p) => p.employeeCode === 'REP-D1')!.industrialSoldQty, 0);
+  assert.equal(rcDateFiltered.participants.find((p) => p.employeeCode === 'REP-D2')!.commercialSoldQty, 6);
+
+  // =========================================================================
+  // 31. Regression: Central Supply Supervisor Roster Isolation & Category Qty
+  //     - `احمد زينهم` on Central branches / prior-import category_targets must NOT appear in Central Supply
+  //     - `أحمد سيد` assigned ["متنوع", "مشروبات باردة", "مشروبات ساخنة"] (with Arabic variants)
+  //       must calculate exact commercial sold qty (`849.708`) and summary total (`849.708`)
+  // =========================================================================
+  const regDb = createSeededTestDb();
+  const buildCentralRegWb = (includeStaleZeinhomInCentralCatTargets: boolean) => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['S1', 'التوريد المباشر'],
+        ['S2', 'التوريد المركزي'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 100000],
+        ['التوريد المركزي', 100000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+        ['CH-Z1', 'سلسلة مباشر', 'ادارة مباشر', 'احمد زينهم', 'التوريد المباشر'],
+        ['CH-C10', 'الشريف للجملة', 'ادارة مركزي', 'كمال رضا', 'التوريد المركزي'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+        ['التوريد المباشر', 'BR-Z1', 'فرع مباشر 1', 'CH-Z1', 'سلسلة مباشر', 'REP-Z1', 'مندوب مباشر', 'احمد زينهم', 1000],
+        // Stale branch row mentioning `احمد زينهم` under `التوريد المركزي` (like Group 18)
+        ['التوريد المركزي', 'BR-C10', 'الشريف للجملة', 'CH-C10', 'الشريف للجملة', 'REP-C10', 'مندوب مركزي', 'احمد زينهم', 0],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['REP-Z1', 'مندوب مباشر', 'التوريد المباشر', 'احمد زينهم', 0],
+        ['REP-C10', 'مندوب مركزي', 'التوريد المركزي', 'احمد زينهم', 0],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل'],
+        ['COM-V1', 'صنف متنوع', 'تجارى', 'متنوع'],
+        ['COM-C1', 'مشروب بارد 1', 'تجارى', 'مشروبات  بارده'],
+        ['COM-C2', 'مشروب بارد 2', 'تجاري', 'مشروبات باردة'],
+        ['COM-H1', 'مشروب ساخن', 'تجارى', 'مشروبات ساخنه'],
+        ['IND-B1', 'بسكويت صناعى', 'صناعى', 'بسكويت'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['BR-C10', 'CH-C10', '2026-11-28', 'REP-C10', 100, 1000],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        // Total Commercial in التوريد المركزي: 200*1 + 150*1.5 + 100*2.24708 + 199.999999999...?
+        // Exact sum = 200*1 + 250*1 + 150*1.5 + 174.708*1 = 200 + 250 + 225 + 174.708 = 849.708!
+        ['2026-11-28', 'CH-C10', 'COM-V1', 'REP-C10', 200, 0, 2000],
+        ['2026-11-28', 'CH-C10', 'COM-C1', 'REP-C10', 250, 0, 2500],
+        ['2026-11-28', 'CH-C10', 'COM-C2', 'REP-C10', 150, 0, 1500],
+        ['2026-11-28', 'CH-C10', 'COM-H1', 'REP-C10', 174.708, 0, 1747],
+        ['2026-11-28', 'CH-C10', 'IND-B1', 'REP-C10', 10, 0, 100],
+      ]),
+      'Zsales_Price (2)'
+    );
+
+    const catRows: Array<[string, string, string, string, string, number]> = [
+      ['التوريد المباشر', 'مشرف قطاع', 'SUP-Z', 'احمد زينهم', 'متنوع', 0],
+      ['التوريد المركزي', 'مشرف قطاع', 'SUP-AS', 'احمد سيد', 'متنوع', 0],
+      ['التوريد المركزي', 'مشرف قطاع', 'SUP-AS', 'أحمد سيد', 'مشروبات باردة', 0],
+      ['التوريد المركزي', 'مشرف قطاع', 'SUP-AS', 'أحمد سيد', 'مشروبات ساخنة', 0],
+    ];
+    if (includeStaleZeinhomInCentralCatTargets) {
+      catRows.push(['التوريد المركزي', 'مشرف قطاع', 'SUP-Z', 'احمد زينهم', 'متنوع', 0]);
+    }
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'], ...catRows]),
+      'اهداف الفئات'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  // First import had stale `احمد زينهم` in Central `category_targets`, second re-import removes him
+  const regRep1 = validateExcelBuffer(buildCentralRegWb(true), 'Old_Central.xlsx');
+  assert.equal(regRep1.canCommit, true);
+  commitValidatedImport(regDb, regRep1.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const regRep2 = validateExcelBuffer(buildCentralRegWb(false), 'Updated_Central.xlsx');
+  assert.equal(regRep2.canCommit, true);
+  commitValidatedImport(regDb, regRep2.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const regComp = createCompetition(
+    regDb,
+    { id: 1 },
+    {
+      name: 'مسابقة التوريد المركزي',
+      items: [
+        { itemCode: 'COM-V1', itemName: 'صنف متنوع', equivalentFactor: 1 },
+        { itemCode: 'COM-C1', itemName: 'مشروب بارد 1', equivalentFactor: 1 },
+        { itemCode: 'COM-C2', itemName: 'مشروب بارد 2', equivalentFactor: 1.5 },
+        { itemCode: 'COM-H1', itemName: 'مشروب ساخن', equivalentFactor: 1 },
+      ],
+    }
+  );
+
+  const centralSupsRes = getCompetitionAnalytics(regDb, adminUser, regComp.id, { sector: 'التوريد المركزي' });
+  const centralSups = centralSupsRes.participants.filter((p) => p.roleKind === 'supervisor');
+  assert.equal(
+    centralSups.some((p) => p.employeeName.includes('زينهم')),
+    false,
+    'احمد زينهم must NEVER appear under التوريد المركزي from stale category_targets or branches/reps'
+  );
+  assert.equal(centralSups.length, 1, 'Only legitimate Central Supply supervisor أحمد سيد should appear');
+  const ahmedSayed = centralSups[0];
+  assert.equal(ahmedSayed.commercialSoldQty, 849.708, 'أحمد سيد must match exact 849.708 commercial sold qty');
+  assert.equal(centralSupsRes.summary.totalCommercialSoldQty, 849.708);
+
+  // Also verify احمد زينهم STILL appears normally in his actual sector (`التوريد المباشر`)
+  const directSupsRes = getCompetitionAnalytics(regDb, adminUser, regComp.id, { sector: 'التوريد المباشر' });
+  assert.ok(
+    directSupsRes.participants.some((p) => p.roleKind === 'supervisor' && p.employeeName.includes('زينهم')),
+    'احمد زينهم must still appear under his rightful sector التوريد المباشر'
+  );
+
+  console.log('All Sales BI Engine tests PASSED (31/31 assertion groups verified).');
 }
 
 runTests();

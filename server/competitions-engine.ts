@@ -31,8 +31,8 @@ function normalizeCategoryText(raw: string): string {
 
 const UNCLASSIFIED_CAT_NORM = normalizeCategoryText('غير مصنف');
 
-function isCategoryScopedSectorManagerSector(sec: string): boolean {
-  return sec === 'التوريد المباشر' || sec === 'التوريد المركزي';
+function isSupervisorJobTitle(jobTitle: string): boolean {
+  return normalizeArabic(jobTitle).includes('مشرف');
 }
 
 function isSalesRepJobTitle(jobTitle: string): boolean {
@@ -47,6 +47,38 @@ function isDepartmentManagerJobTitle(jobTitle: string): boolean {
     noSpace.includes('مديراداره') ||
     noSpace.includes('مديرالاداره')
   );
+}
+
+function isRafatMohamedName(employeeName: string): boolean {
+  return normalizeArabic(employeeName).replace(/\s+/g, '').includes('رافتمحمد');
+}
+
+function getItemCategoryForSector(
+  item: { chainsCategory: string; armyCategory: string; topRetailCategory: string },
+  sectorName: string
+): string {
+  const canonSec = canonicalizeSectorName(sectorName);
+  const normSec = normalizeArabic(sectorName);
+  if (
+    canonSec === 'التوريد المباشر' ||
+    canonSec === 'التوريد المركزي' ||
+    normSec.includes('سلاسل') ||
+    normSec.includes('مباشر') ||
+    normSec.includes('مركزي')
+  ) {
+    return item.chainsCategory;
+  }
+  if (canonSec === 'الجيش' || normSec.includes('جيش')) {
+    return item.armyCategory;
+  }
+  if (
+    canonSec === 'التوب ريتيل' ||
+    (normSec.includes('توب') && normSec.includes('ريتيل')) ||
+    (normSec.includes('تجزئ') && normSec.includes('مميز'))
+  ) {
+    return item.topRetailCategory;
+  }
+  return item.chainsCategory || item.armyCategory || item.topRetailCategory;
 }
 
 function resolveDepartmentManagerSectors(employeeName: string, rawSectorName: string): string[] {
@@ -515,6 +547,7 @@ export function getCompetitionAnalytics(
           if (selectedSector !== 'ALL' && selectedSector !== sec) return false;
           return true;
         });
+  const visibleSectorsSet = new Set<string>(visibleSectors);
 
   const isSectorVisible = (sec: string): boolean => {
     if (!sec) return selectedSector === 'ALL';
@@ -551,27 +584,46 @@ export function getCompetitionAnalytics(
     );
   };
 
-  // Load items catalog (`التصنيف A` -> category_name, `تصنيف السلاسل` -> chains_category)
+  // Load items catalog (`التصنيف A` -> category_name, plus sector-specific categories)
   const itemRows = db
     .prepare(
       `SELECT
         item_code,
         COALESCE(category_name, '') AS category_name,
-        COALESCE(chains_category, '') AS chains_category
+        COALESCE(chains_category, '') AS chains_category,
+        COALESCE(army_category, '') AS army_category,
+        COALESCE(top_retail_category, '') AS top_retail_category
        FROM items
        WHERE batch_id = ?`
     )
-    .all(batchId) as Array<{ item_code: string; category_name: string; chains_category: string }>;
+    .all(batchId) as Array<{
+    item_code: string;
+    category_name: string;
+    chains_category: string;
+    army_category: string;
+    top_retail_category: string;
+  }>;
 
-  const itemByExact = new Map<string, { classAType: ClassAType; chainsCategory: string; normChainsCat: string }>();
-  const itemByTrimmed = new Map<string, { classAType: ClassAType; chainsCategory: string; normChainsCat: string }>();
+  interface ItemMeta {
+    classAType: ClassAType;
+    chainsCategory: string;
+    armyCategory: string;
+    topRetailCategory: string;
+    normChainsCat: string;
+  }
+  const itemByExact = new Map<string, ItemMeta>();
+  const itemByTrimmed = new Map<string, ItemMeta>();
   for (const it of itemRows) {
     const exact = normalizeCode(it.item_code);
     if (!exact) continue;
     const cleanChains = it.chains_category.replace(/\s+/g, ' ').trim();
-    const meta = {
+    const cleanArmy = it.army_category.replace(/\s+/g, ' ').trim();
+    const cleanTopRetail = it.top_retail_category.replace(/\s+/g, ' ').trim();
+    const meta: ItemMeta = {
       classAType: classifyClassA(it.category_name),
       chainsCategory: cleanChains,
+      armyCategory: cleanArmy,
+      topRetailCategory: cleanTopRetail,
       normChainsCat: cleanChains ? normalizeCategoryText(cleanChains) : UNCLASSIFIED_CAT_NORM,
     };
     if (!itemByExact.has(exact)) itemByExact.set(exact, meta);
@@ -579,7 +631,30 @@ export function getCompetitionAnalytics(
     if (trimmed && !itemByTrimmed.has(trimmed)) itemByTrimmed.set(trimmed, meta);
   }
 
-  // Load hierarchy metadata from active batch
+  // Precompute defined categories per sector & unified `تصنيف السلاسل`
+  const sectorCategoriesMap = new Map<string, Map<string, string>>();
+  const allChainsCategoriesMap = new Map<string, string>();
+  for (const sec of ORIGINAL_SECTORS) {
+    const catMap = new Map<string, string>();
+    for (const meta of itemByExact.values()) {
+      const rawCat = getItemCategoryForSector(meta, sec).trim();
+      if (rawCat) {
+        const norm = normalizeCategoryText(rawCat);
+        if (norm && !catMap.has(norm)) {
+          catMap.set(norm, rawCat.replace(/\s+/g, ' ').trim());
+        }
+      }
+      if (meta.chainsCategory) {
+        const normChain = normalizeCategoryText(meta.chainsCategory);
+        if (normChain && !allChainsCategoriesMap.has(normChain)) {
+          allChainsCategoriesMap.set(normChain, meta.chainsCategory);
+        }
+      }
+    }
+    sectorCategoriesMap.set(sec, catMap);
+  }
+
+  // Load hierarchy metadata from active batch (strictly sector-aware)
   const repRows = db
     .prepare(
       `SELECT rep_code, rep_name, COALESCE(sector_name, '') AS sector_name, COALESCE(supervisor_name, '') AS supervisor_name
@@ -588,19 +663,43 @@ export function getCompetitionAnalytics(
     )
     .all(batchId) as Array<{ rep_code: string; rep_name: string; sector_name: string; supervisor_name: string }>;
 
+  const repBySecExact = new Map<string, (typeof repRows)[number]>();
+  const repBySecTrimmed = new Map<string, (typeof repRows)[number]>();
   const repByExact = new Map<string, (typeof repRows)[number]>();
   const repByTrimmed = new Map<string, (typeof repRows)[number]>();
+  const repByNormName = new Map<string, (typeof repRows)[number]>();
+  const repBySecNormName = new Map<string, (typeof repRows)[number]>();
+
   for (const r of repRows) {
+    const sec = canonicalizeSectorName(r.sector_name);
     const exact = normalizeCode(r.rep_code);
-    if (!exact) continue;
-    if (!repByExact.has(exact)) repByExact.set(exact, r);
     const trimmed = stripLeadingZeros(exact);
-    if (trimmed && !repByTrimmed.has(trimmed)) repByTrimmed.set(trimmed, r);
+    if (exact) {
+      if (sec) {
+        if (!repBySecExact.has(`${sec}::${exact}`)) repBySecExact.set(`${sec}::${exact}`, r);
+        if (trimmed && !repBySecTrimmed.has(`${sec}::${trimmed}`)) repBySecTrimmed.set(`${sec}::${trimmed}`, r);
+      }
+      if (!repByExact.has(exact)) repByExact.set(exact, r);
+      if (trimmed && !repByTrimmed.has(trimmed)) repByTrimmed.set(trimmed, r);
+    }
+    const normName = normalizeArabic(r.rep_name);
+    if (normName) {
+      if (sec && !repBySecNormName.has(`${sec}::${normName}`)) repBySecNormName.set(`${sec}::${normName}`, r);
+      if (!repByNormName.has(normName)) repByNormName.set(normName, r);
+    }
   }
-  const resolveRep = (code: string) => {
+
+  const resolveRep = (code: string, sectorHint?: string) => {
     const exact = normalizeCode(code);
     if (!exact) return undefined;
-    return repByExact.get(exact) ?? repByTrimmed.get(stripLeadingZeros(exact));
+    const trimmed = stripLeadingZeros(exact);
+    if (sectorHint) {
+      const secMatch =
+        repBySecExact.get(`${sectorHint}::${exact}`) ??
+        (trimmed ? repBySecTrimmed.get(`${sectorHint}::${trimmed}`) : undefined);
+      if (secMatch) return secMatch;
+    }
+    return repByExact.get(exact) ?? (trimmed ? repByTrimmed.get(trimmed) : undefined);
   };
 
   const chainRows = db
@@ -621,6 +720,8 @@ export function getCompetitionAnalytics(
   const chainByTrimmed = new Map<string, (typeof chainRows)[number]>();
   const chainByNormName = new Map<string, (typeof chainRows)[number]>();
   const chainSupExists = new Set<string>(); // `${sec}::${supNorm}`
+  const chainSectorsBySupNorm = new Map<string, Set<string>>();
+  const supervisorSectorLookup = new Map<string, string>();
   const departmentsBySector = new Map<string, Set<string>>();
   const chainsBySector = new Map<string, Set<string>>();
 
@@ -634,9 +735,14 @@ export function getCompetitionAnalytics(
     const normChain = normalizeArabic(c.chain_name);
     if (normChain && !chainByNormName.has(normChain)) chainByNormName.set(normChain, c);
     const sec = canonicalizeSectorName(c.sector_name);
-    const supNorm = normalizeArabic(c.supervisor_name);
-    if (sec && supNorm) {
+    const supClean = c.supervisor_name.trim();
+    const supNorm = normalizeArabic(supClean);
+    if (sec && supNorm && supClean !== 'غير محدد') {
       chainSupExists.add(`${sec}::${supNorm}`);
+      const secSet = chainSectorsBySupNorm.get(supNorm) ?? new Set<string>();
+      secSet.add(sec);
+      chainSectorsBySupNorm.set(supNorm, secSet);
+      if (!supervisorSectorLookup.has(supNorm)) supervisorSectorLookup.set(supNorm, sec);
     }
     const deptNorm = normalizeArabic(c.department_name);
     if (sec && deptNorm) {
@@ -660,15 +766,22 @@ export function getCompetitionAnalytics(
     .all(batchId) as Array<{ sector_name: string; rep_code: string; supervisor_name: string }>;
 
   const branchSupRepsMap = new Map<string, Set<string>>();
+  const branchSupByRepMap = new Map<string, string>();
   for (const b of branchRows) {
     const sec = canonicalizeSectorName(b.sector_name);
-    const supNorm = normalizeArabic(b.supervisor_name);
-    const repDef = resolveRep(b.rep_code);
+    const supClean = b.supervisor_name.trim();
+    const supNorm = normalizeArabic(supClean);
+    const repDef = resolveRep(b.rep_code, sec);
     const repKey = normalizeCode(repDef?.rep_code || b.rep_code);
-    if (sec && supNorm) {
+    if (sec && supNorm && supClean !== 'غير محدد') {
       const k = `${sec}::${supNorm}`;
       const set = branchSupRepsMap.get(k) ?? new Set<string>();
-      if (repKey) set.add(repKey);
+      if (repKey) {
+        set.add(repKey);
+        if (!branchSupByRepMap.has(`${sec}::${repKey}`)) {
+          branchSupByRepMap.set(`${sec}::${repKey}`, supClean);
+        }
+      }
       branchSupRepsMap.set(k, set);
     }
   }
@@ -676,13 +789,26 @@ export function getCompetitionAnalytics(
   const repSupRepsMap = new Map<string, Set<string>>();
   for (const r of repRows) {
     const sec = canonicalizeSectorName(r.sector_name);
-    const supNorm = normalizeArabic(r.supervisor_name);
+    const supClean = r.supervisor_name.trim();
+    const supNorm = normalizeArabic(supClean);
     const repKey = normalizeCode(r.rep_code);
-    if (sec && supNorm && repKey) {
-      const k = `${sec}::${supNorm}`;
-      const set = repSupRepsMap.get(k) ?? new Set<string>();
-      set.add(repKey);
-      repSupRepsMap.set(k, set);
+    if (sec && supNorm && supClean !== 'غير محدد') {
+      if (!supervisorSectorLookup.has(supNorm)) supervisorSectorLookup.set(supNorm, sec);
+      if (repKey) {
+        const k = `${sec}::${supNorm}`;
+        const set = repSupRepsMap.get(k) ?? new Set<string>();
+        set.add(repKey);
+        repSupRepsMap.set(k, set);
+      }
+    }
+  }
+
+  for (const b of branchRows) {
+    const sec = canonicalizeSectorName(b.sector_name);
+    const supClean = b.supervisor_name.trim();
+    const supNorm = normalizeArabic(supClean);
+    if (sec && supNorm && supClean !== 'غير محدد' && !supervisorSectorLookup.has(supNorm)) {
+      supervisorSectorLookup.set(supNorm, sec);
     }
   }
 
@@ -759,11 +885,14 @@ export function getCompetitionAnalytics(
   }>;
 
   const sectorSplitMap = new Map<string, SplitBucket>(); // sec
+  const sectorCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${normSectorCat}`
   const sectorChainsCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${normChainsCat}`
-  const deptChainsCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${deptNorm}::${normChainsCat}`
-  const chainChainsCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${chainNorm}::${normChainsCat}`
+  const deptCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${deptNorm}::${normSectorCat}`
+  const chainCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${chainNorm}::${normSectorCat}`
   const repSplitMap = new Map<string, SplitBucket>(); // `${sec}::${repKey}`
+  const repCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${repKey}::${normSectorCat}`
   const supSplitMap = new Map<string, SplitBucket>(); // `${sec}::${supNorm}`
+  const supCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${supNorm}::${normSectorCat}`
   const activeRepsBySector = new Map<string, Map<string, { repCode: string; repName: string }>>();
 
   for (const r of zsalesRows) {
@@ -775,7 +904,7 @@ export function getCompetitionAnalytics(
       : undefined;
 
     const rawRep = normalizeCode(r.rep_code);
-    const repDef = rawRep ? resolveRep(rawRep) : undefined;
+    const repDef = rawRep ? resolveRep(rawRep, sec) : undefined;
     const repKey = repDef ? normalizeCode(repDef.rep_code) : rawRep;
     if (repKey) {
       const secReps = activeRepsBySector.get(sec) ?? new Map<string, { repCode: string; repName: string }>();
@@ -796,30 +925,39 @@ export function getCompetitionAnalytics(
     const classAType = itemMeta?.classAType ?? 'other';
     const indAdd = classAType === 'industrial' ? stdQty : 0;
     const comAdd = classAType === 'commercial' ? stdQty : 0;
+    const rawSectorCat = itemMeta ? getItemCategoryForSector(itemMeta, sec).trim() : '';
+    const normSectorCat = rawSectorCat ? normalizeCategoryText(rawSectorCat) : UNCLASSIFIED_CAT_NORM;
     const normChainsCat = itemMeta?.normChainsCat ?? UNCLASSIFIED_CAT_NORM;
 
     addSplitBucket(sectorSplitMap, sec, indAdd, comAdd, stdQty);
+    addSplitBucket(sectorCatSplitMap, `${sec}::${normSectorCat}`, indAdd, comAdd, stdQty);
     addSplitBucket(sectorChainsCatSplitMap, `${sec}::${normChainsCat}`, indAdd, comAdd, stdQty);
 
     if (repKey) {
       addSplitBucket(repSplitMap, `${sec}::${repKey}`, indAdd, comAdd, stdQty);
+      addSplitBucket(repCatSplitMap, `${sec}::${repKey}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
 
     const normPayer = normalizeCode(r.payer_code);
     const chainDef =
       (normPayer ? chainByExact.get(normPayer) ?? chainByTrimmed.get(stripLeadingZeros(normPayer)) : undefined) ??
       (r.chain_name ? chainByNormName.get(normalizeArabic(r.chain_name)) : undefined);
-    const supNorm = normalizeArabic(chainDef?.supervisor_name || repDef?.supervisor_name || '');
+    const resolvedSupName =
+      (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '') ||
+      (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد' ? repDef.supervisor_name : '') ||
+      (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '');
+    const supNorm = normalizeArabic(resolvedSupName);
     if (supNorm) {
       addSplitBucket(supSplitMap, `${sec}::${supNorm}`, indAdd, comAdd, stdQty);
+      addSplitBucket(supCatSplitMap, `${sec}::${supNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
     const deptNorm = normalizeArabic(chainDef?.department_name || '');
     if (deptNorm) {
-      addSplitBucket(deptChainsCatSplitMap, `${sec}::${deptNorm}::${normChainsCat}`, indAdd, comAdd, stdQty);
+      addSplitBucket(deptCatSplitMap, `${sec}::${deptNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
     const chainNorm = normalizeArabic(chainDef?.chain_name || r.chain_name || '');
     if (chainNorm) {
-      addSplitBucket(chainChainsCatSplitMap, `${sec}::${chainNorm}::${normChainsCat}`, indAdd, comAdd, stdQty);
+      addSplitBucket(chainCatSplitMap, `${sec}::${chainNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
   }
 
@@ -828,6 +966,7 @@ export function getCompetitionAnalytics(
   const authSet = new Set(user.role === 'admin' ? ORIGINAL_SECTORS : authorizedSectors);
 
   // A. Sales Reps across all authorized sectors
+  //    Sales Reps are NOT restricted by `category_targets` — every rep sees 100% of their actual competition sales split by Class A (`صناعى` / `تجارى`).
   interface InternalRep {
     participantKey: string;
     employeeCode: string;
@@ -838,6 +977,16 @@ export function getCompetitionAnalytics(
   }
   const allAuthReps: InternalRep[] = [];
   const repSeenBySec = new Set<string>();
+  const repNormNamesBySec = new Map<string, Set<string>>();
+  const markRepSeen = (sec: string, rk: string, name: string) => {
+    repSeenBySec.add(`${sec}::${rk}`);
+    const normName = normalizeArabic(name);
+    if (normName) {
+      const nSet = repNormNamesBySec.get(sec) ?? new Set<string>();
+      nSet.add(normName);
+      repNormNamesBySec.set(sec, nSet);
+    }
+  };
 
   for (const r of repRows) {
     const sec = canonicalizeSectorName(r.sector_name);
@@ -846,13 +995,14 @@ export function getCompetitionAnalytics(
     if (!rk) continue;
     const dedupKey = `${sec}::${rk}`;
     if (repSeenBySec.has(dedupKey)) continue;
-    repSeenBySec.add(dedupKey);
+    const repName = r.rep_name.trim() || rk;
+    markRepSeen(sec, rk, repName);
     const participantKey = `REP::${sec}::${rk}`;
     const legacyKey = `REP::${rk}`;
     allAuthReps.push({
       participantKey,
       employeeCode: rk,
-      employeeName: r.rep_name.trim() || rk,
+      employeeName: repName,
       sectorName: sec,
       target: getSavedTarget(participantKey, legacyKey),
       sold: repSplitMap.get(dedupKey) ?? ZERO_SPLIT,
@@ -863,7 +1013,7 @@ export function getCompetitionAnalytics(
     for (const [rk, info] of map.entries()) {
       const dedupKey = `${sec}::${rk}`;
       if (repSeenBySec.has(dedupKey)) continue;
-      repSeenBySec.add(dedupKey);
+      markRepSeen(sec, rk, info.repName);
       const participantKey = `REP::${sec}::${rk}`;
       const legacyKey = `REP::${rk}`;
       allAuthReps.push({
@@ -876,88 +1026,272 @@ export function getCompetitionAnalytics(
       });
     }
   }
+  for (const ct of catTargetRoles) {
+    if (!isSalesRepJobTitle(ct.job_title)) continue;
+    const rawCode = normalizeCode(ct.employee_code);
+    const empName = ct.employee_name.trim() || rawCode;
+    const normName = normalizeArabic(empName);
+    let sec = ct.sector_name ? canonicalizeSectorName(ct.sector_name) : '';
+    const matchedRep =
+      (rawCode ? resolveRep(rawCode, sec || undefined) : undefined) ??
+      (sec && normName ? repBySecNormName.get(`${sec}::${normName}`) : undefined) ??
+      (normName ? repByNormName.get(normName) : undefined);
+    if (!sec && matchedRep?.sector_name) {
+      sec = canonicalizeSectorName(matchedRep.sector_name);
+    }
+    if (!sec || !authSet.has(sec)) continue;
+    if (matchedRep && matchedRep.sector_name && canonicalizeSectorName(matchedRep.sector_name) !== sec) continue;
+    const rk = matchedRep ? normalizeCode(matchedRep.rep_code) : rawCode || normName;
+    if (!rk) continue;
+    const dedupKey = `${sec}::${rk}`;
+    if (repSeenBySec.has(dedupKey)) continue;
+    if (normName && repNormNamesBySec.get(sec)?.has(normName)) continue;
+    const displayName = (matchedRep?.rep_name || empName).trim() || rk;
+    markRepSeen(sec, rk, displayName);
+    const participantKey = `REP::${sec}::${rk}`;
+    const legacyKey = `REP::${rk}`;
+    allAuthReps.push({
+      participantKey,
+      employeeCode: rk,
+      employeeName: displayName,
+      sectorName: sec,
+      target: getSavedTarget(participantKey, legacyKey),
+      sold: repSplitMap.get(dedupKey) ?? ZERO_SPLIT,
+    });
+  }
 
-  // B. Supervisors across all authorized sectors
+  // B. Supervisors (`مشرف قطاع` / `مشرف مبيعات`) across all authorized sectors
+  //    When present in `category_targets` with assigned categories, scoped STRICTLY to their assigned categories in their sector!
   interface InternalSup {
     participantKey: string;
+    employeeCode: string;
     employeeName: string;
     roleLabel: string;
     sectorName: string;
     normName: string;
+    assignedCats: Map<string, string>;
+    hasExplicitCategories: boolean;
     target: TargetSplit;
     sold: SplitBucket;
   }
   const supMap = new Map<string, InternalSup>();
-  const registerSupervisor = (sec: string, rawName: string, roleLabel = 'مشرف قطاع') => {
-    const cleanName = rawName.trim();
+  const registerSupervisor = (
+    sec: string,
+    rawName: string,
+    roleLabel = 'مشرف قطاع',
+    rawCode = '',
+    rawCategory = ''
+  ) => {
+    const cleanName = rawName.trim() || normalizeCode(rawCode);
     const norm = normalizeArabic(cleanName);
-    if (!sec || !norm || !authSet.has(sec)) return;
+    if (!sec || !norm || cleanName === 'غير محدد' || !authSet.has(sec)) return;
     const key = `${sec}::${norm}`;
-    if (supMap.has(key)) return;
-    const participantKey = `SUP::${sec}::${norm}`;
-    const sold: SplitBucket = { ind: 0, com: 0, total: 0 };
-    if (chainSupExists.has(key)) {
-      const s = supSplitMap.get(key);
-      if (s) {
-        sold.ind = s.ind;
-        sold.com = s.com;
-        sold.total = s.total;
-      }
-    } else if (branchSupRepsMap.has(key)) {
-      for (const rk of branchSupRepsMap.get(key)!) {
-        const rs = repSplitMap.get(`${sec}::${rk}`);
-        if (rs) {
-          sold.ind += rs.ind;
-          sold.com += rs.com;
-          sold.total += rs.total;
-        }
-      }
-    } else if (repSupRepsMap.has(key)) {
-      for (const rk of repSupRepsMap.get(key)!) {
-        const rs = repSplitMap.get(`${sec}::${rk}`);
-        if (rs) {
-          sold.ind += rs.ind;
-          sold.com += rs.com;
-          sold.total += rs.total;
-        }
-      }
-    } else {
-      const s = supSplitMap.get(key);
-      if (s) {
-        sold.ind = s.ind;
-        sold.com = s.com;
-        sold.total = s.total;
+    let sp = supMap.get(key);
+    if (!sp) {
+      const participantKey = `SUP::${sec}::${norm}`;
+      sp = {
+        participantKey,
+        employeeCode: normalizeCode(rawCode),
+        employeeName: cleanName,
+        roleLabel: roleLabel || 'مشرف قطاع',
+        sectorName: sec,
+        normName: norm,
+        assignedCats: new Map<string, string>(),
+        hasExplicitCategories: false,
+        target: getSavedTarget(participantKey),
+        sold: { ind: 0, com: 0, total: 0 },
+      };
+      supMap.set(key, sp);
+    } else if (!sp.employeeCode && rawCode) {
+      sp.employeeCode = normalizeCode(rawCode);
+    }
+    const cleanCat = rawCategory.replace(/\s+/g, ' ').trim();
+    const normCat = normalizeCategoryText(cleanCat);
+    if (cleanCat && normCat) {
+      sp.hasExplicitCategories = true;
+      if (!sp.assignedCats.has(normCat)) {
+        const canonicalDisplay = sectorCategoriesMap.get(sec)?.get(normCat) ?? cleanCat;
+        sp.assignedCats.set(normCat, canonicalDisplay);
       }
     }
-    supMap.set(key, {
-      participantKey,
-      employeeName: cleanName,
-      roleLabel,
-      sectorName: sec,
-      normName: norm,
-      target: getSavedTarget(participantKey),
-      sold,
-    });
   };
 
+  const catSupSectors = new Set<string>();
+  const catTargetSectorsBySupNorm = new Map<string, Set<string>>();
+
   for (const ct of catTargetRoles) {
-    if (!isSalesRepJobTitle(ct.job_title) && !isDepartmentManagerJobTitle(ct.job_title) && normalizeArabic(ct.job_title).includes('مشرف')) {
-      registerSupervisor(canonicalizeSectorName(ct.sector_name), ct.employee_name, ct.job_title.trim() || 'مشرف قطاع');
+    if (!isSalesRepJobTitle(ct.job_title) && !isDepartmentManagerJobTitle(ct.job_title) && isSupervisorJobTitle(ct.job_title)) {
+      const cleanName = ct.employee_name.trim() || normalizeCode(ct.employee_code);
+      const normName = normalizeArabic(cleanName);
+      const explicitSec = ct.sector_name ? canonicalizeSectorName(ct.sector_name) : '';
+      const sec = explicitSec || (normName ? supervisorSectorLookup.get(normName) ?? '' : '');
+      if (sec && normName && cleanName !== 'غير محدد') {
+        catSupSectors.add(sec);
+        const set = catTargetSectorsBySupNorm.get(normName) ?? new Set<string>();
+        set.add(sec);
+        catTargetSectorsBySupNorm.set(normName, set);
+      }
+      registerSupervisor(
+        sec,
+        ct.employee_name,
+        ct.job_title.trim() || 'مشرف قطاع',
+        ct.employee_code,
+        ct.category_name
+      );
     }
   }
+
+  // Fallback Step 1: Supplement from `departments_chains` ONLY for sectors that do NOT define explicit supervisors in `category_targets`,
+  // and never register a supervisor into a sector that contradicts their explicit `category_targets` sector.
   for (const c of chainRows) {
-    registerSupervisor(canonicalizeSectorName(c.sector_name), c.supervisor_name, 'مشرف قطاع');
-  }
-  for (const b of branchRows) {
-    registerSupervisor(canonicalizeSectorName(b.sector_name), b.supervisor_name, 'مشرف قطاع');
-  }
-  for (const r of repRows) {
-    registerSupervisor(canonicalizeSectorName(r.sector_name), r.supervisor_name, 'مشرف قطاع');
+    const sec = canonicalizeSectorName(c.sector_name);
+    const supNorm = normalizeArabic(c.supervisor_name);
+    if (!sec || !supNorm || catSupSectors.has(sec)) continue;
+    const catSecs = catTargetSectorsBySupNorm.get(supNorm);
+    if (catSecs && !catSecs.has(sec)) continue;
+    registerSupervisor(sec, c.supervisor_name, 'مشرف قطاع');
   }
 
-  // C. Sector Managers (`مدير قطاع`) across all authorized sectors
-  //    In `التوريد المباشر` and `التوريد المركزي`: scoped STRICTLY to their assigned categories from `category_targets` (matched via `chains_category`),
-  //    whereas `الجيش` and `التوب ريتيل` reflect their entire sector.
+  // Fallback Step 2: Only if a sector STILL has zero supervisors after `category_targets` and `departments_chains`,
+  // fall back to `branches` and `sales_reps` (excluding anyone belonging to other sectors in `category_targets` or `departments_chains`).
+  const sectorsCoveredBeforeBranchRepFallback = new Set(Array.from(supMap.values()).map((sp) => sp.sectorName));
+  for (const b of branchRows) {
+    const sec = canonicalizeSectorName(b.sector_name);
+    const supNorm = normalizeArabic(b.supervisor_name);
+    if (!sec || !supNorm || sectorsCoveredBeforeBranchRepFallback.has(sec)) continue;
+    const catSecs = catTargetSectorsBySupNorm.get(supNorm);
+    if (catSecs && !catSecs.has(sec)) continue;
+    const chainSecs = chainSectorsBySupNorm.get(supNorm);
+    if (chainSecs && !chainSecs.has(sec)) continue;
+    registerSupervisor(sec, b.supervisor_name, 'مشرف قطاع');
+  }
+  for (const r of repRows) {
+    const sec = canonicalizeSectorName(r.sector_name);
+    const supNorm = normalizeArabic(r.supervisor_name);
+    if (!sec || !supNorm || sectorsCoveredBeforeBranchRepFallback.has(sec)) continue;
+    const catSecs = catTargetSectorsBySupNorm.get(supNorm);
+    if (catSecs && !catSecs.has(sec)) continue;
+    const chainSecs = chainSectorsBySupNorm.get(supNorm);
+    if (chainSecs && !chainSecs.has(sec)) continue;
+    registerSupervisor(sec, r.supervisor_name, 'مشرف قطاع');
+  }
+
+  // Track category assignee multiplicity among explicit-category supervisors per `(sector, normCat)`
+  const supCatAssigneeCount = new Map<string, number>();
+  const supCatHasAttr = new Map<string, boolean>();
+  for (const sp of supMap.values()) {
+    if (!sp.hasExplicitCategories) continue;
+    const key = `${sp.sectorName}::${sp.normName}`;
+    const hasAttr = chainSupExists.has(key) || branchSupRepsMap.has(key) || repSupRepsMap.has(key);
+    for (const normCat of sp.assignedCats.keys()) {
+      const k = `${sp.sectorName}::${normCat}`;
+      supCatAssigneeCount.set(k, (supCatAssigneeCount.get(k) ?? 0) + 1);
+      if (hasAttr) {
+        supCatHasAttr.set(k, true);
+      }
+    }
+  }
+
+  const assignedSupFallbackKeys = new Set<string>();
+  for (const sp of supMap.values()) {
+    const sec = sp.sectorName;
+    const key = `${sec}::${sp.normName}`;
+    if (sp.hasExplicitCategories) {
+      const sum: SplitBucket = { ind: 0, com: 0, total: 0 };
+      for (const normCat of sp.assignedCats.keys()) {
+        const groupCatKey = `${sec}::${normCat}`;
+        const assigneeCount = supCatAssigneeCount.get(groupCatKey) ?? 0;
+        if (assigneeCount <= 1) {
+          const b = sectorCatSplitMap.get(groupCatKey);
+          if (b) {
+            sum.ind += b.ind;
+            sum.com += b.com;
+            sum.total += b.total;
+          }
+        } else if (chainSupExists.has(key)) {
+          const b = supCatSplitMap.get(`${key}::${normCat}`);
+          if (b) {
+            sum.ind += b.ind;
+            sum.com += b.com;
+            sum.total += b.total;
+          }
+        } else if (branchSupRepsMap.has(key)) {
+          for (const rk of branchSupRepsMap.get(key)!) {
+            const rb = repCatSplitMap.get(`${sec}::${rk}::${normCat}`);
+            if (rb) {
+              sum.ind += rb.ind;
+              sum.com += rb.com;
+              sum.total += rb.total;
+            }
+          }
+        } else if (repSupRepsMap.has(key)) {
+          for (const rk of repSupRepsMap.get(key)!) {
+            const rb = repCatSplitMap.get(`${sec}::${rk}::${normCat}`);
+            if (rb) {
+              sum.ind += rb.ind;
+              sum.com += rb.com;
+              sum.total += rb.total;
+            }
+          }
+        } else if (supCatHasAttr.get(groupCatKey)) {
+          const b = supCatSplitMap.get(`${key}::${normCat}`);
+          if (b) {
+            sum.ind += b.ind;
+            sum.com += b.com;
+            sum.total += b.total;
+          }
+        } else if (!assignedSupFallbackKeys.has(groupCatKey)) {
+          assignedSupFallbackKeys.add(groupCatKey);
+          const b = sectorCatSplitMap.get(groupCatKey);
+          if (b) {
+            sum.ind += b.ind;
+            sum.com += b.com;
+            sum.total += b.total;
+          }
+        }
+      }
+      sp.sold = sum;
+    } else {
+      const sold: SplitBucket = { ind: 0, com: 0, total: 0 };
+      if (chainSupExists.has(key)) {
+        const s = supSplitMap.get(key);
+        if (s) {
+          sold.ind = s.ind;
+          sold.com = s.com;
+          sold.total = s.total;
+        }
+      } else if (branchSupRepsMap.has(key)) {
+        for (const rk of branchSupRepsMap.get(key)!) {
+          const rs = repSplitMap.get(`${sec}::${rk}`);
+          if (rs) {
+            sold.ind += rs.ind;
+            sold.com += rs.com;
+            sold.total += rs.total;
+          }
+        }
+      } else if (repSupRepsMap.has(key)) {
+        for (const rk of repSupRepsMap.get(key)!) {
+          const rs = repSplitMap.get(`${sec}::${rk}`);
+          if (rs) {
+            sold.ind += rs.ind;
+            sold.com += rs.com;
+            sold.total += rs.total;
+          }
+        }
+      } else {
+        const s = supSplitMap.get(key);
+        if (s) {
+          sold.ind = s.ind;
+          sold.com = s.com;
+          sold.total = s.total;
+        }
+      }
+      sp.sold = sold;
+    }
+  }
+
+  // C. Sector Managers (`مدير قطاع` / `قائد قطاع الجيش`) across ALL authorized sectors
+  //    Scoped STRICTLY to their assigned categories from `category_targets` using each sector's category column!
   interface InternalSecMgr {
     participantKey: string;
     employeeCode: string;
@@ -966,17 +1300,19 @@ export function getCompetitionAnalytics(
     roleLabel: string;
     sectorName: string;
     assignedCats: Map<string, string>; // normCat -> displayCat
+    hasExplicitCategories: boolean;
     target: TargetSplit;
     sold: SplitBucket;
   }
   const secMgrMap = new Map<string, InternalSecMgr>();
   for (const ct of catTargetRoles) {
-    if (isSalesRepJobTitle(ct.job_title) || isDepartmentManagerJobTitle(ct.job_title)) continue;
-    if (normalizeArabic(ct.job_title).includes('مشرف')) continue;
+    if (isSalesRepJobTitle(ct.job_title) || isDepartmentManagerJobTitle(ct.job_title) || isSupervisorJobTitle(ct.job_title)) {
+      continue;
+    }
     const sec = canonicalizeSectorName(ct.sector_name);
     const empName = ct.employee_name.trim() || normalizeCode(ct.employee_code);
     const normEmp = normalizeArabic(empName);
-    if (!sec || !normEmp || !authSet.has(sec)) continue;
+    if (!sec || !normEmp || empName === 'غير محدد' || !authSet.has(sec)) continue;
     const dedup = `${sec}::${normEmp}`;
     let mgr = secMgrMap.get(dedup);
     if (!mgr) {
@@ -989,6 +1325,7 @@ export function getCompetitionAnalytics(
         roleLabel: ct.job_title.trim() || 'مدير قطاع',
         sectorName: sec,
         assignedCats: new Map<string, string>(),
+        hasExplicitCategories: false,
         target: getSavedTarget(participantKey),
         sold: { ind: 0, com: 0, total: 0 },
       };
@@ -996,35 +1333,55 @@ export function getCompetitionAnalytics(
     }
     const rawCat = ct.category_name.replace(/\s+/g, ' ').trim();
     const normCat = normalizeCategoryText(rawCat);
-    if (rawCat && normCat && !mgr.assignedCats.has(normCat)) {
-      mgr.assignedCats.set(normCat, rawCat);
+    if (rawCat && normCat) {
+      mgr.hasExplicitCategories = true;
+      if (!mgr.assignedCats.has(normCat)) {
+        const canonicalDisplay = sectorCategoriesMap.get(sec)?.get(normCat) ?? rawCat;
+        mgr.assignedCats.set(normCat, canonicalDisplay);
+      }
     }
   }
 
-  // Track category assignee multiplicity within each (sector, jobTitle) for Direct & Central Supply
+  // Track category assignee multiplicity within each `(sector, jobTitle)` across ALL sectors
   const secMgrCatAssigneeCount = new Map<string, number>();
+  const secMgrCatHasDeptChainAttr = new Map<string, boolean>();
   for (const mgr of secMgrMap.values()) {
-    if (!isCategoryScopedSectorManagerSector(mgr.sectorName)) continue;
     const roleNorm = normalizeArabic(mgr.roleLabel);
-    for (const normCat of mgr.assignedCats.keys()) {
+    const hasDeptChainMatch =
+      (departmentsBySector.get(mgr.sectorName)?.has(mgr.normName) ?? false) ||
+      (chainsBySector.get(mgr.sectorName)?.has(mgr.normName) ?? false);
+    const catsToCheck = mgr.hasExplicitCategories
+      ? mgr.assignedCats
+      : sectorCategoriesMap.get(mgr.sectorName) ?? new Map<string, string>();
+    for (const normCat of catsToCheck.keys()) {
       const k = `${mgr.sectorName}::${roleNorm}::${normCat}`;
       secMgrCatAssigneeCount.set(k, (secMgrCatAssigneeCount.get(k) ?? 0) + 1);
+      if (hasDeptChainMatch) {
+        secMgrCatHasDeptChainAttr.set(k, true);
+      }
     }
   }
 
+  const assignedSecMgrFallbackKeys = new Set<string>();
   for (const mgr of secMgrMap.values()) {
-    if (isCategoryScopedSectorManagerSector(mgr.sectorName) && mgr.assignedCats.size > 0) {
+    if (mgr.hasExplicitCategories) {
       const roleNorm = normalizeArabic(mgr.roleLabel);
       const sum: SplitBucket = { ind: 0, com: 0, total: 0 };
       for (const normCat of mgr.assignedCats.keys()) {
-        const assigneeCount = secMgrCatAssigneeCount.get(`${mgr.sectorName}::${roleNorm}::${normCat}`) ?? 0;
+        const groupCatKey = `${mgr.sectorName}::${roleNorm}::${normCat}`;
+        const assigneeCount = secMgrCatAssigneeCount.get(groupCatKey) ?? 0;
         let bucket: SplitBucket | undefined;
-        if (assigneeCount > 1 && departmentsBySector.get(mgr.sectorName)?.has(mgr.normName)) {
-          bucket = deptChainsCatSplitMap.get(`${mgr.sectorName}::${mgr.normName}::${normCat}`);
-        } else if (assigneeCount > 1 && chainsBySector.get(mgr.sectorName)?.has(mgr.normName)) {
-          bucket = chainChainsCatSplitMap.get(`${mgr.sectorName}::${mgr.normName}::${normCat}`);
-        } else {
-          bucket = sectorChainsCatSplitMap.get(`${mgr.sectorName}::${normCat}`);
+        if (assigneeCount <= 1) {
+          bucket = sectorCatSplitMap.get(`${mgr.sectorName}::${normCat}`);
+        } else if (departmentsBySector.get(mgr.sectorName)?.has(mgr.normName)) {
+          bucket = deptCatSplitMap.get(`${mgr.sectorName}::${mgr.normName}::${normCat}`);
+        } else if (chainsBySector.get(mgr.sectorName)?.has(mgr.normName)) {
+          bucket = chainCatSplitMap.get(`${mgr.sectorName}::${mgr.normName}::${normCat}`);
+        } else if (secMgrCatHasDeptChainAttr.get(groupCatKey)) {
+          bucket = undefined;
+        } else if (!assignedSecMgrFallbackKeys.has(groupCatKey)) {
+          assignedSecMgrFallbackKeys.add(groupCatKey);
+          bucket = sectorCatSplitMap.get(`${mgr.sectorName}::${normCat}`);
         }
         if (bucket) {
           sum.ind += bucket.ind;
@@ -1082,57 +1439,76 @@ export function getCompetitionAnalytics(
   };
 
   // D. Department Managers (`مدير إدارة`)
+  //    Scoped STRICTLY to their assigned categories from `category_targets` AND strictly filtered to active visible sectors!
   interface InternalDeptMgr {
     participantKey: string;
     employeeCode: string;
     employeeName: string;
     roleLabel: string;
     managedSectors: string[];
-    target: TargetSplit;
-    sold: SplitBucket;
+    assignedCats: Map<string, string>;
+    hasExplicitCategories: boolean;
   }
   const deptMgrMap = new Map<string, InternalDeptMgr>();
 
-  const registerDeptMgr = (rawName: string, rawCode: string, roleLabel: string, rawSector: string) => {
+  const registerDeptMgr = (
+    rawName: string,
+    rawCode: string,
+    roleLabel: string,
+    rawSector: string,
+    rawCategory = ''
+  ) => {
     const cleanName = rawName.trim() || normalizeCode(rawCode);
     const noSpace = normalizeArabic(cleanName).replace(/\s+/g, '');
     if (!noSpace) return;
-    if (deptMgrMap.has(noSpace)) return;
-    const allManagedSectors = resolveDepartmentManagerSectors(cleanName, rawSector);
-    if (user.role !== 'admin' && !allManagedSectors.every((s) => authSet.has(s))) return;
-    const managedSectors = allManagedSectors.filter((s) => authSet.has(s));
-    if (managedSectors.length === 0) return;
+    let dm = deptMgrMap.get(noSpace);
+    if (!dm) {
+      const allManagedSectors = resolveDepartmentManagerSectors(cleanName, rawSector);
+      if (user.role !== 'admin' && !allManagedSectors.every((s) => authSet.has(s))) return;
+      const managedSectors = allManagedSectors.filter((s) => authSet.has(s));
+      if (managedSectors.length === 0) return;
 
-    const target: TargetSplit = { ind: 0, com: 0, total: 0 };
-    const sold: SplitBucket = { ind: 0, com: 0, total: 0 };
-    for (const sec of managedSectors) {
-      const rt = sectorRollupTarget(sec);
-      target.ind += rt.ind;
-      target.com += rt.com;
-      target.total += rt.total;
-
-      const ss = sectorSplitMap.get(sec);
-      if (ss) {
-        sold.ind += ss.ind;
-        sold.com += ss.com;
-        sold.total += ss.total;
-      }
+      dm = {
+        participantKey: `DEPT_MGR::${normalizeArabic(cleanName)}`,
+        employeeCode: normalizeCode(rawCode),
+        employeeName: cleanName,
+        roleLabel: roleLabel || 'مدير إدارة',
+        managedSectors,
+        assignedCats: new Map<string, string>(),
+        hasExplicitCategories: false,
+      };
+      deptMgrMap.set(noSpace, dm);
+    } else if (!dm.employeeCode && rawCode) {
+      dm.employeeCode = normalizeCode(rawCode);
     }
 
-    deptMgrMap.set(noSpace, {
-      participantKey: `DEPT_MGR::${normalizeArabic(cleanName)}`,
-      employeeCode: normalizeCode(rawCode),
-      employeeName: cleanName,
-      roleLabel: roleLabel || 'مدير إدارة',
-      managedSectors,
-      target,
-      sold,
-    });
+    const cleanCat = rawCategory.replace(/\s+/g, ' ').trim();
+    const normCat = normalizeCategoryText(cleanCat);
+    if (cleanCat && normCat) {
+      dm.hasExplicitCategories = true;
+      if (!dm.assignedCats.has(normCat)) {
+        const singleNonChainSec =
+          dm.managedSectors.length === 1 &&
+          dm.managedSectors[0] !== 'التوريد المباشر' &&
+          dm.managedSectors[0] !== 'التوريد المركزي'
+            ? dm.managedSectors[0]
+            : undefined;
+        const canonicalDisplay =
+          (isRafatMohamedName(cleanName)
+            ? sectorCategoriesMap.get('التوريد المركزي')?.get(normCat)
+            : singleNonChainSec
+              ? sectorCategoriesMap.get(singleNonChainSec)?.get(normCat)
+              : undefined) ??
+          allChainsCategoriesMap.get(normCat) ??
+          cleanCat;
+        dm.assignedCats.set(normCat, canonicalDisplay);
+      }
+    }
   };
 
   for (const ct of catTargetRoles) {
     if (isDepartmentManagerJobTitle(ct.job_title)) {
-      registerDeptMgr(ct.employee_name, ct.employee_code, ct.job_title.trim(), ct.sector_name);
+      registerDeptMgr(ct.employee_name, ct.employee_code, ct.job_title.trim(), ct.sector_name, ct.category_name);
     }
   }
   // Fallback: if workbook has no `اهداف الفئات` sheet, include standard department managers if their sectors exist
@@ -1197,11 +1573,47 @@ export function getCompetitionAnalytics(
   };
 
   for (const dm of deptMgrMap.values()) {
-    const isVisible =
+    const activeManagedSectors =
       selectedSector === 'UNLINKED'
-        ? false
-        : selectedSector === 'ALL' || dm.managedSectors.includes(selectedSector);
-    if (!isVisible) continue;
+        ? []
+        : dm.managedSectors.filter((sec) => visibleSectorsSet.has(sec));
+    if (activeManagedSectors.length === 0) continue;
+
+    const target: TargetSplit = { ind: 0, com: 0, total: 0 };
+    const sold: SplitBucket = { ind: 0, com: 0, total: 0 };
+
+    for (const sec of activeManagedSectors) {
+      const rt = sectorRollupTarget(sec);
+      target.ind += rt.ind;
+      target.com += rt.com;
+      target.total += rt.total;
+
+      if (dm.hasExplicitCategories) {
+        const useSectorCatWhenSingleNonChain =
+          dm.managedSectors.length === 1 && sec !== 'التوريد المباشر' && sec !== 'التوريد المركزي';
+        for (const normCat of dm.assignedCats.keys()) {
+          const preferSectorCat =
+            (useSectorCatWhenSingleNonChain || !allChainsCategoriesMap.has(normCat)) &&
+            (sectorCategoriesMap.get(sec)?.has(normCat) ?? false);
+          const bucket = preferSectorCat
+            ? sectorCatSplitMap.get(`${sec}::${normCat}`)
+            : sectorChainsCatSplitMap.get(`${sec}::${normCat}`);
+          if (bucket) {
+            sold.ind += bucket.ind;
+            sold.com += bucket.com;
+            sold.total += bucket.total;
+          }
+        }
+      } else {
+        const ss = sectorSplitMap.get(sec);
+        if (ss) {
+          sold.ind += ss.ind;
+          sold.com += ss.com;
+          sold.total += ss.total;
+        }
+      }
+    }
+
     participants.push(
       toRow({
         participantKey: dm.participantKey,
@@ -1209,12 +1621,12 @@ export function getCompetitionAnalytics(
         employeeName: dm.employeeName,
         roleLabel: dm.roleLabel,
         roleKind: 'department_manager',
-        sectorName: dm.managedSectors.join(' + '),
-        managedSectors: dm.managedSectors,
-        assignedCategories: [],
+        sectorName: activeManagedSectors.join(' + '),
+        managedSectors: activeManagedSectors,
+        assignedCategories: dm.hasExplicitCategories ? Array.from(dm.assignedCats.values()) : [],
         isAutoTarget: true,
-        target: dm.target,
-        sold: dm.sold,
+        target,
+        sold,
       })
     );
   }
@@ -1230,9 +1642,7 @@ export function getCompetitionAnalytics(
         roleKind: 'sector_manager',
         sectorName: sm.sectorName,
         managedSectors: [sm.sectorName],
-        assignedCategories: isCategoryScopedSectorManagerSector(sm.sectorName)
-          ? Array.from(sm.assignedCats.values())
-          : [],
+        assignedCategories: sm.hasExplicitCategories ? Array.from(sm.assignedCats.values()) : [],
         isAutoTarget: false,
         target: sm.target,
         sold: sm.sold,
@@ -1245,13 +1655,13 @@ export function getCompetitionAnalytics(
     participants.push(
       toRow({
         participantKey: sp.participantKey,
-        employeeCode: '',
+        employeeCode: sp.employeeCode,
         employeeName: sp.employeeName,
         roleLabel: sp.roleLabel,
         roleKind: 'supervisor',
         sectorName: sp.sectorName,
         managedSectors: [sp.sectorName],
-        assignedCategories: [],
+        assignedCategories: sp.hasExplicitCategories ? Array.from(sp.assignedCats.values()) : [],
         isAutoTarget: false,
         target: sp.target,
         sold: sp.sold,
