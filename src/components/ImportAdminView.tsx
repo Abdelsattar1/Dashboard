@@ -4,6 +4,8 @@ import {
   ArchiveRestore,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cloud,
   Copy,
   Download,
@@ -25,6 +27,7 @@ import {
 import type {
   ImportBatchHistoryItem,
   ImportValidationReport,
+  SourceMismatchDocSample,
   SupabaseStatusResponse,
   UserProfile,
   UserRole,
@@ -68,6 +71,8 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   const [committing, setCommitting] = useState(false);
   const [report, setReport] = useState<ImportValidationReport | null>(null);
   const [importMessage, setImportMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [mismatchPanelOpen, setMismatchPanelOpen] = useState(true);
+  const [mismatchTab, setMismatchTab] = useState<'all' | 'sectors' | 'billing' | 'entities' | 'docs'>('all');
 
   // History state
   const [batches, setBatches] = useState<ImportBatchHistoryItem[]>([]);
@@ -154,6 +159,8 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
     setSelectedFile(file);
     setReport(null);
     setImportMessage(null);
+    setMismatchPanelOpen(true);
+    setMismatchTab('all');
     setValidating(true);
 
     try {
@@ -538,23 +545,517 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                       )}
                     </div>
                   ))}
-                  {(report.warnings ?? []).map((warn, i) => (
-                    <div key={`warn-${i}`} className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950">
-                      <div className="font-semibold flex items-center gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                        <span>
-                          تحذير [{warn.sheet}]: {warn.message}
-                        </span>
+                  {(report.warnings ?? []).map((warn, i) => {
+                    const breakdown =
+                      warn.code === 'SOURCE_TOTAL_MISMATCH' ? report.comparison?.mismatchBreakdown : undefined;
+                    const docKindBadge = (kind: SourceMismatchDocSample['kind']) => {
+                      if (kind === 'vf05n_only') return { text: 'في VF05N فقط', cls: 'bg-rose-50 text-rose-800 border-rose-200' };
+                      if (kind === 'zsales_only') return { text: 'في Zsales فقط', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
+                      if (kind === 'rounding_diff') return { text: 'تقريب بسيط', cls: 'bg-sky-50 text-sky-800 border-sky-200' };
+                      return { text: 'فرق جوهري', cls: 'bg-amber-50 text-amber-900 border-amber-200' };
+                    };
+
+                    return (
+                      <div key={`warn-${i}`} className="space-y-2.5">
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-semibold flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                              <span>
+                                تحذير [{warn.sheet}]: {warn.message}
+                              </span>
+                            </div>
+                            {breakdown && (
+                              <button
+                                type="button"
+                                onClick={() => setMismatchPanelOpen((v) => !v)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-white border border-amber-300 text-amber-900 rounded-md hover:bg-amber-100 transition-colors cursor-pointer"
+                              >
+                                <span>{mismatchPanelOpen ? 'إخفاء تحليل مصدر الفرق' : 'عرض تحليل مصدر الفرق'}</span>
+                                {mismatchPanelOpen ? (
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                          {Array.isArray(warn.details) && warn.details.length > 0 && (
+                            <ul className="list-disc list-inside text-[11px] mt-1.5 space-y-0.5 text-amber-900">
+                              {warn.details.map((d, idx) => (
+                                <li key={idx}>{d}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+
+                        {breakdown && mismatchPanelOpen && (
+                          <div className="bg-white border border-amber-200 rounded-xl p-4 space-y-4 text-xs shadow-xs">
+                            {/* Header + Classification Badge + Sub-section Filter */}
+                            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-200">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h5 className="text-xs font-bold text-slate-900">
+                                  تحليل تفصيلي لمصدر الفرق (قبل الحفظ في ذاكرة المتصفح)
+                                </h5>
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                                    breakdown.classification === 'rounding'
+                                      ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                      : breakdown.classification === 'mixed'
+                                        ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                                  }`}
+                                >
+                                  {breakdown.classification === 'rounding'
+                                    ? `فروق تقريب بسيطة (≤ ${breakdown.roundingThreshold} EGP)`
+                                    : breakdown.classification === 'mixed'
+                                      ? 'فروق جوهرية + فروق تقريب'
+                                      : 'فرق جوهري يتطلب المراجعة'}
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-0.5 rounded-lg border border-slate-200">
+                                {[
+                                  { id: 'all' as const, label: 'عرض الكل' },
+                                  { id: 'sectors' as const, label: `القطاعات (${breakdown.bySector.length})` },
+                                  { id: 'billing' as const, label: `الفواتير والمرتجعات (${breakdown.byBillingType.length})` },
+                                  {
+                                    id: 'entities' as const,
+                                    label: `المناديب والفروع (${breakdown.totalAffectedRepsCount + breakdown.totalAffectedEntitiesCount})`,
+                                  },
+                                  {
+                                    id: 'docs' as const,
+                                    label: `مطابقة المستندات (${breakdown.docReconciliation.sampleItems.length})`,
+                                  },
+                                ].map((t) => (
+                                  <button
+                                    key={t.id}
+                                    type="button"
+                                    onClick={() => setMismatchTab(t.id)}
+                                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer ${
+                                      mismatchTab === t.id
+                                        ? 'bg-white text-teal-800 shadow-xs'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                    }`}
+                                  >
+                                    {t.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* 1. Document / Reference Reconciliation Summary Strip */}
+                            <div className="space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                                <span className="font-semibold text-slate-800">
+                                  ملخص المطابقة: {breakdown.docReconciliation.modeLabel}
+                                </span>
+                                {breakdown.docReconciliation.mode !== 'unavailable' && (
+                                  <span className="font-num">
+                                    المستندات المتطابقة تماماً: <strong className="text-emerald-700">{formatNum(breakdown.docReconciliation.totalMatchedExactCount)}</strong>
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                                <div className="p-2.5 rounded-lg border border-rose-200 bg-rose-50/50">
+                                  <div className="text-[11px] text-rose-800 font-semibold">موجود في VF05N فقط (جوهري)</div>
+                                  <div className="mt-1 flex items-baseline justify-between font-num">
+                                    <span className="font-bold text-slate-900">{formatEGP(breakdown.docReconciliation.vf05nOnlyTotal)}</span>
+                                    <span className="text-[11px] text-slate-600">{formatNum(breakdown.docReconciliation.vf05nOnlyCount)} سجل</span>
+                                  </div>
+                                </div>
+                                <div className="p-2.5 rounded-lg border border-indigo-200 bg-indigo-50/50">
+                                  <div className="text-[11px] text-indigo-800 font-semibold">موجود في Zsales فقط (جوهري)</div>
+                                  <div className="mt-1 flex items-baseline justify-between font-num">
+                                    <span className="font-bold text-slate-900">{formatEGP(breakdown.docReconciliation.zsalesOnlyTotal)}</span>
+                                    <span className="text-[11px] text-slate-600">{formatNum(breakdown.docReconciliation.zsalesOnlyCount)} سجل</span>
+                                  </div>
+                                </div>
+                                <div className="p-2.5 rounded-lg border border-amber-200 bg-amber-50/50">
+                                  <div className="text-[11px] text-amber-900 font-semibold">فواتير مشتركة بفروق جوهرية (&gt; {breakdown.roundingThreshold} EGP)</div>
+                                  <div className="mt-1 flex items-baseline justify-between font-num">
+                                    <span className="font-bold text-slate-900">{formatEGP(breakdown.docReconciliation.materialDiffTotal)}</span>
+                                    <span className="text-[11px] text-slate-600">{formatNum(breakdown.docReconciliation.materialDiffCount)} فاتورة</span>
+                                  </div>
+                                </div>
+                                <div className="p-2.5 rounded-lg border border-sky-200 bg-sky-50/50">
+                                  <div className="text-[11px] text-sky-900 font-semibold">فروق تقريب بسيطة (≤ {breakdown.roundingThreshold} EGP)</div>
+                                  <div className="mt-1 flex items-baseline justify-between font-num">
+                                    <span className="font-bold text-slate-900">{formatEGP(breakdown.docReconciliation.roundingDiffTotal)}</span>
+                                    <span className="text-[11px] text-slate-600">{formatNum(breakdown.docReconciliation.roundingDiffCount)} فاتورة</span>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* 2. Sector Comparison Table */}
+                            {(mismatchTab === 'all' || mismatchTab === 'sectors') && (
+                              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 font-bold text-slate-800">
+                                  1. مقارنة الفرق حسب القطاعات
+                                </div>
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-[11px] text-right border-collapse">
+                                    <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200">
+                                      <tr>
+                                        <th className="py-2 px-3">القطاع</th>
+                                        <th className="py-2 px-2.5">VF05N (سجل)</th>
+                                        <th className="py-2 px-2.5">إجمالي VF05N</th>
+                                        <th className="py-2 px-2.5">Zsales (سجل)</th>
+                                        <th className="py-2 px-2.5">إجمالي Zsales_Price</th>
+                                        <th className="py-2 px-2.5">الفرق</th>
+                                        <th className="py-2 px-3">الحالة</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {breakdown.bySector.map((row) => (
+                                        <tr key={row.sectorName} className="hover:bg-slate-50/70">
+                                          <td className="py-2 px-3 font-semibold text-slate-900">{row.sectorName}</td>
+                                          <td className="py-2 px-2.5 font-num">{formatNum(row.vf05nCount)}</td>
+                                          <td className="py-2 px-2.5 font-num" dir="ltr">{formatEGP(row.vf05nSales)}</td>
+                                          <td className="py-2 px-2.5 font-num">{formatNum(row.zsalesCount)}</td>
+                                          <td className="py-2 px-2.5 font-num" dir="ltr">{formatEGP(row.zsalesSales)}</td>
+                                          <td
+                                            className={`py-2 px-2.5 font-num font-bold ${
+                                              row.severity === 'matched'
+                                                ? 'text-emerald-700'
+                                                : row.severity === 'rounding'
+                                                  ? 'text-sky-700'
+                                                  : 'text-rose-700'
+                                            }`}
+                                            dir="ltr"
+                                          >
+                                            {formatEGP(row.diff)}
+                                          </td>
+                                          <td className="py-2 px-3">
+                                            {row.severity === 'matched' ? (
+                                              <span className="text-emerald-700 font-semibold">متطابق</span>
+                                            ) : row.severity === 'rounding' ? (
+                                              <span className="text-sky-700 font-semibold">تقريب بسيط</span>
+                                            ) : (
+                                              <span className="text-rose-700 font-semibold">فرق جوهري</span>
+                                            )}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 3. Billing Types & Sales vs Returns */}
+                            {(mismatchTab === 'all' || mismatchTab === 'billing') && (
+                              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-slate-800">
+                                    2. تحليل أنواع الفواتير والمرتجعات (Billing Type / Sales vs Returns)
+                                  </span>
+                                  <span className="text-[11px] text-slate-500">
+                                    {breakdown.hasBillingTypeColumn
+                                      ? 'مستند إلى عمود Billing Type والقيم السالبة'
+                                      : 'مصنف تلقائياً حسب إشارة الفاتورة (مبيعات موجبة مقابل مرتجعات سالبة)'}
+                                  </span>
+                                </div>
+
+                                <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-3 bg-slate-50/40 border-b border-slate-200">
+                                  <div className="p-2.5 bg-white border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                                    <div>
+                                      <div className="font-bold text-emerald-800">فواتير المبيعات الموجبة (+)</div>
+                                      <div className="text-[11px] text-slate-600 font-num mt-0.5">
+                                        VF05N: {formatNum(breakdown.salesVsReturns.positiveSales.vf05nCount)} سجل ({formatEGP(breakdown.salesVsReturns.positiveSales.vf05nSales)})
+                                      </div>
+                                      <div className="text-[11px] text-slate-600 font-num">
+                                        Zsales: {formatNum(breakdown.salesVsReturns.positiveSales.zsalesCount)} سجل ({formatEGP(breakdown.salesVsReturns.positiveSales.zsalesSales)})
+                                      </div>
+                                    </div>
+                                    <div className="text-left font-num">
+                                      <div className="text-[10px] text-slate-500">فرق المبيعات</div>
+                                      <div
+                                        className={`font-bold ${
+                                          Math.abs(breakdown.salesVsReturns.positiveSales.diff) <= 0.05
+                                            ? 'text-emerald-700'
+                                            : 'text-rose-700'
+                                        }`}
+                                        dir="ltr"
+                                      >
+                                        {formatEGP(breakdown.salesVsReturns.positiveSales.diff)}
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <div className="p-2.5 bg-white border border-slate-200 rounded-lg flex items-center justify-between gap-2">
+                                    <div>
+                                      <div className="font-bold text-rose-800">المرتجعات / الإشعارات الدائنة (-)</div>
+                                      <div className="text-[11px] text-slate-600 font-num mt-0.5">
+                                        VF05N: {formatNum(breakdown.salesVsReturns.returns.vf05nCount)} سجل ({formatEGP(breakdown.salesVsReturns.returns.vf05nSales)})
+                                      </div>
+                                      <div className="text-[11px] text-slate-600 font-num">
+                                        Zsales: {formatNum(breakdown.salesVsReturns.returns.zsalesCount)} سجل ({formatEGP(breakdown.salesVsReturns.returns.zsalesSales)})
+                                      </div>
+                                    </div>
+                                    <div className="text-left font-num">
+                                      <div className="text-[10px] text-slate-500">فرق المرتجعات</div>
+                                      <div
+                                        className={`font-bold ${
+                                          Math.abs(breakdown.salesVsReturns.returns.diff) <= 0.05
+                                            ? 'text-emerald-700'
+                                            : 'text-rose-700'
+                                        }`}
+                                        dir="ltr"
+                                      >
+                                        {formatEGP(breakdown.salesVsReturns.returns.diff)}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="overflow-x-auto">
+                                  <table className="w-full text-[11px] text-right border-collapse">
+                                    <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200">
+                                      <tr>
+                                        <th className="py-2 px-3">نوع الفاتورة / الحركة</th>
+                                        <th className="py-2 px-2">التصنيف</th>
+                                        <th className="py-2 px-2">VF05N (سجل)</th>
+                                        <th className="py-2 px-2.5">إجمالي VF05N</th>
+                                        <th className="py-2 px-2">Zsales (سجل)</th>
+                                        <th className="py-2 px-2.5">إجمالي Zsales</th>
+                                        <th className="py-2 px-3">الفرق</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {breakdown.byBillingType.map((bt) => (
+                                        <tr key={bt.key} className="hover:bg-slate-50/70">
+                                          <td className="py-2 px-3 font-semibold text-slate-900">{bt.label}</td>
+                                          <td className="py-2 px-2">
+                                            <span
+                                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                                bt.kind === 'return'
+                                                  ? 'bg-rose-50 text-rose-800'
+                                                  : bt.kind === 'mixed'
+                                                    ? 'bg-amber-50 text-amber-800'
+                                                    : 'bg-emerald-50 text-emerald-800'
+                                              }`}
+                                            >
+                                              {bt.kind === 'return' ? 'مرتجعات' : bt.kind === 'mixed' ? 'مختلط' : 'مبيعات'}
+                                            </span>
+                                          </td>
+                                          <td className="py-2 px-2 font-num">{formatNum(bt.vf05nCount)}</td>
+                                          <td className="py-2 px-2.5 font-num" dir="ltr">{formatEGP(bt.vf05nSales)}</td>
+                                          <td className="py-2 px-2 font-num">{formatNum(bt.zsalesCount)}</td>
+                                          <td className="py-2 px-2.5 font-num" dir="ltr">{formatEGP(bt.zsalesSales)}</td>
+                                          <td
+                                            className={`py-2 px-3 font-num font-bold ${
+                                              Math.abs(bt.diff) <= 0.05 ? 'text-emerald-700' : 'text-rose-700'
+                                            }`}
+                                            dir="ltr"
+                                          >
+                                            {formatEGP(bt.diff)}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 4. Top Affected Reps & Entities (Chains / Branches) */}
+                            {(mismatchTab === 'all' || mismatchTab === 'entities') && (
+                              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                                {/* Top Affected Reps */}
+                                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                                    <span className="font-bold text-slate-800">3أ. المناديب الأكثر تأثراً بالفرق</span>
+                                    <span className="text-[11px] text-slate-500 font-num">
+                                      أعلى {breakdown.topAffectedReps.length} من {formatNum(breakdown.totalAffectedRepsCount)}
+                                    </span>
+                                  </div>
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-[11px] text-right border-collapse">
+                                      <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200">
+                                        <tr>
+                                          <th className="py-2 px-2.5">المندوب / القطاع</th>
+                                          <th className="py-2 px-2">VF05N (سجل)</th>
+                                          <th className="py-2 px-2">Zsales (سجل)</th>
+                                          <th className="py-2 px-2.5">الفرق</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {breakdown.topAffectedReps.length === 0 ? (
+                                          <tr>
+                                            <td colSpan={4} className="py-4 text-center text-slate-500">
+                                              لا توجد فروق على مستوى المناديب
+                                            </td>
+                                          </tr>
+                                        ) : (
+                                          breakdown.topAffectedReps.map((rp) => (
+                                            <tr key={rp.code} className="hover:bg-slate-50/70">
+                                              <td className="py-2 px-2.5">
+                                                <div className="font-semibold text-slate-900">
+                                                  {rp.name}{' '}
+                                                  <span className="text-[10px] font-num text-slate-500">({rp.code})</span>
+                                                </div>
+                                                <div className="text-[10px] text-slate-500">{rp.sectorName}</div>
+                                              </td>
+                                              <td className="py-2 px-2 font-num">
+                                                <div>{formatEGP(rp.vf05nSales)}</div>
+                                                <div className="text-[10px] text-slate-500">{formatNum(rp.vf05nCount)} سجل</div>
+                                              </td>
+                                              <td className="py-2 px-2 font-num">
+                                                <div>{formatEGP(rp.zsalesSales)}</div>
+                                                <div className="text-[10px] text-slate-500">{formatNum(rp.zsalesCount)} سجل</div>
+                                              </td>
+                                              <td className="py-2 px-2.5 font-num font-bold text-rose-700" dir="ltr">
+                                                {formatEGP(rp.diff)}
+                                              </td>
+                                            </tr>
+                                          ))
+                                        )}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+
+                                {/* Top Affected Chains / Branches */}
+                                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                                    <span className="font-bold text-slate-800">3ب. الفروع والعملاء الأكثر تأثراً</span>
+                                    <span className="text-[11px] text-slate-500 font-num">
+                                      أعلى {breakdown.topAffectedEntities.length} من {formatNum(breakdown.totalAffectedEntitiesCount)}
+                                    </span>
+                                  </div>
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-[11px] text-right border-collapse">
+                                      <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200">
+                                        <tr>
+                                          <th className="py-2 px-2.5">العميل / الفروع المرتبطة</th>
+                                          <th className="py-2 px-2">VF05N (سجل)</th>
+                                          <th className="py-2 px-2">Zsales (سجل)</th>
+                                          <th className="py-2 px-2.5">الفرق</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {breakdown.topAffectedEntities.length === 0 ? (
+                                          <tr>
+                                            <td colSpan={4} className="py-4 text-center text-slate-500">
+                                              لا توجد فروق على مستوى الفروع / العملاء
+                                            </td>
+                                          </tr>
+                                        ) : (
+                                          breakdown.topAffectedEntities.map((ent) => (
+                                            <tr key={`${ent.code}-${ent.name}`} className="hover:bg-slate-50/70">
+                                              <td className="py-2 px-2.5">
+                                                <div className="font-semibold text-slate-900">
+                                                  {ent.name}{' '}
+                                                  <span className="text-[10px] font-num text-slate-500">({ent.code})</span>
+                                                </div>
+                                                <div className="text-[10px] text-slate-500">
+                                                  {ent.sectorName}
+                                                  {ent.subLabel ? ` · ${ent.subLabel}` : ''}
+                                                </div>
+                                              </td>
+                                              <td className="py-2 px-2 font-num">
+                                                <div>{formatEGP(ent.vf05nSales)}</div>
+                                                <div className="text-[10px] text-slate-500">{formatNum(ent.vf05nCount)} سجل</div>
+                                              </td>
+                                              <td className="py-2 px-2 font-num">
+                                                <div>{formatEGP(ent.zsalesSales)}</div>
+                                                <div className="text-[10px] text-slate-500">{formatNum(ent.zsalesCount)} سجل</div>
+                                              </td>
+                                              <td className="py-2 px-2.5 font-num font-bold text-rose-700" dir="ltr">
+                                                {formatEGP(ent.diff)}
+                                              </td>
+                                            </tr>
+                                          ))
+                                        )}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 5. Document / Reference Matching Details */}
+                            {(mismatchTab === 'all' || mismatchTab === 'docs') && (
+                              <div className="border border-slate-200 rounded-lg overflow-hidden">
+                                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                                  <span className="font-bold text-slate-800">
+                                    4. السجلات المفقودة أو المختلفة عند المطابقة ({breakdown.docReconciliation.modeLabel})
+                                  </span>
+                                  <span className="text-[11px] text-slate-500 font-num">
+                                    عرض أهم {breakdown.docReconciliation.sampleItems.length} فاتورة/مرجع غير متطابق
+                                  </span>
+                                </div>
+                                {breakdown.docReconciliation.sampleItems.length === 0 ? (
+                                  <div className="p-4 text-center text-[11px] text-slate-500">
+                                    {breakdown.docReconciliation.mode === 'unavailable'
+                                      ? 'لا تتوفر أعمدة رقم فاتورة أو مرجع مشترك للمطابقة الفردية بين الورقتين.'
+                                      : 'جميع الفواتير والمراجع متطابقة ضمن حد التحمل.'}
+                                  </div>
+                                ) : (
+                                  <div className="overflow-x-auto">
+                                    <table className="w-full text-[11px] text-right border-collapse">
+                                      <thead className="bg-slate-50/70 text-slate-600 border-b border-slate-200">
+                                        <tr>
+                                          <th className="py-2 px-3">رقم المستند / المرجع</th>
+                                          <th className="py-2 px-2">نوع الاختلاف</th>
+                                          <th className="py-2 px-2.5">القطاع / الجهة والمندوب</th>
+                                          <th className="py-2 px-2">النوع</th>
+                                          <th className="py-2 px-2.5">VF05N</th>
+                                          <th className="py-2 px-2.5">Zsales</th>
+                                          <th className="py-2 px-3">الفرق</th>
+                                        </tr>
+                                      </thead>
+                                      <tbody className="divide-y divide-slate-100">
+                                        {breakdown.docReconciliation.sampleItems.map((doc) => {
+                                          const badge = docKindBadge(doc.kind);
+                                          return (
+                                            <tr key={`${doc.kind}-${doc.key}`} className="hover:bg-slate-50/70">
+                                              <td className="py-2 px-3 font-num font-bold text-slate-900">{doc.key}</td>
+                                              <td className="py-2 px-2">
+                                                <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${badge.cls}`}>
+                                                  {badge.text}
+                                                </span>
+                                              </td>
+                                              <td className="py-2 px-2.5">
+                                                <div className="font-medium text-slate-800">{doc.entityLabel}</div>
+                                                <div className="text-[10px] text-slate-500">
+                                                  {doc.sectorName} · {doc.repName}
+                                                </div>
+                                              </td>
+                                              <td className="py-2 px-2 text-slate-700">{doc.billingType}</td>
+                                              <td className="py-2 px-2.5 font-num" dir="ltr">
+                                                {formatEGP(doc.vf05nSales)}
+                                                <span className="text-[10px] text-slate-400 mr-1">({doc.vf05nCount})</span>
+                                              </td>
+                                              <td className="py-2 px-2.5 font-num" dir="ltr">
+                                                {formatEGP(doc.zsalesSales)}
+                                                <span className="text-[10px] text-slate-400 mr-1">({doc.zsalesCount})</span>
+                                              </td>
+                                              <td
+                                                className={`py-2 px-3 font-num font-bold ${
+                                                  doc.kind === 'rounding_diff' ? 'text-sky-700' : 'text-rose-700'
+                                                }`}
+                                                dir="ltr"
+                                              >
+                                                {formatEGP(doc.diff)}
+                                              </td>
+                                            </tr>
+                                          );
+                                        })}
+                                      </tbody>
+                                    </table>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      {Array.isArray(warn.details) && warn.details.length > 0 && (
-                        <ul className="list-disc list-inside text-[11px] mt-1.5 space-y-0.5 text-amber-900">
-                          {warn.details.map((d, idx) => (
-                            <li key={idx}>{d}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

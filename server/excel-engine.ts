@@ -5,6 +5,11 @@ import type {
   ImportPeriodSummary,
   ImportValidationReport,
   SheetCheckSummary,
+  SourceMismatchBillingTypeRow,
+  SourceMismatchBreakdown,
+  SourceMismatchDocSample,
+  SourceMismatchEntityRow,
+  SourceMismatchSectorRow,
   UserRole,
   ValidationIssue,
 } from '../src/types/bi.ts';
@@ -518,6 +523,7 @@ function findSheetByName(wb: XLSXModule.WorkBook, targetName: string): { actualN
 interface ParsedSalesRow {
   sourceType: 'VF05N' | 'ZSALES';
   docNumber: string;
+  billingType?: string;
   billingDate: string;
   monthKey: string;
   payerCode: string;
@@ -1593,7 +1599,27 @@ export function validateExcelBuffer(
       'CalMonth',
       'Billing Month',
     ]);
-    const colDoc = findColumnHeader(table.headers, ['Billing Document', 'Document', 'Invoice', 'رقم الفاتورة']);
+    const colDoc = findColumnHeader(table.headers, [
+      'Billing Document',
+      'Billing Doc.',
+      'Billing Doc',
+      'Invoice No',
+      'Invoice Number',
+      'Invoice',
+      'Doc Number',
+      'VBELN',
+      'رقم الفاتورة',
+      'رقم المستند',
+      'Document',
+    ]);
+    const colBillingType = findColumnHeader(table.headers, [
+      'Billing Type',
+      'Bill. Type',
+      'Bill Type',
+      'FKART',
+      'نوع الفاتورة',
+      'نوع المستند',
+    ]);
     const colItem = findColumnHeader(table.headers, ['Material', 'Material Code', 'Item Code', 'كود الصنف']);
     const colItemName = findColumnHeader(table.headers, ['Material Description', 'Item Name', 'Description', 'اسم الصنف']);
     const colRep = findColumnHeader(table.headers, ['Sales Emp.', 'Sales Emp', 'Sales Employee Code', 'Sales Employee', 'Sales Rep', 'Rep Code', 'كود المندوب']);
@@ -1679,6 +1705,7 @@ export function validateExcelBuffer(
       const soldToCode = colSoldTo ? readCellAsCode(row[colSoldTo]) : '';
       const soldToName = colSoldToName ? readCellAsText(row[colSoldToName]) : '';
       const docNumber = colDoc ? readCellAsCode(row[colDoc]) : '';
+      const billingType = colBillingType ? readCellAsText(row[colBillingType]).toUpperCase() : '';
       const rawBillingDate = colDate ? readCellAsDate(row[colDate]) : '';
       const { monthKey, billingDate } = extractBillingMonthAndDate(
         rawBillingDate,
@@ -1709,6 +1736,7 @@ export function validateExcelBuffer(
       records.push({
         sourceType,
         docNumber,
+        billingType,
         billingDate,
         monthKey,
         payerCode: payerCode || chainMatch?.chainCode || '',
@@ -1784,6 +1812,9 @@ export function validateExcelBuffer(
   const taxDiff = Number((vf05nSum.taxTotal - zsalesSum.taxTotal).toFixed(2));
   const isMatched = Math.abs(salesDiff) <= 0.05 && vf05nSum.count > 0 && zsalesSum.count > 0;
 
+  const ROUNDING_EPSILON = 1.0;
+  let mismatchBreakdown: SourceMismatchBreakdown | undefined;
+
   if (vf05nSum.count > 0 && zsalesSum.count > 0 && Math.abs(salesDiff) > 0.05) {
     warnings.push({
       severity: 'warning',
@@ -1791,6 +1822,483 @@ export function validateExcelBuffer(
       code: 'SOURCE_TOTAL_MISMATCH',
       message: `يوجد فرق بقيمة ${salesDiff.toLocaleString('en-US', { minimumFractionDigits: 2 })} EGP بين إجمالي مبيعات VF05N (${vf05nSum.salesTotal.toLocaleString('en-US')}) وZsales_Price (${zsalesSum.salesTotal.toLocaleString('en-US')}).`,
     });
+
+    // Single-pass O(N) breakdown in memory to explain exact source of discrepancy before commit
+    const sectorAgg = new Map<
+      string,
+      { vfCount: number; vfSales: number; zsCount: number; zsSales: number }
+    >();
+    const repAgg = new Map<
+      string,
+      { code: string; name: string; sectorName: string; vfCount: number; vfSales: number; zsCount: number; zsSales: number }
+    >();
+    const entityAgg = new Map<
+      string,
+      {
+        code: string;
+        name: string;
+        sectorName: string;
+        vfCount: number;
+        vfSales: number;
+        zsCount: number;
+        zsSales: number;
+        vfBranches: Map<string, { label: string; absSales: number }>;
+      }
+    >();
+
+    const vfHasBillingType = vf05nRows.some((r) => Boolean(r.billingType));
+    const zsHasBillingType = zsalesRows.some((r) => Boolean(r.billingType));
+    const bothHaveBillingType = vfHasBillingType && zsHasBillingType;
+    const hasBillingTypeColumn = vfHasBillingType || zsHasBillingType;
+
+    const billingTypeAgg = new Map<
+      string,
+      { label: string; hasPos: boolean; hasNeg: boolean; vfCount: number; vfSales: number; zsCount: number; zsSales: number }
+    >();
+    const observedVfSalesTypes = new Set<string>();
+    const observedVfReturnTypes = new Set<string>();
+    const observedZsSalesTypes = new Set<string>();
+    const observedZsReturnTypes = new Set<string>();
+
+    const positiveSales = { vf05nCount: 0, vf05nSales: 0, zsalesCount: 0, zsalesSales: 0, diff: 0 };
+    const returnsSummary = { vf05nCount: 0, vf05nSales: 0, zsalesCount: 0, zsalesSales: 0, diff: 0 };
+
+    const vfHasDoc = vf05nRows.some((r) => Boolean(r.docNumber));
+    const zsHasDoc = zsalesRows.some((r) => Boolean(r.docNumber));
+    const vfHasRef = vf05nRows.some((r) => Boolean((r.payerCode || r.payerName) && (r.billingDate || r.monthKey !== 'UNSPECIFIED')));
+    const zsHasRef = zsalesRows.some((r) => Boolean((r.payerCode || r.payerName) && (r.billingDate || r.monthKey !== 'UNSPECIFIED')));
+    const matchMode: 'document' | 'reference' | 'unavailable' =
+      vfHasDoc && zsHasDoc ? 'document' : vfHasRef && zsHasRef ? 'reference' : 'unavailable';
+    const matchModeLabel =
+      matchMode === 'document'
+        ? 'مطابقة حسب رقم الفاتورة / المستند (Billing Document)'
+        : matchMode === 'reference'
+          ? 'مطابقة حسب المرجع المشترك (كود العميل + التاريخ)'
+          : 'تعذر المطابقة الفردية لعدم توفر رقم مستند أو مرجع مشترك';
+
+    const docAgg = new Map<
+      string,
+      {
+        key: string;
+        sectorName: string;
+        entityLabel: string;
+        repName: string;
+        billingType: string;
+        vfCount: number;
+        zsCount: number;
+        vfSales: number;
+        zsSales: number;
+      }
+    >();
+
+    const accumulateRow = (r: ParsedSalesRow, isVf: boolean) => {
+      const sec = r.resolvedSector || 'غير مرتبط بقطاع';
+      const secEntry = sectorAgg.get(sec) ?? { vfCount: 0, vfSales: 0, zsCount: 0, zsSales: 0 };
+      if (isVf) {
+        secEntry.vfCount++;
+        secEntry.vfSales += r.salesValue;
+      } else {
+        secEntry.zsCount++;
+        secEntry.zsSales += r.salesValue;
+      }
+      sectorAgg.set(sec, secEntry);
+
+      // Sales vs Returns
+      const isRet = r.salesValue < 0;
+      if (isRet) {
+        if (isVf) {
+          returnsSummary.vf05nCount++;
+          returnsSummary.vf05nSales += r.salesValue;
+          if (r.billingType) observedVfReturnTypes.add(r.billingType);
+        } else {
+          returnsSummary.zsalesCount++;
+          returnsSummary.zsalesSales += r.salesValue;
+          if (r.billingType) observedZsReturnTypes.add(r.billingType);
+        }
+      } else {
+        if (isVf) {
+          positiveSales.vf05nCount++;
+          positiveSales.vf05nSales += r.salesValue;
+          if (r.billingType) observedVfSalesTypes.add(r.billingType);
+        } else {
+          positiveSales.zsalesCount++;
+          positiveSales.zsalesSales += r.salesValue;
+          if (r.billingType) observedZsSalesTypes.add(r.billingType);
+        }
+      }
+
+      // Billing Type bucket
+      const btKey = bothHaveBillingType
+        ? r.billingType || (isRet ? 'UNSPECIFIED_RET' : 'UNSPECIFIED_SALES')
+        : isRet
+          ? '__RETURNS__'
+          : '__SALES__';
+      const btLabel = bothHaveBillingType
+        ? r.billingType
+          ? `${r.billingType} (${isRet ? 'مرتجع' : 'مبيعات'})`
+          : isRet
+            ? 'مرتجعات (نوع غير محدد)'
+            : 'فواتير مبيعات (نوع غير محدد)'
+        : isRet
+          ? 'مرتجعات / إشعارات دائنة (-)'
+          : 'فواتير مبيعات (+)';
+      const btEntry = billingTypeAgg.get(btKey) ?? {
+        label: btLabel,
+        hasPos: false,
+        hasNeg: false,
+        vfCount: 0,
+        vfSales: 0,
+        zsCount: 0,
+        zsSales: 0,
+      };
+      if (isRet) btEntry.hasNeg = true;
+      else btEntry.hasPos = true;
+      if (isVf) {
+        btEntry.vfCount++;
+        btEntry.vfSales += r.salesValue;
+      } else {
+        btEntry.zsCount++;
+        btEntry.zsSales += r.salesValue;
+      }
+      billingTypeAgg.set(btKey, btEntry);
+
+      // Rep bucket
+      const repCode = normalizeCode(r.resolvedRepCode || r.repCode || '');
+      const repKey = repCode || '(بدون كود)';
+      const repEntry = repAgg.get(repKey) ?? {
+        code: repKey,
+        name: r.resolvedRepName || (repCode ? `مندوب ${repCode}` : 'بدون كود مندوب'),
+        sectorName: sec,
+        vfCount: 0,
+        vfSales: 0,
+        zsCount: 0,
+        zsSales: 0,
+      };
+      if (repEntry.sectorName === 'غير مرتبط بقطاع' && sec !== 'غير مرتبط بقطاع') {
+        repEntry.sectorName = sec;
+      }
+      if (isVf) {
+        repEntry.vfCount++;
+        repEntry.vfSales += r.salesValue;
+      } else {
+        repEntry.zsCount++;
+        repEntry.zsSales += r.salesValue;
+      }
+      repAgg.set(repKey, repEntry);
+
+      // Payer / Chain + VF05N Branches bucket
+      const entCode = normalizeCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون كود عميل)';
+      const entName = r.resolvedChainName || r.payerName || entCode;
+      const entEntry = entityAgg.get(entCode) ?? {
+        code: r.payerCode || entCode,
+        name: entName,
+        sectorName: sec,
+        vfCount: 0,
+        vfSales: 0,
+        zsCount: 0,
+        zsSales: 0,
+        vfBranches: new Map<string, { label: string; absSales: number }>(),
+      };
+      if (isVf) {
+        entEntry.vfCount++;
+        entEntry.vfSales += r.salesValue;
+        const brCode = r.resolvedBranchCode || r.soldToCode;
+        const brName = r.resolvedBranchName || r.soldToName || brCode;
+        if (brCode || brName) {
+          const bKey = brCode || brName;
+          const curBr = entEntry.vfBranches.get(bKey) ?? {
+            label: brName && brCode && brName !== brCode ? `${brName} (${brCode})` : brName || brCode,
+            absSales: 0,
+          };
+          curBr.absSales += Math.abs(r.salesValue);
+          entEntry.vfBranches.set(bKey, curBr);
+        }
+      } else {
+        entEntry.zsCount++;
+        entEntry.zsSales += r.salesValue;
+      }
+      entityAgg.set(entCode, entEntry);
+
+      // Doc / Reference matching
+      if (matchMode !== 'unavailable') {
+        const dKey =
+          matchMode === 'document'
+            ? normalizeCode(r.docNumber) || '(بدون رقم مستند)'
+            : `${normalizeCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون عميل)'} · ${r.billingDate || r.monthKey}`;
+        const dEntry = docAgg.get(dKey) ?? {
+          key: dKey,
+          sectorName: sec,
+          entityLabel: r.resolvedBranchName || r.resolvedChainName || r.payerName || r.payerCode || 'غير محدد',
+          repName: r.resolvedRepName || r.repCode || 'غير محدد',
+          billingType: r.billingType || (isRet ? 'مرتجع' : 'مبيعات'),
+          vfCount: 0,
+          zsCount: 0,
+          vfSales: 0,
+          zsSales: 0,
+        };
+        if (dEntry.sectorName === 'غير مرتبط بقطاع' && sec !== 'غير مرتبط بقطاع') {
+          dEntry.sectorName = sec;
+        }
+        if (isVf) {
+          dEntry.vfCount++;
+          dEntry.vfSales += r.salesValue;
+          if (r.resolvedBranchName) dEntry.entityLabel = r.resolvedBranchName;
+        } else {
+          dEntry.zsCount++;
+          dEntry.zsSales += r.salesValue;
+        }
+        docAgg.set(dKey, dEntry);
+      }
+    };
+
+    for (const r of vf05nRows) accumulateRow(r, true);
+    for (const r of zsalesRows) accumulateRow(r, false);
+
+    positiveSales.vf05nSales = Number(positiveSales.vf05nSales.toFixed(2));
+    positiveSales.zsalesSales = Number(positiveSales.zsalesSales.toFixed(2));
+    positiveSales.diff = Number((positiveSales.vf05nSales - positiveSales.zsalesSales).toFixed(2));
+
+    returnsSummary.vf05nSales = Number(returnsSummary.vf05nSales.toFixed(2));
+    returnsSummary.zsalesSales = Number(returnsSummary.zsalesSales.toFixed(2));
+    returnsSummary.diff = Number((returnsSummary.vf05nSales - returnsSummary.zsalesSales).toFixed(2));
+
+    const bySector: SourceMismatchSectorRow[] = Array.from(sectorAgg.entries())
+      .map(([sectorName, s]) => {
+        const vfSales = Number(s.vfSales.toFixed(2));
+        const zsSales = Number(s.zsSales.toFixed(2));
+        const diff = Number((vfSales - zsSales).toFixed(2));
+        const absDiff = Math.abs(diff);
+        const severity: SourceMismatchSectorRow['severity'] =
+          absDiff <= 0.05 ? 'matched' : absDiff <= ROUNDING_EPSILON ? 'rounding' : 'material';
+        return {
+          sectorName,
+          vf05nCount: s.vfCount,
+          vf05nSales: vfSales,
+          zsalesCount: s.zsCount,
+          zsalesSales: zsSales,
+          diff,
+          severity,
+        };
+      })
+      .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+    const byBillingType: SourceMismatchBillingTypeRow[] = Array.from(billingTypeAgg.entries())
+      .map(([key, b]) => {
+        const vfSales = Number(b.vfSales.toFixed(2));
+        const zsSales = Number(b.zsSales.toFixed(2));
+        const diff = Number((vfSales - zsSales).toFixed(2));
+        let label = b.label;
+        if (!bothHaveBillingType && hasBillingTypeColumn) {
+          const tags: string[] = [];
+          const vfTags = key === '__RETURNS__' ? observedVfReturnTypes : observedVfSalesTypes;
+          const zsTags = key === '__RETURNS__' ? observedZsReturnTypes : observedZsSalesTypes;
+          if (vfTags.size > 0) tags.push(`VF05N: ${Array.from(vfTags).slice(0, 4).join(', ')}`);
+          if (zsTags.size > 0) tags.push(`Zsales: ${Array.from(zsTags).slice(0, 4).join(', ')}`);
+          if (tags.length > 0) label = `${label} (${tags.join(' | ')})`;
+        }
+        const kind: SourceMismatchBillingTypeRow['kind'] =
+          b.hasPos && b.hasNeg ? 'mixed' : b.hasNeg ? 'return' : 'sales';
+        return {
+          key,
+          label,
+          kind,
+          vf05nCount: b.vfCount,
+          vf05nSales: vfSales,
+          zsalesCount: b.zsCount,
+          zsalesSales: zsSales,
+          diff,
+        };
+      })
+      .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+    const allAffectedReps: SourceMismatchEntityRow[] = Array.from(repAgg.values())
+      .map((rp) => {
+        const vfSales = Number(rp.vfSales.toFixed(2));
+        const zsSales = Number(rp.zsSales.toFixed(2));
+        const diff = Number((vfSales - zsSales).toFixed(2));
+        return {
+          code: rp.code,
+          name: rp.name,
+          sectorName: rp.sectorName,
+          vf05nCount: rp.vfCount,
+          vf05nSales: vfSales,
+          zsalesCount: rp.zsCount,
+          zsalesSales: zsSales,
+          diff,
+        };
+      })
+      .filter((rp) => Math.abs(rp.diff) > 0.01)
+      .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+    const allAffectedEntities: SourceMismatchEntityRow[] = Array.from(entityAgg.values())
+      .map((ent) => {
+        const vfSales = Number(ent.vfSales.toFixed(2));
+        const zsSales = Number(ent.zsSales.toFixed(2));
+        const diff = Number((vfSales - zsSales).toFixed(2));
+        const sortedBranches = Array.from(ent.vfBranches.values()).sort((a, b) => b.absSales - a.absSales);
+        const branchHint =
+          sortedBranches.length > 0
+            ? `فروع VF05N: ${sortedBranches
+                .slice(0, 2)
+                .map((b) => b.label)
+                .join('، ')}${sortedBranches.length > 2 ? ` (+${sortedBranches.length - 2})` : ''}`
+            : undefined;
+        return {
+          code: ent.code,
+          name: ent.name,
+          sectorName: ent.sectorName,
+          subLabel: branchHint,
+          vf05nCount: ent.vfCount,
+          vf05nSales: vfSales,
+          zsalesCount: ent.zsCount,
+          zsalesSales: zsSales,
+          diff,
+        };
+      })
+      .filter((ent) => Math.abs(ent.diff) > 0.01)
+      .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+
+    let totalMatchedExactCount = 0;
+    let roundingDiffCount = 0;
+    let roundingDiffTotal = 0;
+    let materialDiffCount = 0;
+    let materialDiffTotal = 0;
+    let vf05nOnlyCount = 0;
+    let vf05nOnlyTotal = 0;
+    let zsalesOnlyCount = 0;
+    let zsalesOnlyTotal = 0;
+    const discrepantDocs: SourceMismatchDocSample[] = [];
+
+    for (const d of docAgg.values()) {
+      const vfSales = Number(d.vfSales.toFixed(2));
+      const zsSales = Number(d.zsSales.toFixed(2));
+      const diff = Number((vfSales - zsSales).toFixed(2));
+      const absDiff = Math.abs(diff);
+
+      if (d.vfCount > 0 && d.zsCount === 0) {
+        vf05nOnlyCount++;
+        vf05nOnlyTotal += vfSales;
+        discrepantDocs.push({
+          key: d.key,
+          kind: 'vf05n_only',
+          sectorName: d.sectorName,
+          entityLabel: d.entityLabel,
+          repName: d.repName,
+          billingType: d.billingType,
+          vf05nCount: d.vfCount,
+          zsalesCount: 0,
+          vf05nSales: vfSales,
+          zsalesSales: 0,
+          diff,
+        });
+      } else if (d.zsCount > 0 && d.vfCount === 0) {
+        zsalesOnlyCount++;
+        zsalesOnlyTotal += zsSales;
+        discrepantDocs.push({
+          key: d.key,
+          kind: 'zsales_only',
+          sectorName: d.sectorName,
+          entityLabel: d.entityLabel,
+          repName: d.repName,
+          billingType: d.billingType,
+          vf05nCount: 0,
+          zsalesCount: d.zsCount,
+          vf05nSales: 0,
+          zsalesSales: zsSales,
+          diff,
+        });
+      } else if (absDiff <= 0.01) {
+        totalMatchedExactCount++;
+      } else if (absDiff <= ROUNDING_EPSILON) {
+        roundingDiffCount++;
+        roundingDiffTotal += diff;
+        discrepantDocs.push({
+          key: d.key,
+          kind: 'rounding_diff',
+          sectorName: d.sectorName,
+          entityLabel: d.entityLabel,
+          repName: d.repName,
+          billingType: d.billingType,
+          vf05nCount: d.vfCount,
+          zsalesCount: d.zsCount,
+          vf05nSales: vfSales,
+          zsalesSales: zsSales,
+          diff,
+        });
+      } else {
+        materialDiffCount++;
+        materialDiffTotal += diff;
+        discrepantDocs.push({
+          key: d.key,
+          kind: 'material_diff',
+          sectorName: d.sectorName,
+          entityLabel: d.entityLabel,
+          repName: d.repName,
+          billingType: d.billingType,
+          vf05nCount: d.vfCount,
+          zsalesCount: d.zsCount,
+          vf05nSales: vfSales,
+          zsalesSales: zsSales,
+          diff,
+        });
+      }
+    }
+
+    const kindPriority: Record<SourceMismatchDocSample['kind'], number> = {
+      vf05n_only: 0,
+      zsales_only: 1,
+      material_diff: 2,
+      rounding_diff: 3,
+    };
+    discrepantDocs.sort((a, b) => {
+      const aMat = a.kind === 'rounding_diff' ? 1 : 0;
+      const bMat = b.kind === 'rounding_diff' ? 1 : 0;
+      if (aMat !== bMat) return aMat - bMat;
+      const diffDelta = Math.abs(b.diff) - Math.abs(a.diff);
+      if (Math.abs(diffDelta) > 0.01) return diffDelta;
+      return kindPriority[a.kind] - kindPriority[b.kind];
+    });
+
+    const hasMaterial =
+      vf05nOnlyCount > 0 ||
+      zsalesOnlyCount > 0 ||
+      materialDiffCount > 0 ||
+      (matchMode === 'unavailable' && Math.abs(salesDiff) > ROUNDING_EPSILON);
+    const hasRounding = roundingDiffCount > 0 || (matchMode === 'unavailable' && Math.abs(salesDiff) <= ROUNDING_EPSILON);
+    const overallClassification: SourceMismatchBreakdown['classification'] =
+      hasMaterial && hasRounding ? 'mixed' : hasMaterial ? 'material' : 'rounding';
+
+    mismatchBreakdown = {
+      totalDiff: salesDiff,
+      classification: overallClassification,
+      roundingThreshold: ROUNDING_EPSILON,
+      hasBillingTypeColumn,
+      salesVsReturns: {
+        positiveSales,
+        returns: returnsSummary,
+      },
+      bySector,
+      byBillingType,
+      topAffectedReps: allAffectedReps.slice(0, 15),
+      totalAffectedRepsCount: allAffectedReps.length,
+      topAffectedEntities: allAffectedEntities.slice(0, 15),
+      totalAffectedEntitiesCount: allAffectedEntities.length,
+      entityScopeLabel: 'السلاسل / الفروع والعملاء (Payer / Customer)',
+      docReconciliation: {
+        mode: matchMode,
+        modeLabel: matchModeLabel,
+        totalMatchedExactCount,
+        roundingDiffCount,
+        roundingDiffTotal: Number(roundingDiffTotal.toFixed(2)),
+        materialDiffCount,
+        materialDiffTotal: Number(materialDiffTotal.toFixed(2)),
+        vf05nOnlyCount,
+        vf05nOnlyTotal: Number(vf05nOnlyTotal.toFixed(2)),
+        zsalesOnlyCount,
+        zsalesOnlyTotal: Number(zsalesOnlyTotal.toFixed(2)),
+        sampleItems: discrepantDocs.slice(0, 25),
+      },
+    };
   }
 
   // Link diagnostics on VF05N
@@ -1912,6 +2420,7 @@ export function validateExcelBuffer(
       netSalesDifference: netSalesDiff,
       taxDifference: taxDiff,
       isMatched,
+      mismatchBreakdown,
     },
     periodsDetected,
     linkStats: {

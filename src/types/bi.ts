@@ -67,6 +67,97 @@ export interface AggregationMetricRow {
   isPartialForUser: boolean;
 }
 
+export interface SourceMismatchSectorRow {
+  sectorName: string;
+  vf05nCount: number;
+  vf05nSales: number;
+  zsalesCount: number;
+  zsalesSales: number;
+  diff: number;
+  severity: 'matched' | 'rounding' | 'material';
+}
+
+export interface SourceMismatchBillingTypeRow {
+  key: string;
+  label: string;
+  kind: 'sales' | 'return' | 'mixed';
+  vf05nCount: number;
+  vf05nSales: number;
+  zsalesCount: number;
+  zsalesSales: number;
+  diff: number;
+}
+
+export interface SourceMismatchEntityRow {
+  code: string;
+  name: string;
+  sectorName: string;
+  subLabel?: string;
+  vf05nCount: number;
+  vf05nSales: number;
+  zsalesCount: number;
+  zsalesSales: number;
+  diff: number;
+}
+
+export interface SourceMismatchDocSample {
+  key: string;
+  kind: 'vf05n_only' | 'zsales_only' | 'material_diff' | 'rounding_diff';
+  sectorName: string;
+  entityLabel: string;
+  repName: string;
+  billingType: string;
+  vf05nCount: number;
+  zsalesCount: number;
+  vf05nSales: number;
+  zsalesSales: number;
+  diff: number;
+}
+
+export interface SourceMismatchBreakdown {
+  totalDiff: number;
+  classification: 'rounding' | 'material' | 'mixed';
+  roundingThreshold: number;
+  hasBillingTypeColumn: boolean;
+  salesVsReturns: {
+    positiveSales: {
+      vf05nCount: number;
+      vf05nSales: number;
+      zsalesCount: number;
+      zsalesSales: number;
+      diff: number;
+    };
+    returns: {
+      vf05nCount: number;
+      vf05nSales: number;
+      zsalesCount: number;
+      zsalesSales: number;
+      diff: number;
+    };
+  };
+  bySector: SourceMismatchSectorRow[];
+  byBillingType: SourceMismatchBillingTypeRow[];
+  topAffectedReps: SourceMismatchEntityRow[];
+  totalAffectedRepsCount: number;
+  topAffectedEntities: SourceMismatchEntityRow[];
+  totalAffectedEntitiesCount: number;
+  entityScopeLabel: string;
+  docReconciliation: {
+    mode: 'document' | 'reference' | 'unavailable';
+    modeLabel: string;
+    totalMatchedExactCount: number;
+    roundingDiffCount: number;
+    roundingDiffTotal: number;
+    materialDiffCount: number;
+    materialDiffTotal: number;
+    vf05nOnlyCount: number;
+    vf05nOnlyTotal: number;
+    zsalesOnlyCount: number;
+    zsalesOnlyTotal: number;
+    sampleItems: SourceMismatchDocSample[];
+  };
+}
+
 export interface SourceComparisonSummary {
   vf05n: {
     count: number;
@@ -86,6 +177,7 @@ export interface SourceComparisonSummary {
   netSalesDifference: number;
   taxDifference: number;
   isMatched: boolean;
+  mismatchBreakdown?: SourceMismatchBreakdown;
 }
 
 export interface ActiveBatchInfo {

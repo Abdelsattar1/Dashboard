@@ -3524,7 +3524,135 @@ function runTests() {
     'Smart Audit must report zero SECTOR_TOTALS_MISMATCH after reconciling unclassified/unattributed category rows'
   );
 
-  console.log('All Sales BI Engine tests PASSED (28/28 assertion groups verified).');
+  // 29. Pre-Commit Source Mismatch Breakdown (VF05N vs Zsales_Price)
+  const mmWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S2', 'التوب ريتيل'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 100000],
+      ['التوب ريتيل', 100000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+      ['0064000071', 'سلسلة مبيعات 1', 'ادارة 1', 'مشرف 1', 'التوريد المباشر'],
+      ['0064000072', 'سلسلة ريتيل 2', 'ادارة 2', 'مشرف 2', 'التوب ريتيل'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      ['التوريد المباشر', '0064000871', 'فرع مباشر 1', '0064000071', 'سلسلة مبيعات 1', '801', 'مندوب مباشر 1', 'مشرف 1', 50000],
+      ['التوب ريتيل', '0064000872', 'فرع ريتيل 2', '0064000072', 'سلسلة ريتيل 2', '802', 'مندوب ريتيل 2', 'مشرف 2', 50000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'الهدف'],
+      ['801', 'مندوب مباشر 1', 'التوريد المباشر', 0],
+      ['802', 'مندوب ريتيل 2', 'التوب ريتيل', 0],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+      ['M-1', 'صنف 1', 'تجارى', 'فئة 1', '', 'ريتيل 1'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Type', 'Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Net Value BT', 'New Growth Value BD&T'],
+      ['INV-1001', 'ZF2', '0064000871', '0064000071', '2026-11-20', '801', 100, 9000, 10000], // exact match
+      ['INV-1002', 'ZF2', '0064000871', '0064000071', '2026-11-21', '801', 50, 4500.40, 5000.40], // rounding diff (+0.40)
+      ['INV-1003', 'ZRE', '0064000872', '0064000072', '2026-11-22', '802', -20, -1800, -2000], // return only in VF05N (-2000)
+      ['INV-1004', 'ZF2', '0064000872', '0064000072', '2026-11-23', '802', 80, 7200, 8000], // material diff (VF05N=8000 vs Zsales=7000)
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    mmWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Type', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'Net Value Without TA', 'New Growth Value BD&T'],
+      ['INV-1001', 'ZF2', '2026-11-20', '0064000071', 'M-1', '801', 10, 100, 9000, 10000],
+      ['INV-1002', 'ZF2', '2026-11-21', '0064000071', 'M-1', '801', 5, 50, 4500, 5000],
+      ['INV-1004', 'ZF2', '2026-11-23', '0064000072', 'M-1', '802', 8, 70, 6300, 7000],
+      ['INV-1005', 'ZF2', '2026-11-24', '0064000072', 'M-1', '802', 3, 30, 2700, 3000], // sales only in Zsales (+3000)
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const mmReport = validateExcelBuffer(
+    XLSX.write(mmWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    'Mismatch_Breakdown.xlsx'
+  );
+  assert.equal(mmReport.canCommit, true, 'Source mismatch warning must NOT block commit');
+  assert.ok(
+    mmReport.warnings.some((w) => w.code === 'SOURCE_TOTAL_MISMATCH'),
+    'SOURCE_TOTAL_MISMATCH warning must be generated'
+  );
+  const bd = mmReport.comparison.mismatchBreakdown!;
+  assert.ok(bd, 'mismatchBreakdown must be populated when SOURCE_TOTAL_MISMATCH occurs');
+  // VF05N total = 10000 + 5000.40 - 2000 + 8000 = 21000.40; Zsales = 10000 + 5000 + 7000 + 3000 = 25000 => diff = -3999.60
+  assert.equal(bd.totalDiff, -3999.6);
+  assert.equal(bd.classification, 'mixed', 'Must detect both material and rounding differences');
+  assert.equal(bd.docReconciliation.mode, 'document');
+  assert.equal(bd.docReconciliation.totalMatchedExactCount, 1);
+  assert.equal(bd.docReconciliation.roundingDiffCount, 1);
+  assert.equal(bd.docReconciliation.roundingDiffTotal, 0.4);
+  assert.equal(bd.docReconciliation.materialDiffCount, 1);
+  assert.equal(bd.docReconciliation.materialDiffTotal, 1000);
+  assert.equal(bd.docReconciliation.vf05nOnlyCount, 1);
+  assert.equal(bd.docReconciliation.vf05nOnlyTotal, -2000);
+  assert.equal(bd.docReconciliation.zsalesOnlyCount, 1);
+  assert.equal(bd.docReconciliation.zsalesOnlyTotal, 3000);
+
+  const directSecBd = bd.bySector.find((s) => s.sectorName === 'التوريد المباشر')!;
+  const retailSecBd = bd.bySector.find((s) => s.sectorName === 'التوب ريتيل')!;
+  assert.equal(directSecBd.diff, 0.4);
+  assert.equal(directSecBd.severity, 'rounding');
+  assert.equal(retailSecBd.diff, -4000);
+  assert.equal(retailSecBd.severity, 'material');
+
+  assert.equal(bd.salesVsReturns.returns.vf05nCount, 1);
+  assert.equal(bd.salesVsReturns.returns.zsalesCount, 0);
+  assert.equal(bd.salesVsReturns.returns.diff, -2000);
+  assert.equal(bd.salesVsReturns.positiveSales.diff, -1999.6);
+  assert.ok(bd.byBillingType.some((b) => b.key === 'ZRE' && b.kind === 'return' && b.diff === -2000));
+  assert.equal(bd.topAffectedReps[0].code, '802');
+  assert.equal(bd.topAffectedReps[0].diff, -4000);
+  assert.equal(bd.topAffectedEntities[0].code, '0064000072');
+  assert.equal(bd.topAffectedEntities[0].diff, -4000);
+
+  // Also verify matched report leaves mismatchBreakdown undefined
+  assert.equal(catParityReport.comparison.mismatchBreakdown, undefined);
+
+  console.log('All Sales BI Engine tests PASSED (29/29 assertion groups verified).');
 }
 
 runTests();
