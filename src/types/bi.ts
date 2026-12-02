@@ -292,6 +292,8 @@ export interface UnlinkedRecordRow {
   soldToCode: string;
   soldToName: string;
   resolvedSector: string | null;
+  repCode?: string;
+  repName?: string;
   salesValue: number;
   netSalesValue: number;
   taxValue: number;
@@ -702,4 +704,104 @@ export interface SmartAuditReport {
   backups: AuditFixBackup[];
 }
 
+export type ReturnsBonusDetectionMode = 'zero_sales_or_net' | 'zero_sales_and_net';
 
+export interface ReturnsBonusRecordRow {
+  id: number;
+  billingDate: string;
+  docNumber: string;
+  sourceType: SalesSource;
+  sectorName: string;
+  departmentName: string;
+  chainCode: string;
+  chainName: string;
+  supervisorName: string;
+  branchCode: string;
+  branchName: string;
+  repCode: string;
+  repName: string;
+  itemCode: string;
+  itemName: string;
+  categoryName: string;
+  quantity: number;
+  salesValue: number;
+  netSalesValue: number;
+  taxValue: number;
+  isReturnFlag: boolean;
+  isNegativeQty: boolean;
+  isNegativeValue: boolean;
+  isZeroSales: boolean;
+  isZeroNetSales: boolean;
+  estimatedUnitPrice: number;
+}
+
+export interface ReturnsBonusScopeBucket {
+  sectorName: string;
+  supervisorName: string;
+  chainName: string;
+  repCode: string;
+  grossPositiveSales: number;
+  grossPositiveNetSales: number;
+  grossPositiveQty: number;
+  allSalesTotal: number;
+  allNetSalesTotal: number;
+  allQtyTotal: number;
+}
+
+export interface ReturnsBonusAnalyticsResponse {
+  hasData: boolean;
+  source: SalesSource;
+  rows: ReturnsBonusRecordRow[];
+  scopeBuckets: ReturnsBonusScopeBucket[];
+}
+
+export type CommissionRoleKind = 'sales_rep' | 'supervisor' | 'department_manager';
+export type CommissionBasis = 'sales' | 'net_after_tax';
+
+export interface CommissionRoleRule {
+  roleKind: CommissionRoleKind;
+  roleLabel: string;
+  enabled: boolean;
+  minAchievementPct: number;
+  baseRatePct: number;
+  highThresholdPct: number;
+  highRatePct: number;
+  fixedBonusOnTarget: number;
+  basis: CommissionBasis;
+}
+
+export interface CommissionRulesConfig {
+  updatedAt: string;
+  roles: Record<CommissionRoleKind, CommissionRoleRule>;
+}
+
+export interface CommissionParticipantRow {
+  participantKey: string;
+  employeeCode: string;
+  employeeName: string;
+  roleKind: CommissionRoleKind;
+  roleLabel: string;
+  sectorName: string;
+  managedSectors: string[];
+  supervisorName: string;
+  chainNames: string[];
+  repCode: string;
+  target: number;
+  sales: number;
+  tax: number;
+  netAfterTaxSales: number;
+  achievementPct: number | null;
+  eligible: boolean;
+  tierLabel: string;
+  appliedRatePct: number;
+  fixedBonusApplied: number;
+  commissionAmount: number;
+}
+
+export interface CommissionsAnalyticsResponse {
+  hasData: boolean;
+  source: SalesSource;
+  participants: CommissionParticipantRow[];
+  rules: CommissionRulesConfig;
+  repTargetMode: RepTargetMode;
+}

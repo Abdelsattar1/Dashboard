@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BadgePercent,
   BarChart3,
   Building2,
   CalendarRange,
@@ -13,6 +14,7 @@ import {
   Menu,
   Package,
   ReceiptText,
+  RotateCcw,
   Shield,
   ShieldAlert,
   Trophy,
@@ -21,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { BranchesView } from './components/BranchesView';
+import { CommissionsView } from './components/CommissionsView';
 import { CompetitionsView } from './components/CompetitionsView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ExecutiveDashboard } from './components/ExecutiveDashboard';
@@ -29,6 +32,7 @@ import { ImportAdminView, type ImportAdminSubTab } from './components/ImportAdmi
 import { ItemsView } from './components/ItemsView';
 import { LoginView } from './components/LoginView';
 import { RepsView } from './components/RepsView';
+import { ReturnsBonusView } from './components/ReturnsBonusView';
 import { SectorsView } from './components/SectorsView';
 import { SmartAuditorView } from './components/SmartAuditorView';
 import { TimelineView } from './components/TimelineView';
@@ -37,6 +41,7 @@ import type {
   AggregationMetricRow,
   AuthStatusResponse,
   BranchMetricRow,
+  CommissionsAnalyticsResponse,
   CompetitionAnalyticsResponse,
   DashboardSummaryResponse,
   DepartmentChainRow,
@@ -44,6 +49,7 @@ import type {
   ItemCategoryAnalysisRow,
   RepMetricRow,
   RepTargetMode,
+  ReturnsBonusAnalyticsResponse,
   SalesSource,
   SectorMetricRow,
   TimelinePoint,
@@ -63,6 +69,8 @@ type NavSection =
   | 'competitions'
   | 'timeline'
   | 'transactions'
+  | 'returns-bonus'
+  | 'commissions'
   | 'import-admin'
   | 'smart-audit';
 
@@ -93,6 +101,8 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.FC<{ classNa
   { id: 'competitions', label: 'مسابقات', icon: Trophy },
   { id: 'timeline', label: 'التحليل الزمني', icon: CalendarRange },
   { id: 'transactions', label: 'تفاصيل المبيعات', icon: ReceiptText },
+  { id: 'returns-bonus', label: 'تحليل المرتجعات والبونص', icon: RotateCcw },
+  { id: 'commissions', label: 'تحضير العمولات', icon: BadgePercent },
   { id: 'import-admin', label: 'استيراد البيانات والنظام', icon: Database, adminOnly: true },
   { id: 'smart-audit', label: 'المراجع الذكي والفحص', icon: ShieldAlert, adminOnly: true },
 ];
@@ -150,6 +160,8 @@ export default function App() {
   const [competitionsData, setCompetitionsData] = useState<CompetitionAnalyticsResponse | null>(null);
   const [selectedCompetitionId, setSelectedCompetitionId] = useState<number | null>(null);
   const [timelineData, setTimelineData] = useState<TimelinePoint[]>([]);
+  const [returnsBonusData, setReturnsBonusData] = useState<ReturnsBonusAnalyticsResponse | null>(null);
+  const [commissionsData, setCommissionsData] = useState<CommissionsAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
   const authorizedSectors = useMemo(() => resolveUserSectors(user), [user]);
@@ -353,6 +365,12 @@ export default function App() {
         } else if (section === 'timeline') {
           const res = await apiRequest<{ series: TimelinePoint[] }>(`/api/analytics/timeline?${qs}`);
           if (active) setTimelineData(res.series);
+        } else if (section === 'returns-bonus') {
+          const res = await apiRequest<ReturnsBonusAnalyticsResponse>(`/api/analytics/returns-bonus?${qs}`);
+          if (active) setReturnsBonusData(res);
+        } else if (section === 'commissions') {
+          const res = await apiRequest<CommissionsAnalyticsResponse>(`/api/analytics/commissions?${qs}`);
+          if (active) setCommissionsData(res);
         }
       } catch {
         // handled cleanly via empty states
@@ -379,6 +397,8 @@ export default function App() {
     setItemCategoriesData(null);
     setCompetitionsData(null);
     setTimelineData([]);
+    setReturnsBonusData(null);
+    setCommissionsData(null);
     setSectorFilter('ALL');
     setJobTitleFilter('ALL');
     setStartDate('');
@@ -877,6 +897,37 @@ export default function App() {
               sectorFilter={effectiveSectorFilter}
               startDate={startDate}
               endDate={endDate}
+            />
+          )}
+
+          {section === 'returns-bonus' && (
+            <ReturnsBonusView
+              data={returnsBonusData}
+              loading={loading}
+              authorizedSectors={authorizedSectors}
+              source={source}
+              selectedSector={effectiveSectorFilter}
+              startDate={startDate}
+              endDate={endDate}
+              onSectorChange={setSectorFilter}
+            />
+          )}
+
+          {section === 'commissions' && (
+            <CommissionsView
+              data={commissionsData}
+              loading={loading}
+              canEditTargets={canEditTargets}
+              authorizedSectors={authorizedSectors}
+              source={source}
+              selectedSector={effectiveSectorFilter}
+              startDate={startDate}
+              endDate={endDate}
+              onSectorChange={setSectorFilter}
+              onRulesSaved={(savedRules) => {
+                setCommissionsData((prev) => (prev ? { ...prev, rules: savedRules } : prev));
+                setRefreshTick((t) => t + 1);
+              }}
             />
           )}
 

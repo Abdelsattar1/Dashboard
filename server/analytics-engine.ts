@@ -5,6 +5,9 @@ import type {
   BranchMetricRow,
   BranchRepBreakdown,
   BranchRepDiagnostics,
+  CommissionParticipantRow,
+  CommissionRulesConfig,
+  CommissionsAnalyticsResponse,
   DashboardSummaryResponse,
   DepartmentChainRow,
   ItemCategoriesAnalyticsResponse,
@@ -12,6 +15,9 @@ import type {
   ItemMetricRow,
   RepMetricRow,
   RepTargetMode,
+  ReturnsBonusAnalyticsResponse,
+  ReturnsBonusRecordRow,
+  ReturnsBonusScopeBucket,
   SalesSource,
   SalesTransactionRow,
   SectorMetricRow,
@@ -20,6 +26,7 @@ import type {
   UserProfile,
 } from '../src/types/bi.ts';
 import {
+  canonicalCompareCode,
   canonicalizeSectorName,
   normalizeArabic,
   normalizeCode,
@@ -27,6 +34,12 @@ import {
   stripLeadingZeros,
 } from './excel-engine.ts';
 import { AuthorizationError } from '../src/utils/errors.ts';
+import {
+  COMMISSION_ROLE_LABELS,
+  createDefaultCommissionRules,
+  evaluateCommissionForParticipant,
+  sanitizeCommissionRules,
+} from '../src/utils/commissions.ts';
 
 export function calculateAchievementPct(sales: number, target: number, tax: number): number | null {
   const denominator = target - tax;
@@ -985,6 +998,17 @@ export function getBranchesAnalytics(
     if (!exact) return undefined;
     return repByExactCode.get(exact) ?? repByTrimmedCode.get(stripLeadingZeros(exact));
   };
+  const pickDisplayRepCode = (rawCode: string, defCode?: string): string => {
+    const normRaw = normalizeCode(rawCode);
+    const normDef = normalizeCode(defCode || '');
+    if (!normRaw) return normDef;
+    if (!normDef) return normRaw;
+    if (canonicalCompareCode(normRaw) === canonicalCompareCode(normDef)) {
+      if (/^0+/.test(normRaw) && normRaw.length > normDef.length) return normRaw;
+      return normDef;
+    }
+    return normDef;
+  };
 
   // Query sales grouped by (branch, rep) joining strictly on resolved_branch_code within date/source scope
   // Branch sector attribution comes from `تعريف الفروع و الاهداف` (branches.sector_name), not invoice Payer sector
@@ -1072,21 +1096,29 @@ export function getBranchesAnalytics(
 
     const cleanRepCode = normalizeCode(row.rep_code);
     if (cleanRepCode) {
+      const repKey = canonicalCompareCode(cleanRepCode);
       const repDef = resolveRepDef(cleanRepCode);
-      const repDisplay = (repDef?.rep_name || row.rep_name || cleanRepCode).trim();
-      const existingRep = bucket.reps.get(cleanRepCode) ?? {
-        repCode: cleanRepCode,
+      const displayRepCode = pickDisplayRepCode(cleanRepCode, repDef?.rep_code);
+      const repDisplay = (repDef?.rep_name || row.rep_name || displayRepCode).trim();
+      const existingRep = bucket.reps.get(repKey) ?? {
+        repCode: displayRepCode,
         repName: repDisplay,
         sales: 0,
         netSales: 0,
         tax: 0,
         recordCount: 0,
       };
+      if (/^0+/.test(displayRepCode) && displayRepCode.length > existingRep.repCode.length) {
+        existingRep.repCode = displayRepCode;
+      }
+      if ((!existingRep.repName || existingRep.repName === existingRep.repCode) && repDisplay) {
+        existingRep.repName = repDisplay;
+      }
       existingRep.sales += row.sales;
       existingRep.netSales += row.net_sales;
       existingRep.tax += row.tax;
       existingRep.recordCount += row.record_count;
-      bucket.reps.set(cleanRepCode, existingRep);
+      bucket.reps.set(repKey, existingRep);
     }
   }
 
@@ -1230,7 +1262,7 @@ export function getBranchesAnalytics(
     );
     const rawAssignedRepCode = normalizeCode(b.rep_code);
     const assignedRepDef = rawAssignedRepCode ? resolveRepDef(rawAssignedRepCode) : undefined;
-    const assignedRepCode = assignedRepDef ? normalizeCode(assignedRepDef.rep_code) : rawAssignedRepCode;
+    const assignedRepCode = pickDisplayRepCode(rawAssignedRepCode, assignedRepDef?.rep_code);
     const assignedRepName = (b.rep_name || assignedRepDef?.rep_name || assignedRepCode || '').trim();
 
     // Always prefer `كود الادارة` / `اسم الادارة` recorded per branch in `تعريف الفروع و الاهداف`
@@ -1243,9 +1275,10 @@ export function getBranchesAnalytics(
     const cleanBranchName = (b.branch_name || '').trim() || normBranchCode;
     const normBranchName = normalizeArabic(cleanBranchName);
     const normSup = normalizeArabic(supervisorName);
+    const assignedRepKey = canonicalCompareCode(assignedRepCode);
     // Consolidate distinct codes sharing the same normalized branch name under the same (sector, supervisor, assignedRep)
     const unifiedKey = normBranchName
-      ? `${sector}::${normSup}::${assignedRepCode}::${normBranchName}`
+      ? `${sector}::${normSup}::${assignedRepKey}::${normBranchName}`
       : `code::${normBranchCode}`;
 
     let bucket = consolidatedMap.get(unifiedKey);
@@ -1288,10 +1321,18 @@ export function getBranchesAnalytics(
 
     if (s) {
       for (const rb of s.reps.values()) {
-        const existingRb = bucket.repMap.get(rb.repCode);
+        const rbKey = canonicalCompareCode(rb.repCode);
+        const preferredCode =
+          rbKey === assignedRepKey && /^0+/.test(assignedRepCode) && assignedRepCode.length > rb.repCode.length
+            ? assignedRepCode
+            : rb.repCode;
+        const existingRb = bucket.repMap.get(rbKey);
         if (!existingRb) {
-          bucket.repMap.set(rb.repCode, { ...rb });
+          bucket.repMap.set(rbKey, { ...rb, repCode: preferredCode });
         } else {
+          if (/^0+/.test(preferredCode) && preferredCode.length > existingRb.repCode.length) {
+            existingRb.repCode = preferredCode;
+          }
           existingRb.sales += rb.sales;
           existingRb.netSales += rb.netSales;
           existingRb.tax += rb.tax;
@@ -1374,10 +1415,10 @@ export function getBranchesAnalytics(
 
   for (const br of branches) {
     if (br.target <= 0) continue;
-    const assignedKey = normalizeCode(br.assignedRepCode);
+    const assignedKey = canonicalCompareCode(br.assignedRepCode);
     if (assignedKey) {
       const entry = repDiagMap.get(assignedKey) ?? {
-        repCode: assignedKey,
+        repCode: normalizeCode(br.assignedRepCode) || assignedKey,
         repName: br.assignedRepName || assignedKey,
         expectedAssignedTargetedCount: 0,
         extraCrossRepBranches: [],
@@ -1387,11 +1428,11 @@ export function getBranchesAnalytics(
     }
 
     for (const rb of br.repBreakdowns) {
-      const rbKey = normalizeCode(rb.repCode);
+      const rbKey = canonicalCompareCode(rb.repCode);
       if (!rbKey || rbKey === assignedKey) continue;
       if (!assignedKey) continue;
       const entry = repDiagMap.get(rbKey) ?? {
-        repCode: rbKey,
+        repCode: normalizeCode(rb.repCode) || rbKey,
         repName: rb.repName || rbKey,
         expectedAssignedTargetedCount: 0,
         extraCrossRepBranches: [],
@@ -1400,7 +1441,7 @@ export function getBranchesAnalytics(
         branchCode: br.branchCode,
         branchName: br.branchName,
         target: br.target,
-        assignedRepCode: assignedKey,
+        assignedRepCode: normalizeCode(br.assignedRepCode) || assignedKey,
         assignedRepName: br.assignedRepName || assignedKey,
         supervisorName: br.supervisorName,
       });
@@ -1445,6 +1486,9 @@ export function getBranchesAnalytics(
       `SELECT
         sr.id, sr.doc_number, sr.billing_date, sr.payer_code, sr.payer_name,
         sr.sold_to_code, sr.sold_to_name, sr.resolved_sector,
+        COALESCE(sr.rep_code, '') AS raw_rep_code,
+        COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '') AS rep_code,
+        COALESCE(NULLIF(sr.resolved_rep_name, ''), '') AS rep_name,
         sr.sales_value, sr.net_sales_value, sr.tax_value, sr.item_code, sr.item_name
        FROM sales_records sr
        WHERE ${scope.sql} AND sr.resolved_branch_code IS NULL
@@ -1459,6 +1503,9 @@ export function getBranchesAnalytics(
     sold_to_code: string;
     sold_to_name: string;
     resolved_sector: string | null;
+    raw_rep_code: string;
+    rep_code: string;
+    rep_name: string;
     sales_value: number;
     net_sales_value: number;
     tax_value: number;
@@ -1471,6 +1518,11 @@ export function getBranchesAnalytics(
   const unlinkedRecords: UnlinkedRecordRow[] = unlinkedRows.map((r) => {
     totalUnlinkedSales += r.sales_value;
     totalUnlinkedNetSales += r.net_sales_value ?? 0;
+    const rawRepCode = normalizeCode(r.raw_rep_code || r.rep_code);
+    const resolvedCode = normalizeCode(r.rep_code);
+    const repDef = (resolvedCode ? resolveRepDef(resolvedCode) : undefined) ?? (rawRepCode ? resolveRepDef(rawRepCode) : undefined);
+    const displayRepCode = pickDisplayRepCode(rawRepCode, repDef?.rep_code || resolvedCode);
+    const displayRepName = (r.rep_name || repDef?.rep_name || '').trim();
     return {
       id: r.id,
       docNumber: r.doc_number,
@@ -1480,6 +1532,8 @@ export function getBranchesAnalytics(
       soldToCode: r.sold_to_code,
       soldToName: r.sold_to_name,
       resolvedSector: r.resolved_sector,
+      repCode: displayRepCode,
+      repName: displayRepName,
       salesValue: Number(r.sales_value.toFixed(2)),
       netSalesValue: Number((r.net_sales_value ?? 0).toFixed(2)),
       taxValue: Number(r.tax_value.toFixed(2)),
@@ -3641,3 +3695,1077 @@ export function getSalesTransactions(
     pageSize,
   };
 }
+
+export function getReturnsBonusAnalytics(
+  db: Database.Database,
+  user: UserProfile,
+  params: AnalyticsFilterParams
+): ReturnsBonusAnalyticsResponse {
+  const activeBatch = getActiveBatch(db);
+  if (!activeBatch) {
+    return {
+      hasData: false,
+      source: params.source,
+      rows: [],
+      scopeBuckets: [],
+    };
+  }
+
+  const scope = buildScopeFilter(user, params, activeBatch.id);
+
+  const branchRows = db
+    .prepare(
+      `SELECT
+        branch_code,
+        branch_name,
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(chain_code, '') AS chain_code,
+        COALESCE(chain_name, '') AS chain_name,
+        COALESCE(supervisor_name, '') AS supervisor_name,
+        COALESCE(rep_code, '') AS rep_code,
+        COALESCE(rep_name, '') AS rep_name
+       FROM branches
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    branch_code: string;
+    branch_name: string;
+    sector_name: string;
+    chain_code: string;
+    chain_name: string;
+    supervisor_name: string;
+    rep_code: string;
+    rep_name: string;
+  }>;
+
+  const branchByExact = new Map<string, (typeof branchRows)[number]>();
+  const branchByTrimmed = new Map<string, (typeof branchRows)[number]>();
+  for (const b of branchRows) {
+    const exact = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    if (!exact) continue;
+    if (!branchByExact.has(exact)) branchByExact.set(exact, b);
+    const trimmed = stripLeadingZeros(exact);
+    if (trimmed && !branchByTrimmed.has(trimmed)) branchByTrimmed.set(trimmed, b);
+  }
+  const resolveBranch = (code: string) => {
+    const exact = normalizeCode(code) || String(code || '').trim();
+    if (!exact) return undefined;
+    return branchByExact.get(exact) ?? branchByTrimmed.get(stripLeadingZeros(exact));
+  };
+
+  const chainRows = db
+    .prepare(
+      `SELECT
+        chain_code,
+        chain_name,
+        COALESCE(department_name, '') AS department_name,
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(supervisor_name, '') AS supervisor_name
+       FROM departments_chains
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    chain_code: string;
+    chain_name: string;
+    department_name: string;
+    sector_name: string;
+    supervisor_name: string;
+  }>;
+
+  const chainByExact = new Map<string, (typeof chainRows)[number]>();
+  const chainByTrimmed = new Map<string, (typeof chainRows)[number]>();
+  const chainByNormName = new Map<string, (typeof chainRows)[number]>();
+  for (const c of chainRows) {
+    const exact = normalizeCode(c.chain_code);
+    if (exact) {
+      if (!chainByExact.has(exact)) chainByExact.set(exact, c);
+      const trimmed = stripLeadingZeros(exact);
+      if (trimmed && !chainByTrimmed.has(trimmed)) chainByTrimmed.set(trimmed, c);
+    }
+    const normName = normalizeArabic(c.chain_name);
+    if (normName && !chainByNormName.has(normName)) chainByNormName.set(normName, c);
+  }
+
+  const repRows = db
+    .prepare(
+      `SELECT
+        rep_code,
+        rep_name,
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(supervisor_name, '') AS supervisor_name
+       FROM sales_reps
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    rep_code: string;
+    rep_name: string;
+    sector_name: string;
+    supervisor_name: string;
+  }>;
+
+  const repByExact = new Map<string, (typeof repRows)[number]>();
+  const repByTrimmed = new Map<string, (typeof repRows)[number]>();
+  for (const r of repRows) {
+    const exact = normalizeCode(r.rep_code);
+    if (!exact) continue;
+    if (!repByExact.has(exact)) repByExact.set(exact, r);
+    const trimmed = stripLeadingZeros(exact);
+    if (trimmed && !repByTrimmed.has(trimmed)) repByTrimmed.set(trimmed, r);
+  }
+  const resolveRep = (code: string) => {
+    const exact = normalizeCode(code);
+    if (!exact) return undefined;
+    return repByExact.get(exact) ?? repByTrimmed.get(stripLeadingZeros(exact));
+  };
+
+  const itemRows = db
+    .prepare(
+      `SELECT
+        item_code,
+        item_name,
+        COALESCE(category_name, '') AS category_name,
+        COALESCE(chains_category, '') AS chains_category,
+        COALESCE(army_category, '') AS army_category,
+        COALESCE(top_retail_category, '') AS top_retail_category
+       FROM items
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    item_code: string;
+    item_name: string;
+    category_name: string;
+    chains_category: string;
+    army_category: string;
+    top_retail_category: string;
+  }>;
+
+  const itemByExact = new Map<string, (typeof itemRows)[number]>();
+  const itemByTrimmed = new Map<string, (typeof itemRows)[number]>();
+  for (const it of itemRows) {
+    const exact = normalizeCode(it.item_code);
+    if (!exact) continue;
+    if (!itemByExact.has(exact)) itemByExact.set(exact, it);
+    const trimmed = stripLeadingZeros(exact);
+    if (trimmed && !itemByTrimmed.has(trimmed)) itemByTrimmed.set(trimmed, it);
+  }
+  const resolveItem = (code: string) => {
+    const exact = normalizeCode(code);
+    if (!exact) return undefined;
+    return itemByExact.get(exact) ?? itemByTrimmed.get(stripLeadingZeros(exact));
+  };
+
+  const resolveCategoryLabel = (item: (typeof itemRows)[number] | undefined, sectorName: string): string => {
+    if (!item) return 'غير مصنف';
+    const canonSec = canonicalizeSectorName(sectorName);
+    if (canonSec === 'الجيش') {
+      return (item.army_category || item.chains_category || item.category_name || 'غير مصنف').trim();
+    }
+    if (canonSec === 'التوب ريتيل') {
+      return (item.top_retail_category || item.chains_category || item.category_name || 'غير مصنف').trim();
+    }
+    return (item.chains_category || item.category_name || item.army_category || item.top_retail_category || 'غير مصنف').trim();
+  };
+
+  const salesRecords = db
+    .prepare(
+      `SELECT
+        sr.id,
+        sr.source_type,
+        sr.doc_number,
+        sr.billing_date,
+        sr.payer_code,
+        sr.payer_name,
+        sr.sold_to_code,
+        sr.sold_to_name,
+        sr.item_code,
+        COALESCE(sr.resolved_item_name, sr.item_name) AS item_name,
+        COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '') AS rep_code,
+        COALESCE(sr.resolved_rep_name, '') AS rep_name,
+        sr.quantity,
+        sr.sales_value,
+        COALESCE(sr.net_sales_value, 0) AS net_sales_value,
+        sr.tax_value,
+        COALESCE(sr.resolved_sector, '') AS resolved_sector,
+        COALESCE(sr.resolved_department, '') AS resolved_department,
+        COALESCE(sr.resolved_chain_name, '') AS resolved_chain_name,
+        COALESCE(sr.resolved_branch_code, '') AS resolved_branch_code,
+        COALESCE(sr.resolved_branch_name, '') AS resolved_branch_name,
+        sr.is_return
+       FROM sales_records sr
+       WHERE ${scope.sql}
+       ORDER BY sr.billing_date DESC, sr.id DESC`
+    )
+    .all(...scope.args) as Array<{
+    id: number;
+    source_type: SalesSource;
+    doc_number: string;
+    billing_date: string;
+    payer_code: string;
+    payer_name: string;
+    sold_to_code: string;
+    sold_to_name: string;
+    item_code: string;
+    item_name: string;
+    rep_code: string;
+    rep_name: string;
+    quantity: number;
+    sales_value: number;
+    net_sales_value: number;
+    tax_value: number;
+    resolved_sector: string;
+    resolved_department: string;
+    resolved_chain_name: string;
+    resolved_branch_code: string;
+    resolved_branch_name: string;
+    is_return: number;
+  }>;
+
+  const itemUnitStats = new Map<string, { sumSales: number; sumQty: number }>();
+  const scopeBucketMap = new Map<string, ReturnsBonusScopeBucket>();
+
+  interface PendingRow {
+    row: ReturnsBonusRecordRow;
+    itemNormKey: string;
+  }
+  const pendingRows: PendingRow[] = [];
+
+  for (const sr of salesRecords) {
+    const branchKey = sr.resolved_branch_code || sr.sold_to_code;
+    const branchDef = resolveBranch(branchKey);
+    const payerKey = normalizeCode(sr.payer_code);
+    const chainDef =
+      (payerKey ? chainByExact.get(payerKey) ?? chainByTrimmed.get(stripLeadingZeros(payerKey)) : undefined) ??
+      (sr.resolved_chain_name ? chainByNormName.get(normalizeArabic(sr.resolved_chain_name)) : undefined) ??
+      (branchDef?.chain_code
+        ? chainByExact.get(normalizeCode(branchDef.chain_code)) ??
+          chainByTrimmed.get(stripLeadingZeros(normalizeCode(branchDef.chain_code)))
+        : undefined);
+    const repDef = sr.rep_code ? resolveRep(sr.rep_code) : undefined;
+    const itemDef = sr.item_code ? resolveItem(sr.item_code) : undefined;
+
+    const sectorName = canonicalizeSectorName(sr.resolved_sector || branchDef?.sector_name || '') || 'غير مرتبط بقطاع';
+    const chainName =
+      (sr.resolved_chain_name || branchDef?.chain_name || chainDef?.chain_name || '').trim() || 'غير محدد';
+    const chainCode = normalizeCode(branchDef?.chain_code || chainDef?.chain_code || sr.payer_code || '') || '';
+    const departmentName = (sr.resolved_department || chainDef?.department_name || '').trim() || 'غير محدد';
+    const supervisorName =
+      (branchDef?.supervisor_name && branchDef.supervisor_name.trim() !== 'غير محدد'
+        ? branchDef.supervisor_name
+        : '') ||
+      (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد'
+        ? chainDef.supervisor_name
+        : '') ||
+      (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد'
+        ? repDef.supervisor_name
+        : '') ||
+      'غير محدد';
+    const branchCode = normalizeCode(sr.resolved_branch_code || branchDef?.branch_code || sr.sold_to_code) || '-';
+    const branchName = (sr.resolved_branch_name || branchDef?.branch_name || sr.sold_to_name || '').trim() || 'غير مرتبط بفرع';
+
+    // Preserve leading zeros for display while normalizing formatted numbers/whitespace
+    const rawRepCode = normalizeCode(repDef?.rep_code || sr.rep_code || branchDef?.rep_code || '');
+    const repCode = rawRepCode || '-';
+    const repName =
+      (sr.rep_name || repDef?.rep_name || branchDef?.rep_name || '').trim() ||
+      (repCode !== '-' ? repCode : 'غير محدد');
+
+    const itemCode = normalizeCode(sr.item_code) || '-';
+    const itemName = (sr.item_name || itemDef?.item_name || '').trim() || itemCode || 'غير محدد';
+    const categoryName = resolveCategoryLabel(itemDef, sectorName);
+
+    const qty = Number.isFinite(Number(sr.quantity)) ? Number(sr.quantity) : 0;
+    const sales = Number.isFinite(Number(sr.sales_value)) ? Number(sr.sales_value) : 0;
+    const netSales = Number.isFinite(Number(sr.net_sales_value)) ? Number(sr.net_sales_value) : 0;
+    const tax = Number.isFinite(Number(sr.tax_value)) ? Number(sr.tax_value) : 0;
+
+    // Accumulate item average selling price from positive paid records
+    const itemNormKey = stripLeadingZeros(normalizeCode(sr.item_code)) || normalizeArabic(itemName);
+    if (sales > 0.005 && qty > 0 && itemNormKey) {
+      const prev = itemUnitStats.get(itemNormKey) ?? { sumSales: 0, sumQty: 0 };
+      prev.sumSales += sales;
+      prev.sumQty += qty;
+      itemUnitStats.set(itemNormKey, prev);
+    }
+
+    // Scope bucket aggregation for exact KPI denominators under cascading filters
+    const bKey = `${sectorName}::${normalizeArabic(supervisorName)}::${normalizeArabic(chainName)}::${canonicalCompareCode(repCode) || '-'}`;
+    let bucket = scopeBucketMap.get(bKey);
+    if (!bucket) {
+      bucket = {
+        sectorName,
+        supervisorName,
+        chainName,
+        repCode,
+        grossPositiveSales: 0,
+        grossPositiveNetSales: 0,
+        grossPositiveQty: 0,
+        allSalesTotal: 0,
+        allNetSalesTotal: 0,
+        allQtyTotal: 0,
+      };
+      scopeBucketMap.set(bKey, bucket);
+    }
+    if (sales > 0) bucket.grossPositiveSales += sales;
+    if (netSales > 0) bucket.grossPositiveNetSales += netSales;
+    if (qty > 0 && sales > 0.005) bucket.grossPositiveQty += qty;
+    bucket.allSalesTotal += sales;
+    bucket.allNetSalesTotal += netSales;
+    bucket.allQtyTotal += qty;
+
+    const isReturnFlag = sr.is_return === 1;
+    const isNegativeQty = qty < -0.0001;
+    const isNegativeValue = sales < -0.005 || netSales < -0.005;
+    const isZeroSales = qty > 0.0001 && Math.abs(sales) <= 0.005;
+    const isZeroNetSales = qty > 0.0001 && Math.abs(netSales) <= 0.005;
+
+    if (isReturnFlag || isNegativeQty || isNegativeValue || isZeroSales || isZeroNetSales) {
+      pendingRows.push({
+        itemNormKey,
+        row: {
+          id: sr.id,
+          billingDate: sr.billing_date || 'غير مؤرخ',
+          docNumber: sr.doc_number || '-',
+          sourceType: sr.source_type,
+          sectorName,
+          departmentName,
+          chainCode,
+          chainName,
+          supervisorName,
+          branchCode,
+          branchName,
+          repCode,
+          repName,
+          itemCode,
+          itemName,
+          categoryName,
+          quantity: Number(qty.toFixed(3)),
+          salesValue: Number(sales.toFixed(2)),
+          netSalesValue: Number(netSales.toFixed(2)),
+          taxValue: Number(tax.toFixed(2)),
+          isReturnFlag,
+          isNegativeQty,
+          isNegativeValue,
+          isZeroSales,
+          isZeroNetSales,
+          estimatedUnitPrice: 0,
+        },
+      });
+    }
+  }
+
+  const rows: ReturnsBonusRecordRow[] = pendingRows.map(({ row, itemNormKey }) => {
+    const unitStat = itemNormKey ? itemUnitStats.get(itemNormKey) : undefined;
+    const estPrice =
+      unitStat && unitStat.sumQty > 0 ? Number((unitStat.sumSales / unitStat.sumQty).toFixed(2)) : 0;
+    return {
+      ...row,
+      estimatedUnitPrice: estPrice,
+    };
+  });
+
+  const scopeBuckets: ReturnsBonusScopeBucket[] = Array.from(scopeBucketMap.values()).map((b) => ({
+    ...b,
+    grossPositiveSales: Number(b.grossPositiveSales.toFixed(2)),
+    grossPositiveNetSales: Number(b.grossPositiveNetSales.toFixed(2)),
+    grossPositiveQty: Number(b.grossPositiveQty.toFixed(3)),
+    allSalesTotal: Number(b.allSalesTotal.toFixed(2)),
+    allNetSalesTotal: Number(b.allNetSalesTotal.toFixed(2)),
+    allQtyTotal: Number(b.allQtyTotal.toFixed(3)),
+  }));
+
+  return {
+    hasData: salesRecords.length > 0,
+    source: params.source,
+    rows,
+    scopeBuckets,
+  };
+}
+
+export function getSavedCommissionRules(db: Database.Database): CommissionRulesConfig {
+  try {
+    const row = db
+      .prepare(`SELECT setting_value, updated_at FROM app_settings WHERE setting_key = 'commission_rules' LIMIT 1`)
+      .get() as { setting_value?: string; updated_at?: string } | undefined;
+    if (!row?.setting_value) {
+      return createDefaultCommissionRules();
+    }
+    const parsed = JSON.parse(row.setting_value);
+    const sanitized = sanitizeCommissionRules(parsed);
+    if (!sanitized.updatedAt && row.updated_at) {
+      sanitized.updatedAt = row.updated_at;
+    }
+    return sanitized;
+  } catch {
+    return createDefaultCommissionRules();
+  }
+}
+
+export function saveCommissionRules(
+  db: Database.Database,
+  rules: unknown,
+  user?: UserProfile
+): CommissionRulesConfig {
+  if (user && user.role !== 'admin' && user.role !== 'sector_manager') {
+    throw new AuthorizationError('صلاحية حفظ قواعد العمولات متاحة للأدمن ومدير القطاع أو الإدارة فقط');
+  }
+  const now = new Date().toISOString();
+  const sanitized = sanitizeCommissionRules(rules);
+  sanitized.updatedAt = now;
+  const serialized = JSON.stringify(sanitized);
+
+  db.prepare(
+    `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+     VALUES ('commission_rules', ?, ?)
+     ON CONFLICT(setting_key) DO UPDATE SET
+       setting_value = excluded.setting_value,
+       updated_at = excluded.updated_at`
+  ).run(serialized, now);
+
+  return sanitized;
+}
+
+export function getCommissionsAnalytics(
+  db: Database.Database,
+  user: UserProfile,
+  params: AnalyticsFilterParams
+): CommissionsAnalyticsResponse {
+  const rules = getSavedCommissionRules(db);
+  const repTargetMode = getSavedRepTargetMode(db);
+  const activeBatch = getActiveBatch(db);
+  if (!activeBatch) {
+    return {
+      hasData: false,
+      source: params.source,
+      participants: [],
+      rules,
+      repTargetMode,
+    };
+  }
+
+  const authorizedSectors = resolveAuthorizedSectors(user);
+  const authSet = new Set(authorizedSectors);
+  const selectedSector =
+    params.sector && params.sector !== 'ALL' && params.sector !== 'undefined' && params.sector !== 'null'
+      ? params.sector === 'UNLINKED'
+        ? 'UNLINKED'
+        : canonicalizeSectorName(params.sector)
+      : 'ALL';
+
+  if (selectedSector === 'UNLINKED') {
+    return {
+      hasData: true,
+      source: params.source,
+      participants: [],
+      rules,
+      repTargetMode,
+    };
+  }
+
+  const participants: CommissionParticipantRow[] = [];
+
+  // Load master tables for enrichment & Supervisor/Manager aggregation
+  const branchRows = db
+    .prepare(
+      `SELECT
+        branch_code,
+        COALESCE(branch_name, '') AS branch_name,
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(branch_target, 0) AS branch_target,
+        COALESCE(chain_code, '') AS chain_code,
+        COALESCE(chain_name, '') AS chain_name,
+        COALESCE(supervisor_name, '') AS supervisor_name,
+        COALESCE(rep_code, '') AS rep_code,
+        COALESCE(rep_name, '') AS rep_name
+       FROM branches
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    branch_code: string;
+    branch_name: string;
+    sector_name: string;
+    branch_target: number;
+    chain_code: string;
+    chain_name: string;
+    supervisor_name: string;
+    rep_code: string;
+    rep_name: string;
+  }>;
+
+  const chainRows = db
+    .prepare(
+      `SELECT
+        chain_code,
+        chain_name,
+        COALESCE(department_name, '') AS department_name,
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(supervisor_name, '') AS supervisor_name
+       FROM departments_chains
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    chain_code: string;
+    chain_name: string;
+    department_name: string;
+    sector_name: string;
+    supervisor_name: string;
+  }>;
+
+  const repDefRows = db
+    .prepare(
+      `SELECT
+        rep_code,
+        rep_name,
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(supervisor_name, '') AS supervisor_name,
+        COALESCE(monthly_target, 0) AS monthly_target
+       FROM sales_reps
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    rep_code: string;
+    rep_name: string;
+    sector_name: string;
+    supervisor_name: string;
+    monthly_target: number;
+  }>;
+
+  const branchByExact = new Map<string, (typeof branchRows)[number]>();
+  const branchByTrimmed = new Map<string, (typeof branchRows)[number]>();
+  const repChainsMap = new Map<string, Set<string>>();
+  const sectorChainsMap = new Map<string, Set<string>>();
+
+  for (const b of branchRows) {
+    const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    if (exactB) {
+      if (!branchByExact.has(exactB)) branchByExact.set(exactB, b);
+      const trimB = stripLeadingZeros(exactB);
+      if (trimB && !branchByTrimmed.has(trimB)) branchByTrimmed.set(trimB, b);
+    }
+    const sec = canonicalizeSectorName(b.sector_name);
+    const ch = b.chain_name.trim();
+    if (sec && ch && ch !== 'غير محدد') {
+      const sSet = sectorChainsMap.get(sec) ?? new Set<string>();
+      sSet.add(ch);
+      sectorChainsMap.set(sec, sSet);
+    }
+    const rk = canonicalCompareCode(b.rep_code);
+    if (rk && ch && ch !== 'غير محدد') {
+      const rSet = repChainsMap.get(rk) ?? new Set<string>();
+      rSet.add(ch);
+      repChainsMap.set(rk, rSet);
+    }
+  }
+
+  const chainByExact = new Map<string, (typeof chainRows)[number]>();
+  const chainByTrimmed = new Map<string, (typeof chainRows)[number]>();
+  const chainByNormName = new Map<string, (typeof chainRows)[number]>();
+  for (const c of chainRows) {
+    const exactC = normalizeCode(c.chain_code);
+    if (exactC) {
+      if (!chainByExact.has(exactC)) chainByExact.set(exactC, c);
+      const trimC = stripLeadingZeros(exactC);
+      if (trimC && !chainByTrimmed.has(trimC)) chainByTrimmed.set(trimC, c);
+    }
+    const normN = normalizeArabic(c.chain_name);
+    if (normN && !chainByNormName.has(normN)) chainByNormName.set(normN, c);
+    const sec = canonicalizeSectorName(c.sector_name);
+    const ch = c.chain_name.trim();
+    if (sec && ch && ch !== 'غير محدد') {
+      const sSet = sectorChainsMap.get(sec) ?? new Set<string>();
+      sSet.add(ch);
+      sectorChainsMap.set(sec, sSet);
+    }
+  }
+
+  const repDefByExact = new Map<string, (typeof repDefRows)[number]>();
+  const repDefByTrimmed = new Map<string, (typeof repDefRows)[number]>();
+  for (const r of repDefRows) {
+    const exactR = normalizeCode(r.rep_code);
+    if (!exactR) continue;
+    if (!repDefByExact.has(exactR)) repDefByExact.set(exactR, r);
+    const trimR = stripLeadingZeros(exactR);
+    if (trimR && !repDefByTrimmed.has(trimR)) repDefByTrimmed.set(trimR, r);
+  }
+
+  const resolveBranch = (code: string) => {
+    const exact = normalizeCode(code) || String(code || '').trim();
+    if (!exact) return undefined;
+    return branchByExact.get(exact) ?? branchByTrimmed.get(stripLeadingZeros(exact));
+  };
+  const resolveRep = (code: string) => {
+    const exact = normalizeCode(code);
+    if (!exact) return undefined;
+    return repDefByExact.get(exact) ?? repDefByTrimmed.get(stripLeadingZeros(exact));
+  };
+
+  // Query all scoped sales records (across all authorized sectors in date/source scope)
+  const fullAuthScope = buildScopeFilter(user, { ...params, sector: 'ALL' }, activeBatch.id);
+  const scopedSalesRows = db
+    .prepare(
+      `SELECT
+        COALESCE(sr.resolved_sector, '') AS resolved_sector,
+        COALESCE(sr.resolved_branch_code, sr.sold_to_code, '') AS branch_code,
+        COALESCE(sr.payer_code, '') AS payer_code,
+        COALESCE(sr.resolved_chain_name, '') AS chain_name,
+        COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '') AS rep_code,
+        COALESCE(SUM(sr.sales_value), 0) AS sales,
+        COALESCE(SUM(sr.tax_value), 0) AS tax
+       FROM sales_records sr
+       WHERE ${fullAuthScope.sql}
+       GROUP BY
+        COALESCE(sr.resolved_sector, ''),
+        COALESCE(sr.resolved_branch_code, sr.sold_to_code, ''),
+        COALESCE(sr.payer_code, ''),
+        COALESCE(sr.resolved_chain_name, ''),
+        COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '')`
+    )
+    .all(...fullAuthScope.args) as Array<{
+    resolved_sector: string;
+    branch_code: string;
+    payer_code: string;
+    chain_name: string;
+    rep_code: string;
+    sales: number;
+    tax: number;
+  }>;
+
+  const sectorSalesMap = new Map<string, { sales: number; tax: number }>();
+  const supervisorSalesMap = new Map<string, { sales: number; tax: number }>();
+
+  for (const r of scopedSalesRows) {
+    const branchDef = resolveBranch(r.branch_code);
+    const sec = canonicalizeSectorName(r.resolved_sector || branchDef?.sector_name || '');
+    if (!sec) continue;
+
+    if (user.role !== 'admin' && !authSet.has(sec)) continue;
+    if (selectedSector !== 'ALL' && sec !== selectedSector) continue;
+
+    const secBucket = sectorSalesMap.get(sec) ?? { sales: 0, tax: 0 };
+    secBucket.sales += r.sales;
+    secBucket.tax += r.tax;
+    sectorSalesMap.set(sec, secBucket);
+
+    const payerKey = normalizeCode(r.payer_code);
+    const chainDef =
+      (payerKey ? chainByExact.get(payerKey) ?? chainByTrimmed.get(stripLeadingZeros(payerKey)) : undefined) ??
+      (r.chain_name ? chainByNormName.get(normalizeArabic(r.chain_name)) : undefined);
+    const repDef = r.rep_code ? resolveRep(r.rep_code) : undefined;
+
+    const chName = (r.chain_name || branchDef?.chain_name || chainDef?.chain_name || '').trim();
+    const rk = canonicalCompareCode(repDef?.rep_code || r.rep_code);
+    if (rk && chName && chName !== 'غير محدد') {
+      const rSet = repChainsMap.get(rk) ?? new Set<string>();
+      rSet.add(chName);
+      repChainsMap.set(rk, rSet);
+    }
+
+    const supName =
+      (branchDef?.supervisor_name && branchDef.supervisor_name.trim() !== 'غير محدد'
+        ? branchDef.supervisor_name
+        : '') ||
+      (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد'
+        ? chainDef.supervisor_name
+        : '') ||
+      (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد'
+        ? repDef.supervisor_name
+        : '');
+    const supNorm = normalizeArabic(supName);
+    if (supNorm) {
+      const supKey = `${sec}::${supNorm}`;
+      const sb = supervisorSalesMap.get(supKey) ?? { sales: 0, tax: 0 };
+      sb.sales += r.sales;
+      sb.tax += r.tax;
+      supervisorSalesMap.set(supKey, sb);
+    }
+  }
+
+  // 1. Sales Reps (`مندوب بيع`)
+  const repMetrics = getRepsAnalytics(db, user, { ...params, targetMode: repTargetMode });
+  for (const rep of repMetrics) {
+    if (rep.repCode === 'UNLINKED' || rep.repCode === 'غير محدد' || rep.isExternalSector) continue;
+    const sec = canonicalizeSectorName(rep.sectorName || '');
+    if (selectedSector !== 'ALL' && sec !== selectedSector) continue;
+    const sales = Number(rep.sales.toFixed(2));
+    const tax = Number(rep.tax.toFixed(2));
+    const target = Number(rep.target.toFixed(2));
+    const netAfterTaxSales = Number((sales - tax).toFixed(2));
+    const achievementPct = calculateAchievementPct(sales, target, tax);
+    const chainSet = repChainsMap.get(canonicalCompareCode(rep.repCode));
+    const evaluated = evaluateCommissionForParticipant(
+      {
+        roleKind: 'sales_rep',
+        target,
+        sales,
+        tax,
+        netAfterTaxSales,
+        achievementPct,
+      },
+      rules
+    );
+    participants.push({
+      participantKey: `rep::${sec}::${rep.repCode}`,
+      employeeCode: rep.repCode,
+      employeeName: rep.repName,
+      roleKind: 'sales_rep',
+      roleLabel: COMMISSION_ROLE_LABELS.sales_rep,
+      sectorName: sec || rep.sectorName || 'غير محدد',
+      managedSectors: sec ? [sec] : [],
+      supervisorName: rep.supervisorName || 'غير محدد',
+      chainNames: chainSet ? Array.from(chainSet).sort((a, b) => a.localeCompare(b, 'ar')) : [],
+      repCode: rep.repCode,
+      target,
+      sales,
+      tax,
+      netAfterTaxSales,
+      achievementPct,
+      ...evaluated,
+    });
+  }
+
+  // Load `category_targets` & `item_category_targets` for Supervisor codes & Department Managers
+  const catTargetRoster = db
+    .prepare(
+      `SELECT DISTINCT
+        COALESCE(sector_name, '') AS sector_name,
+        COALESCE(job_title, '') AS job_title,
+        COALESCE(employee_code, '') AS employee_code,
+        COALESCE(employee_name, '') AS employee_name,
+        COALESCE(category_name, '') AS category_name
+       FROM category_targets
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    sector_name: string;
+    job_title: string;
+    employee_code: string;
+    employee_name: string;
+    category_name: string;
+  }>;
+
+  const savedCatTargetRows = db
+    .prepare(`SELECT target_key, target_value FROM item_category_targets`)
+    .all() as Array<{ target_key: string; target_value: number }>;
+  const savedCatTargetMap = new Map<string, number>();
+  for (const r of savedCatTargetRows) {
+    savedCatTargetMap.set(r.target_key, Number(r.target_value || 0));
+  }
+
+  // 2. Supervisors (`مشرف`)
+  interface SupEntry {
+    sectorName: string;
+    supervisorName: string;
+    employeeCode: string;
+    branchGroups: Map<string, number>;
+    repMonthlyTargetSum: number;
+    seenRepKeys: Set<string>;
+    chainNames: Set<string>;
+    catTargetSum: number;
+  }
+  const supMap = new Map<string, SupEntry>();
+  const ensureSup = (sec: string, displaySup: string): SupEntry | null => {
+    const cleanSup = displaySup.trim();
+    const normSup = normalizeArabic(cleanSup);
+    if (!sec || !normSup || cleanSup === 'غير محدد') return null;
+    if (user.role !== 'admin' && !authSet.has(sec)) return null;
+    if (selectedSector !== 'ALL' && sec !== selectedSector) return null;
+    const key = `${sec}::${normSup}`;
+    let entry = supMap.get(key);
+    if (!entry) {
+      entry = {
+        sectorName: sec,
+        supervisorName: cleanSup,
+        employeeCode: '-',
+        branchGroups: new Map<string, number>(),
+        repMonthlyTargetSum: 0,
+        seenRepKeys: new Set<string>(),
+        chainNames: new Set<string>(),
+        catTargetSum: 0,
+      };
+      supMap.set(key, entry);
+    }
+    return entry;
+  };
+
+  const seenSupBranches = new Set<string>();
+  for (const b of branchRows) {
+    const sec = canonicalizeSectorName(b.sector_name);
+    const entry = ensureSup(sec, b.supervisor_name);
+    if (!entry) continue;
+    const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    if (!exactB || seenSupBranches.has(exactB)) continue;
+    seenSupBranches.add(exactB);
+    const normBName = normalizeArabic(b.branch_name || exactB);
+    const grpKey = `${sec}::${normalizeArabic(entry.supervisorName)}::${normBName || exactB}`;
+    const tVal = Number.isFinite(Number(b.branch_target)) && Number(b.branch_target) > 0 ? Number(b.branch_target) : 0;
+    entry.branchGroups.set(grpKey, (entry.branchGroups.get(grpKey) ?? 0) + tVal);
+    if (b.chain_name && b.chain_name.trim() && b.chain_name.trim() !== 'غير محدد') {
+      entry.chainNames.add(b.chain_name.trim());
+    }
+  }
+
+  for (const c of chainRows) {
+    const sec = canonicalizeSectorName(c.sector_name);
+    const entry = ensureSup(sec, c.supervisor_name);
+    if (!entry) continue;
+    if (c.chain_name && c.chain_name.trim() && c.chain_name.trim() !== 'غير محدد') {
+      entry.chainNames.add(c.chain_name.trim());
+    }
+  }
+
+  for (const r of repDefRows) {
+    const sec = canonicalizeSectorName(r.sector_name);
+    const entry = ensureSup(sec, r.supervisor_name);
+    if (!entry) continue;
+    const rk = canonicalCompareCode(r.rep_code);
+    if (rk && !entry.seenRepKeys.has(rk)) {
+      entry.seenRepKeys.add(rk);
+      const mt = Number(r.monthly_target);
+      if (Number.isFinite(mt) && mt > 0) entry.repMonthlyTargetSum += mt;
+    }
+  }
+
+  for (const ct of catTargetRoster) {
+    if (!isSupervisorJobTitle(ct.job_title)) continue;
+    const sec = canonicalizeSectorName(ct.sector_name);
+    const entry = ensureSup(sec, ct.employee_name);
+    if (!entry) continue;
+    const code = normalizeCode(ct.employee_code);
+    if (code && entry.employeeCode === '-') {
+      entry.employeeCode = code;
+    }
+    if (ct.category_name) {
+      const tKey = buildItemCategoryTargetKey(sec, ct.job_title, ct.employee_name, ct.category_name);
+      entry.catTargetSum += savedCatTargetMap.get(tKey) ?? 0;
+    }
+  }
+
+  for (const [supKey, entry] of supMap.entries()) {
+    let branchTargetSum = 0;
+    for (const v of entry.branchGroups.values()) branchTargetSum += v;
+    const resolvedTarget = Number(
+      (branchTargetSum > 0
+        ? branchTargetSum
+        : entry.repMonthlyTargetSum > 0
+          ? entry.repMonthlyTargetSum
+          : entry.catTargetSum
+      ).toFixed(2)
+    );
+    const salesBucket = supervisorSalesMap.get(supKey) ?? { sales: 0, tax: 0 };
+    const sales = Number(salesBucket.sales.toFixed(2));
+    const tax = Number(salesBucket.tax.toFixed(2));
+    const netAfterTaxSales = Number((sales - tax).toFixed(2));
+    const achievementPct = calculateAchievementPct(sales, resolvedTarget, tax);
+
+    const evaluated = evaluateCommissionForParticipant(
+      {
+        roleKind: 'supervisor',
+        target: resolvedTarget,
+        sales,
+        tax,
+        netAfterTaxSales,
+        achievementPct,
+      },
+      rules
+    );
+
+    participants.push({
+      participantKey: `sup::${supKey}`,
+      employeeCode: entry.employeeCode,
+      employeeName: entry.supervisorName,
+      roleKind: 'supervisor',
+      roleLabel: COMMISSION_ROLE_LABELS.supervisor,
+      sectorName: entry.sectorName,
+      managedSectors: [entry.sectorName],
+      supervisorName: entry.supervisorName,
+      chainNames: Array.from(entry.chainNames).sort((a, b) => a.localeCompare(b, 'ar')),
+      repCode: '',
+      target: resolvedTarget,
+      sales,
+      tax,
+      netAfterTaxSales,
+      achievementPct,
+      ...evaluated,
+    });
+  }
+
+  // 3. Department Managers (`مدير إدارة`) including multi-sector managers like `عبدالستار مصطفى`
+  const dbSectorTargetMap = new Map<string, number>();
+  const dbSectorRows = db
+    .prepare(`SELECT sector_name, COALESCE(monthly_target, 0) AS monthly_target FROM sectors WHERE batch_id = ?`)
+    .all(activeBatch.id) as Array<{ sector_name: string; monthly_target: number }>;
+  for (const s of dbSectorRows) {
+    const canon = canonicalizeSectorName(s.sector_name);
+    if (canon) dbSectorTargetMap.set(canon, Number(s.monthly_target || 0));
+  }
+
+  const branchTargetBySector = new Map<string, number>();
+  const seenDeptBranches = new Set<string>();
+  for (const b of branchRows) {
+    const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    if (!exactB || seenDeptBranches.has(exactB)) continue;
+    seenDeptBranches.add(exactB);
+    const sec = canonicalizeSectorName(b.sector_name);
+    if (!sec) continue;
+    const tVal = Number(b.branch_target);
+    if (Number.isFinite(tVal) && tVal > 0) {
+      branchTargetBySector.set(sec, (branchTargetBySector.get(sec) ?? 0) + tVal);
+    }
+  }
+
+  interface DeptMgrEntry {
+    employeeCode: string;
+    employeeName: string;
+    jobTitle: string;
+    managedSectors: string[];
+    sectorLabel: string;
+    isRafat: boolean;
+    isAbdelSattar: boolean;
+    catTargetSum: number;
+    seenCatKeys: Set<string>;
+  }
+  const deptMgrMap = new Map<string, DeptMgrEntry>();
+
+  const registerDeptMgr = (rawName: string, rawCode: string, rawJob: string, rawSec: string, catName?: string) => {
+    const cleanName = rawName.trim() || rawCode;
+    const noSpace = normalizeArabic(cleanName).replace(/\s+/g, '');
+    if (!noSpace) return;
+    let entry = deptMgrMap.get(noSpace);
+    if (!entry) {
+      const managedSectors = resolveDepartmentManagerSectors(cleanName, rawSec);
+      const isRafat = isRafatMohamedName(cleanName);
+      const isAbdelSattar = isAbdelSattarName(cleanName);
+      const sectorLabel = isRafat
+        ? 'التوريد المركزي'
+        : isAbdelSattar
+          ? ABDEL_SATTAR_SECTOR_LABEL
+          : managedSectors.join(' + ');
+      entry = {
+        employeeCode: normalizeCode(rawCode) || '-',
+        employeeName: cleanName,
+        jobTitle: rawJob.trim() || 'مدير إدارة',
+        managedSectors,
+        sectorLabel,
+        isRafat,
+        isAbdelSattar,
+        catTargetSum: 0,
+        seenCatKeys: new Set<string>(),
+      };
+      deptMgrMap.set(noSpace, entry);
+    } else if (entry.employeeCode === '-' && normalizeCode(rawCode)) {
+      entry.employeeCode = normalizeCode(rawCode);
+    }
+    if (catName) {
+      const tKey = buildItemCategoryTargetKey(entry.sectorLabel, entry.jobTitle, entry.employeeName, catName);
+      if (!entry.seenCatKeys.has(tKey)) {
+        entry.seenCatKeys.add(tKey);
+        entry.catTargetSum += savedCatTargetMap.get(tKey) ?? 0;
+      }
+    }
+  };
+
+  for (const ct of catTargetRoster) {
+    if (!isDepartmentManagerJobTitle(ct.job_title)) continue;
+    registerDeptMgr(ct.employee_name, ct.employee_code, ct.job_title, ct.sector_name, ct.category_name);
+  }
+
+  const presentSectors = new Set<string>([
+    ...dbSectorRows.map((s) => canonicalizeSectorName(s.sector_name)),
+    ...repDefRows.map((r) => canonicalizeSectorName(r.sector_name)),
+    ...Array.from(sectorSalesMap.keys()),
+  ]);
+
+  if (
+    !Array.from(deptMgrMap.values()).some((d) => d.isRafat) &&
+    presentSectors.has('التوريد المركزي') &&
+    authSet.has('التوريد المركزي')
+  ) {
+    registerDeptMgr('رافت محمد', '', 'مدير إدارة', 'التوريد المركزي');
+  }
+  if (
+    !Array.from(deptMgrMap.values()).some((d) => d.isAbdelSattar) &&
+    ['التوريد المباشر', 'الجيش', 'التوب ريتيل'].some((s) => presentSectors.has(s) && authSet.has(s))
+  ) {
+    registerDeptMgr('عبدالستار مصطفى', '', 'مدير إدارة', ABDEL_SATTAR_SECTOR_LABEL);
+  }
+
+  for (const [key, dm] of deptMgrMap.entries()) {
+    if (user.role !== 'admin' && !dm.managedSectors.every((s) => authSet.has(s))) continue;
+    if (selectedSector !== 'ALL' && !dm.managedSectors.includes(selectedSector)) continue;
+
+    const effectiveSectors = selectedSector !== 'ALL' ? [selectedSector] : dm.managedSectors;
+    let totalSales = 0;
+    let totalTax = 0;
+    const chainsSet = new Set<string>();
+    for (const sec of effectiveSectors) {
+      const sb = sectorSalesMap.get(sec);
+      if (sb) {
+        totalSales += sb.sales;
+        totalTax += sb.tax;
+      }
+      const chSet = sectorChainsMap.get(sec);
+      if (chSet) {
+        for (const ch of chSet) chainsSet.add(ch);
+      }
+    }
+
+    let sectorTargetSum = 0;
+    for (const sec of effectiveSectors) {
+      const sTarget = dbSectorTargetMap.get(sec) ?? 0;
+      const bTarget = branchTargetBySector.get(sec) ?? 0;
+      sectorTargetSum += sTarget > 0 ? sTarget : bTarget;
+    }
+
+    // If viewing full scope for this dept manager and explicit category targets exist (> 0), prefer explicit sum; else use sector targets
+    const targetVal =
+      selectedSector === 'ALL' && dm.catTargetSum > 0 ? dm.catTargetSum : sectorTargetSum;
+
+    const sales = Number(totalSales.toFixed(2));
+    const tax = Number(totalTax.toFixed(2));
+    const target = Number(targetVal.toFixed(2));
+    const netAfterTaxSales = Number((sales - tax).toFixed(2));
+    const achievementPct = calculateAchievementPct(sales, target, tax);
+
+    const sectorDisplay =
+      selectedSector === 'ALL' ? dm.sectorLabel : `${selectedSector} (ضمن: ${dm.sectorLabel})`;
+
+    const evaluated = evaluateCommissionForParticipant(
+      {
+        roleKind: 'department_manager',
+        target,
+        sales,
+        tax,
+        netAfterTaxSales,
+        achievementPct,
+      },
+      rules
+    );
+
+    participants.push({
+      participantKey: `dept_mgr::${key}`,
+      employeeCode: dm.employeeCode || '-',
+      employeeName: dm.employeeName,
+      roleKind: 'department_manager',
+      roleLabel: COMMISSION_ROLE_LABELS.department_manager,
+      sectorName: sectorDisplay,
+      managedSectors: dm.managedSectors,
+      supervisorName: '—',
+      chainNames: Array.from(chainsSet).sort((a, b) => a.localeCompare(b, 'ar')),
+      repCode: '',
+      target,
+      sales,
+      tax,
+      netAfterTaxSales,
+      achievementPct,
+      ...evaluated,
+    });
+  }
+
+  return {
+    hasData: true,
+    source: params.source,
+    participants,
+    rules,
+    repTargetMode,
+  };
+}
+

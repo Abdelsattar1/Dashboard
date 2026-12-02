@@ -41,10 +41,43 @@ function normalizeArabicText(input: string): string {
     .toLowerCase();
 }
 
-function normalizeRepKey(code: string): string {
-  return String(code || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
+function normalizeRepDisplayCode(code: string): string {
+  let cleaned = String(code || '')
+    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .trim()
+    .replace(/^'+/, '')
     .trim();
+  if (!cleaned) return '';
+  if (/^\d{1,3}(?:,\d{3})+(?:\.0+)?$/.test(cleaned)) {
+    return cleaned.replace(/,/g, '').replace(/\.0+$/, '');
+  }
+  if (/^\d+\.0+$/.test(cleaned)) {
+    return cleaned.replace(/\.0+$/, '');
+  }
+  return cleaned;
+}
+
+function normalizeRepKey(code: string): string {
+  const disp = normalizeRepDisplayCode(code);
+  if (!disp) return '';
+  const stripped = /^0+$/.test(disp) ? '0' : disp.replace(/^0+/, '');
+  return stripped.replace(/\s+/g, ' ').toUpperCase();
+}
+
+function resolveBranchRepsForExport(b: BranchMetricRow): { repCode: string; repName: string } {
+  const displayCode = normalizeRepDisplayCode(b.assignedRepCode);
+  const cleanName = String(b.assignedRepName || '').replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ').trim();
+
+  if (!displayCode && !cleanName) {
+    return { repCode: '-', repName: 'غير مرتبط' };
+  }
+
+  return {
+    repCode: displayCode || '-',
+    repName: cleanName || displayCode || 'غير مرتبط',
+  };
 }
 
 export const BranchesView: React.FC<BranchesViewProps> = ({
@@ -148,16 +181,25 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
 
   // 4. Sales Rep dropdown options (strictly assigned reps from `تعريف الفروع والأهداف` to prevent cross-rep branch inflation)
   const repOptions = useMemo(() => {
-    const map = new Map<string, { repCode: string; repName: string }>();
+    const map = new Map<string, { repCode: string; displayCode: string; repName: string }>();
     for (const b of branchesByChain) {
-      const assignedKey = normalizeRepKey(b.assignedRepCode);
+      const displayCode = normalizeRepDisplayCode(b.assignedRepCode);
+      const assignedKey = normalizeRepKey(displayCode);
       if (!assignedKey) continue;
       const existing = map.get(assignedKey);
-      if (!existing || (!existing.repName && b.assignedRepName)) {
+      if (!existing) {
         map.set(assignedKey, {
           repCode: assignedKey,
-          repName: b.assignedRepName || b.assignedRepCode,
+          displayCode,
+          repName: (b.assignedRepName || '').trim() || displayCode,
         });
+      } else {
+        if (/^0+/.test(displayCode) && displayCode.length > existing.displayCode.length) {
+          existing.displayCode = displayCode;
+        }
+        if ((!existing.repName || existing.repName === existing.displayCode) && b.assignedRepName) {
+          existing.repName = b.assignedRepName.trim();
+        }
       }
     }
     return Array.from(map.values()).sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
@@ -166,6 +208,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
   // Branches scoped by all 4 interdependent filters + search
   const filteredBranches = useMemo(() => {
     const q = normalizeArabicText(search);
+    const qCode = normalizeRepKey(search);
     const list = branchesByChain.filter((b) => {
       if (repFilter !== 'ALL') {
         if (normalizeRepKey(b.assignedRepCode) !== repFilter) return false;
@@ -176,6 +219,8 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
         normalizeArabicText(b.branchName).includes(q) ||
         normalizeArabicText(b.chainName).includes(q) ||
         normalizeArabicText(b.supervisorName).includes(q) ||
+        normalizeRepDisplayCode(b.assignedRepCode).toLowerCase().includes(q) ||
+        (qCode !== '' && normalizeRepKey(b.assignedRepCode).includes(qCode)) ||
         normalizeArabicText(b.assignedRepName).includes(q)
       );
     });
@@ -353,26 +398,35 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
       const columns: ExportColumn[] = [
         { header: 'اسم السلسلة', key: 'chainName', type: 'string', minWidth: 22 },
         { header: 'اسم الفرع', key: 'branchName', type: 'string', minWidth: 26 },
+        { header: 'كود المندوب', key: 'repCode', type: 'string', minWidth: 15 },
+        { header: 'اسم المندوب', key: 'repName', type: 'string', minWidth: 24 },
         { header: 'إجمالي قيمة المبيعات', key: 'sales', type: 'currency', minWidth: 16 },
         { header: 'صافي قيمة المبيعات', key: 'netSales', type: 'currency', minWidth: 16 },
         { header: 'الضريبة', key: 'tax', type: 'currency', minWidth: 14 },
         { header: 'الهدف', key: 'target', type: 'currency', minWidth: 16 },
         { header: 'ن.التحقيق', key: 'achievementPct', type: 'percent', minWidth: 13 },
       ];
-      const exportRows = filteredBranches.map((b) => ({
-        chainName: b.chainName,
-        branchName: b.branchName,
-        sales: b.sales,
-        netSales: b.netSales ?? 0,
-        tax: b.tax,
-        target: b.target,
-        achievementPct: b.target > 0 && b.achievementPct !== null ? b.achievementPct : null,
-      }));
+      const exportRows = filteredBranches.map((b) => {
+        const repInfo = resolveBranchRepsForExport(b);
+        return {
+          chainName: b.chainName,
+          branchName: b.branchName,
+          repCode: repInfo.repCode,
+          repName: repInfo.repName,
+          sales: b.sales,
+          netSales: b.netSales ?? 0,
+          tax: b.tax,
+          target: b.target,
+          achievementPct: b.target > 0 && b.achievementPct !== null ? b.achievementPct : null,
+        };
+      });
       const totalRow =
         filteredBranches.length > 0
           ? {
               chainName: 'الإجمالي',
               branchName: `${formatNum(filteredBranches.length)} فرع (${formatNum(kpis.totalWithTarget)} بهدف)`,
+              repCode: '',
+              repName: '',
               sales: tableTotals.sales,
               netSales: tableTotals.netSales,
               tax: tableTotals.tax,
@@ -414,21 +468,29 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
       { header: 'اسم العميل (Sold-to)', key: 'soldToName', type: 'string', minWidth: 26 },
       { header: 'Payer', key: 'payerCode', type: 'string', minWidth: 14 },
       { header: 'القطاع المرتبط', key: 'resolvedSector', type: 'string', minWidth: 18 },
+      { header: 'كود المندوب', key: 'repCode', type: 'string', minWidth: 15 },
+      { header: 'اسم المندوب', key: 'repName', type: 'string', minWidth: 24 },
       { header: 'إجمالي قيمة المبيعات', key: 'salesValue', type: 'currency', minWidth: 16 },
       { header: 'صافي قيمة المبيعات', key: 'netSalesValue', type: 'currency', minWidth: 16 },
       { header: 'الضريبة', key: 'taxValue', type: 'currency', minWidth: 14 },
     ];
-    const exportRows = filteredUnlinked.map((r) => ({
-      billingDate: r.billingDate || '—',
-      docNumber: r.docNumber || '—',
-      soldToCode: r.soldToCode || '—',
-      soldToName: r.soldToName || '—',
-      payerCode: r.payerCode || '—',
-      resolvedSector: r.resolvedSector || 'غير مرتبط بقطاع',
-      salesValue: r.salesValue,
-      netSalesValue: r.netSalesValue ?? 0,
-      taxValue: r.taxValue,
-    }));
+    const exportRows = filteredUnlinked.map((r) => {
+      const displayRepCode = normalizeRepDisplayCode(r.repCode || '');
+      const cleanRepName = String(r.repName || '').replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ').trim();
+      return {
+        billingDate: r.billingDate || '—',
+        docNumber: r.docNumber || '—',
+        soldToCode: r.soldToCode || '—',
+        soldToName: r.soldToName || '—',
+        payerCode: r.payerCode || '—',
+        resolvedSector: r.resolvedSector || 'غير مرتبط بقطاع',
+        repCode: displayRepCode || '-',
+        repName: cleanRepName || displayRepCode || 'غير مرتبط',
+        salesValue: r.salesValue,
+        netSalesValue: r.netSalesValue ?? 0,
+        taxValue: r.taxValue,
+      };
+    });
     const totalRow =
       filteredUnlinked.length > 0
         ? {
@@ -438,6 +500,8 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
             soldToName: '',
             payerCode: '',
             resolvedSector: '',
+            repCode: '',
+            repName: '',
             salesValue: unlinkedTotals.sales,
             netSalesValue: unlinkedTotals.netSales,
             taxValue: unlinkedTotals.tax,
@@ -769,7 +833,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
               <option value="ALL">جميع المناديب ({formatNum(repOptions.length)})</option>
               {repOptions.map((r) => (
                 <option key={r.repCode} value={r.repCode}>
-                  {r.repName !== r.repCode ? `${r.repName} (${r.repCode})` : r.repCode}
+                  {r.repName !== r.displayCode ? `${r.repName} (${r.displayCode})` : r.displayCode}
                 </option>
               ))}
             </select>

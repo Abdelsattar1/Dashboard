@@ -1,13 +1,17 @@
 import {
   getBranchesAnalytics,
+  getCommissionsAnalytics,
   getDashboardSummary,
   getDepartmentsChainsBreakdown,
   getItemCategoriesAnalytics,
   getItemsAnalytics,
   getRepsAnalytics,
+  getReturnsBonusAnalytics,
   getSalesTransactions,
+  getSavedCommissionRules,
   getSavedRepTargetMode,
   getTimelineSeries,
+  saveCommissionRules,
   saveItemCategoryTargets,
   saveRepManualTargets,
   saveRepTargetMode,
@@ -71,6 +75,7 @@ import {
   supabaseListUsers,
   supabasePushCommittedBatch,
   supabaseRollbackToBatch,
+  supabaseSaveCommissionRules,
   supabaseSaveRepTargetMode,
   supabaseSyncCompetitionTargetsFromDb,
   supabaseSyncItemCategoryTargetsFromDb,
@@ -507,6 +512,48 @@ export async function handleClientApiRequest<T>(
       pageSize,
       exportAll,
     }) as T;
+  }
+
+  if (pathname === '/api/analytics/returns-bonus' && method === 'GET') {
+    const u = requireUser(currentUser);
+    const source = parseSource(searchParams.get('source'));
+    const startDate = searchParams.get('startDate')?.trim() || undefined;
+    const endDate = searchParams.get('endDate')?.trim() || undefined;
+    const sector = searchParams.get('sector')?.trim() || undefined;
+    return getReturnsBonusAnalytics(db, u, { source, startDate, endDate, sector }) as T;
+  }
+
+  if (pathname === '/api/analytics/commissions' && method === 'GET') {
+    const u = requireUser(currentUser);
+    const source = parseSource(searchParams.get('source'));
+    const startDate = searchParams.get('startDate')?.trim() || undefined;
+    const endDate = searchParams.get('endDate')?.trim() || undefined;
+    const sector = searchParams.get('sector')?.trim() || undefined;
+    return getCommissionsAnalytics(db, u, { source, startDate, endDate, sector }) as T;
+  }
+
+  if (pathname === '/api/analytics/commission-rules' && method === 'GET') {
+    requireUser(currentUser);
+    return { rules: getSavedCommissionRules(db) } as T;
+  }
+
+  if (pathname === '/api/analytics/commission-rules' && method === 'PUT') {
+    const u = requireTargetEditorUser(currentUser);
+    const body = parseJsonBody<{ rules?: unknown }>(options.body);
+    try {
+      const saved = saveCommissionRules(db, body?.rules ?? body, u);
+      if (useSupabase) {
+        await supabaseSaveCommissionRules(saved);
+        lastCloudSyncAt = Date.now();
+      }
+      await persistClientDb();
+      return { success: true, rules: saved } as T;
+    } catch (err) {
+      if (err instanceof AuthorizationError) {
+        throw new ClientHttpError(403, err.message);
+      }
+      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ قواعد العمولات');
+    }
   }
 
   // ==================== COMPETITIONS ====================

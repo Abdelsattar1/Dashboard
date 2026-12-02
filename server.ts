@@ -9,14 +9,18 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
   getBranchesAnalytics,
+  getCommissionsAnalytics,
   getDashboardSummary,
   getDepartmentsChainsBreakdown,
   getItemCategoriesAnalytics,
   getItemsAnalytics,
   getRepsAnalytics,
+  getReturnsBonusAnalytics,
   getSalesTransactions,
+  getSavedCommissionRules,
   getSavedRepTargetMode,
   getTimelineSeries,
+  saveCommissionRules,
   saveItemCategoryTargets,
   saveRepManualTargets,
   saveRepTargetMode,
@@ -395,6 +399,44 @@ async function startServer() {
       exportAll,
     });
     res.json(result);
+  });
+
+  app.get('/api/analytics/returns-bonus', requireAuth, (req: AuthenticatedRequest, res) => {
+    const source = parseSource(req.query.source);
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+
+    const result = getReturnsBonusAnalytics(db, req.user!, { source, startDate, endDate, sector });
+    res.json(result);
+  });
+
+  app.get('/api/analytics/commissions', requireAuth, (req: AuthenticatedRequest, res) => {
+    const source = parseSource(req.query.source);
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
+    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+
+    const result = getCommissionsAnalytics(db, req.user!, { source, startDate, endDate, sector });
+    res.json(result);
+  });
+
+  app.get('/api/analytics/commission-rules', requireAuth, (_req: AuthenticatedRequest, res) => {
+    res.json({ rules: getSavedCommissionRules(db) });
+  });
+
+  app.put('/api/analytics/commission-rules', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
+    const body = req.body as { rules?: unknown };
+    try {
+      const saved = saveCommissionRules(db, body?.rules ?? body, req.user!);
+      res.json({ success: true, rules: saved });
+    } catch (err) {
+      if (err instanceof AuthorizationError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ قواعد العمولات' });
+    }
   });
 
   // ==================== COMPETITIONS ROUTES ====================

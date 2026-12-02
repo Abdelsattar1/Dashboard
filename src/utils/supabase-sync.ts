@@ -1,7 +1,7 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type Database from 'better-sqlite3';
 import { ORIGINAL_SECTORS } from '../../server/excel-engine.ts';
-import type { ImportBatchHistoryItem, RepTargetMode, UserProfile, UserRole } from '../types/bi.ts';
+import type { CommissionRulesConfig, ImportBatchHistoryItem, RepTargetMode, UserProfile, UserRole } from '../types/bi.ts';
 import {
   CLIENT_DEFAULT_ADMIN_SEED,
   CLIENT_DEFAULT_ADMIN_USERNAME,
@@ -1214,6 +1214,19 @@ export async function supabaseSaveRepTargetMode(mode: RepTargetMode): Promise<vo
     { onConflict: 'setting_key' }
   );
   if (error) throw formatSupabaseError(error, 'تعذر حفظ وضع أهداف المناديب في Supabase');
+}
+
+export async function supabaseSaveCommissionRules(rules: CommissionRulesConfig): Promise<void> {
+  const sb = getSupabaseClient();
+  const { error } = await sb.from('app_settings').upsert(
+    {
+      setting_key: 'commission_rules',
+      setting_value: JSON.stringify(rules),
+      updated_at: rules.updatedAt || new Date().toISOString(),
+    },
+    { onConflict: 'setting_key' }
+  );
+  if (error) throw formatSupabaseError(error, 'تعذر حفظ قواعد العمولات في Supabase');
 }
 
 export async function supabaseCreateCompetition(

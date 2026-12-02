@@ -7,12 +7,16 @@ import * as XLSX from 'xlsx';
 import {
   calculateAchievementPct,
   getBranchesAnalytics,
+  getCommissionsAnalytics,
   getDashboardSummary,
   getDepartmentsChainsBreakdown,
   getItemCategoriesAnalytics,
   getRepsAnalytics,
+  getReturnsBonusAnalytics,
   getSalesTransactions,
+  getSavedCommissionRules,
   getSavedRepTargetMode,
+  saveCommissionRules,
   saveItemCategoryTargets,
   saveRepManualTargets,
   saveRepTargetMode,
@@ -4779,7 +4783,268 @@ function runTests() {
     12500
   );
 
-  console.log('All Sales BI Engine tests PASSED (36/36 assertion groups verified).');
+  // =========================================================================
+  // 37. Branch Rep Code Normalization (leading zeros preserved + multi-rep + unlinked rep)
+  // =========================================================================
+  db = createSeededTestDb();
+  const repNormWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(repNormWb, XLSX.utils.aoa_to_sheet([['كود القطاع', 'القطاع'], ['S1', 'التوريد المباشر']]), 'القطاعات');
+  XLSX.utils.book_append_sheet(repNormWb, XLSX.utils.aoa_to_sheet([['القطاع', 'الهدف'], ['التوريد المباشر', 100000]]), 'اهداف القطاعات');
+  XLSX.utils.book_append_sheet(
+    repNormWb,
+    XLSX.utils.aoa_to_sheet([['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع'], ['C1', 'سلسلة النيل', 'إدارة 1', 'التوريد المباشر']]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    repNormWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الفرع', 'اسم الفرع', 'القطاع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'الهدف'],
+      ['B1', 'فرع بصفر بادئ', 'التوريد المباشر', 'C1', 'سلسلة النيل', "'00105", 'أحمد علي', 10000],
+      ['B2', 'فرع متعدد المناديب', 'التوريد المباشر', 'C1', 'سلسلة النيل', '105', 'أحمد علي', 10000],
+      ['B3', 'فرع بدون مندوب', 'التوريد المباشر', 'C1', 'سلسلة النيل', '', '', 5000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    repNormWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع'],
+      ['105', 'أحمد علي', 'التوريد المباشر'],
+      ['206', 'محمد حسن', 'التوريد المباشر'],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(repNormWb, XLSX.utils.aoa_to_sheet([['كود الصنف', 'اسم الصنف'], ['M1', 'صنف 1']]), 'تعريف الاصناف');
+  XLSX.utils.book_append_sheet(repNormWb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+  XLSX.utils.book_append_sheet(
+    repNormWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'Material', 'New Total Tax', 'New Growth Value BD&T'],
+      ['D1', 'B1', 'C1', '2026-11-15', '105', 'M1', 14, 1000],
+      ['D2', 'B1', 'C1', '2026-11-15', '00105', 'M1', 7, 500],
+      ['D3', 'B2', 'C1', '2026-11-15', '105', 'M1', 14, 1000],
+      ['D4', 'B2', 'C1', '2026-11-15', '206', 'M1', 7, 500],
+      ['D5', 'B-UNLINKED', 'C1', '2026-11-15', ' 00105 ', 'M1', 0, 300],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    repNormWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+      ['D1', '2026-11-15', 'C1', 'M1', '105', 10, 14, 1000],
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const repNormRep = validateExcelBuffer(XLSX.write(repNormWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, 'BranchRepNorm.xlsx');
+  assert.equal(repNormRep.canCommit, true);
+  commitValidatedImport(db, repNormRep.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const brNormOut = getBranchesAnalytics(db, adminUser, { source: 'VF05N', sector: 'ALL' });
+  const b1 = brNormOut.branches.find((b) => b.branchCode === 'B1')!;
+  assert.equal(b1.assignedRepCode, '00105', 'Intentional leading zeros must be preserved in display code');
+  assert.equal(b1.assignedRepName, 'أحمد علي');
+  assert.equal(b1.repBreakdowns.length, 1, '105 and 00105 must unify in repBreakdowns rather than duplicating');
+  assert.equal(b1.repBreakdowns[0].repCode, '00105');
+
+  const b2 = brNormOut.branches.find((b) => b.branchCode === 'B2')!;
+  assert.equal(b2.assignedRepCode, '105');
+  assert.equal(b2.assignedRepName, 'أحمد علي');
+  assert.equal(b2.repBreakdowns.length, 2);
+
+  const b3 = brNormOut.branches.find((b) => b.branchCode === 'B3')!;
+  assert.equal(b3.assignedRepCode, '');
+  assert.equal(b3.assignedRepName, '');
+  assert.equal(b3.repBreakdowns.length, 0);
+
+  assert.equal(brNormOut.unlinkedRecords.length, 1);
+  assert.equal(brNormOut.unlinkedRecords[0].repCode, '00105');
+  assert.equal(brNormOut.unlinkedRecords[0].repName, 'أحمد علي');
+
+  // =========================================================================
+  // 38. Returns & Bonus Analytics (`تحليل المرتجعات والبونص`)
+  // =========================================================================
+  db = createSeededTestDb();
+  const rbWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S2', 'الجيش'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 20000],
+      ['الجيش', 10000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+      ['C1', 'سلسلة النيل', 'إدارة التوريد', 'خالد مشرف', 'التوريد المباشر'],
+      ['C2', 'سلسلة الجيش', 'إدارة الجيش', 'طارق مشرف', 'الجيش'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الفرع', 'اسم الفرع', 'القطاع', 'كود الادارة', 'اسم الادارة', 'اسم المشرف', 'كود المندوب', 'اسم المندوب', 'الهدف'],
+      ['B1', 'فرع النيل 1', 'التوريد المباشر', 'C1', 'سلسلة النيل', 'خالد مشرف', "'00105", 'أحمد علي', 10000],
+      ['B2', 'فرع الجيش 1', 'الجيش', 'C2', 'سلسلة الجيش', 'طارق مشرف', '205', 'كريم سالم', 5000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+      ['00105', 'أحمد علي', 'التوريد المباشر', 'خالد مشرف', 0],
+      ['205', 'كريم سالم', 'الجيش', 'طارق مشرف', 0],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'تصنيف السلاسل', 'تصنيف الجيش'],
+      ['ITM-1', 'بسكويت سادة', 'بسكويت', 'جيش بسكويت'],
+      ['ITM-2', 'كيك شوكولاتة', 'كيك', 'جيش كيك'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(rbWb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'Material', 'Qty', 'New Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+      ['INV-1', 'B1', 'C1', '2026-11-10', '00105', 'ITM-1', 100, 0, 10000, 9000], // avg unit price = 100
+      ['RET-1', 'B1', 'C1', '2026-11-11', '00105', 'ITM-1', -10, 0, -1000, -900], // return
+      ['BON-1', 'B1', 'C1', '2026-11-12', '00105', 'ITM-1', 5, 0, 0, 0], // bonus (5 * 100 = 500 estimated)
+      ['INV-2', 'B2', 'C2', '2026-11-13', '205', 'ITM-2', 50, 0, 5000, 4500],
+      ['RET-2', 'B2', 'C2', '2026-11-14', '205', 'ITM-2', -5, 0, -500, -450], // army return
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    rbWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+      ['INV-1', '2026-11-10', 'C1', 'ITM-1', '00105', 100, 0, 10000, 9000],
+      ['RET-1', '2026-11-11', 'C1', 'ITM-1', '00105', -10, 0, -1000, -900],
+      ['BON-1', '2026-11-12', 'C1', 'ITM-1', '00105', 5, 0, 0, 0],
+      ['INV-2', '2026-11-13', 'C2', 'ITM-2', '205', 50, 0, 5000, 4500],
+      ['RET-2', '2026-11-14', 'C2', 'ITM-2', '205', -5, 0, -500, -450],
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const rbReport = validateExcelBuffer(XLSX.write(rbWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, 'ReturnsBonus.xlsx');
+  assert.equal(rbReport.canCommit, true);
+  commitValidatedImport(db, rbReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const rbAdmin = getReturnsBonusAnalytics(db, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(rbAdmin.hasData, true);
+  assert.equal(rbAdmin.rows.length, 3, 'Should detect 2 returns + 1 bonus row');
+  const bonRow = rbAdmin.rows.find((r) => r.docNumber === 'BON-1')!;
+  assert.equal(bonRow.isZeroSales, true);
+  assert.equal(bonRow.isZeroNetSales, true);
+  assert.equal(bonRow.isReturnFlag, false);
+  assert.equal(bonRow.estimatedUnitPrice, 100, 'Average item unit price must estimate bonus value cleanly');
+  assert.equal(bonRow.repCode, '00105', 'Rep code leading zeros must be preserved');
+  assert.equal(bonRow.supervisorName, 'خالد مشرف');
+  assert.equal(bonRow.categoryName, 'بسكويت');
+
+  const retRow = rbAdmin.rows.find((r) => r.docNumber === 'RET-1')!;
+  assert.equal(retRow.isReturnFlag, true);
+  assert.equal(retRow.isNegativeQty, true);
+  assert.equal(retRow.isNegativeValue, true);
+  assert.equal(retRow.salesValue, -1000);
+
+  const totalGrossFromBuckets = rbAdmin.scopeBuckets.reduce((s, b) => s + b.grossPositiveSales, 0);
+  assert.equal(totalGrossFromBuckets, 15000, 'Scope buckets must hold exact positive gross sales (10000 + 5000)');
+
+  // Verify RBAC isolation on Returns & Bonus
+  const rbDirectUser = getReturnsBonusAnalytics(db, directUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(rbDirectUser.rows.length, 2, 'Direct supply user must only see Direct Supply return & bonus rows');
+  assert.ok(rbDirectUser.rows.every((r) => r.sectorName === 'التوريد المباشر'));
+
+  // =========================================================================
+  // 39. Commission Preparation (`تحضير العمولات`) & Multi-Role Rules Engine
+  // =========================================================================
+  const commDefault = getCommissionsAnalytics(db, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(commDefault.hasData, true);
+
+  // Sales Rep `أحمد علي` (`00105`): sales = 10000 - 1000 = 9000, target = 10000 => 90%
+  const commRep1 = commDefault.participants.find((p) => p.roleKind === 'sales_rep' && p.employeeCode === '00105')!;
+  assert.ok(commRep1);
+  assert.equal(commRep1.sales, 9000);
+  assert.equal(commRep1.target, 10000);
+  assert.equal(commRep1.achievementPct, 90);
+  // Default sales_rep rule: min 80% -> 0.5%, high >= 100% -> 0.75%. At 90%, commission = 9000 * 0.5% = 45
+  assert.equal(commRep1.eligible, true);
+  assert.equal(commRep1.commissionAmount, 45);
+
+  // Supervisor `خالد مشرف` in التوريد المباشر: sales = 9000, target = 10000 => 90%
+  const commSup1 = commDefault.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'خالد مشرف')!;
+  assert.ok(commSup1);
+  assert.equal(commSup1.sales, 9000);
+  assert.equal(commSup1.target, 10000);
+  assert.equal(commSup1.achievementPct, 90);
+  // Default supervisor rule: min 85% -> 0.25%. At 90%, commission = 9000 * 0.25% = 22.5
+  assert.equal(commSup1.eligible, true);
+  assert.equal(commSup1.commissionAmount, 22.5);
+
+  // Multi-sector Department Manager `عبدالستار مصطفى`: التوريد المباشر (9000 / 20000) + الجيش (4500 / 10000) = 13500 / 30000 => 45%
+  const commAbdel = commDefault.participants.find(
+    (p) => p.roleKind === 'department_manager' && p.employeeName.includes('عبدالستار')
+  )!;
+  assert.ok(commAbdel);
+  assert.equal(commAbdel.sales, 13500);
+  assert.equal(commAbdel.target, 30000);
+  assert.equal(commAbdel.achievementPct, 45);
+  assert.equal(commAbdel.eligible, false, '45% is below default 90% min threshold for department_manager');
+  assert.equal(commAbdel.commissionAmount, 0);
+
+  // Save custom commission rules & verify persistence + standard_user authorization guard
+  const customRules = getSavedCommissionRules(db);
+  customRules.roles.sales_rep.highThresholdPct = 90;
+  customRules.roles.sales_rep.highRatePct = 1.0;
+  customRules.roles.sales_rep.fixedBonusOnTarget = 250;
+  customRules.roles.department_manager.minAchievementPct = 40;
+  customRules.roles.department_manager.baseRatePct = 0.5;
+
+  assert.throws(
+    () => saveCommissionRules(db, customRules, directUser),
+    AuthorizationError,
+    'Standard user must NOT be allowed to persist global commission rules'
+  );
+
+  const savedCustom = saveCommissionRules(db, customRules, adminUser);
+  assert.equal(savedCustom.roles.sales_rep.fixedBonusOnTarget, 250);
+
+  const commUpdated = getCommissionsAnalytics(db, adminUser, { source: 'VF05N', sector: 'ALL' });
+  const repAfterCustom = commUpdated.participants.find((p) => p.roleKind === 'sales_rep' && p.employeeCode === '00105')!;
+  // At 90% >= highThreshold 90%: 9000 * 1.0% + 250 = 340
+  assert.equal(repAfterCustom.commissionAmount, 340);
+
+  const abdelAfterCustom = commUpdated.participants.find(
+    (p) => p.roleKind === 'department_manager' && p.employeeName.includes('عبدالستار')
+  )!;
+  // At 45% >= 40%: 13500 * 0.5% = 67.5
+  assert.equal(abdelAfterCustom.eligible, true);
+  assert.equal(abdelAfterCustom.commissionAmount, 67.5);
+
+  console.log('All Sales BI Engine tests PASSED (39/39 assertion groups verified).');
 }
 
 runTests();
+
