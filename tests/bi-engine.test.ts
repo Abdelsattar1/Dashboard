@@ -11,6 +11,7 @@ import {
   getDepartmentsChainsBreakdown,
   getItemCategoriesAnalytics,
   getRepsAnalytics,
+  getSalesTransactions,
   getSavedRepTargetMode,
   saveItemCategoryTargets,
   saveRepManualTargets,
@@ -4664,7 +4665,121 @@ function runTests() {
   assert.equal(docRec.zsalesOnlyCount, 0, 'Leading-zero doc 90012345 must match 0090012345');
   assert.equal(docRec.materialDiffCount, 1);
 
-  console.log('All Sales BI Engine tests PASSED (35/35 assertion groups verified).');
+  // =========================================================================
+  // 36. Transactions exportAll (multi-page > 50 rows with active filters)
+  // =========================================================================
+  db = createSeededTestDb();
+  const txWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S2', 'التوريد المركزي'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 100000],
+      ['التوريد المركزي', 100000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع'],
+      ['C1', 'سلسلة 1', 'إدارة 1', 'التوريد المباشر'],
+      ['C2', 'سلسلة 2', 'إدارة 2', 'التوريد المركزي'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الفرع', 'اسم الفرع', 'القطاع', 'الهدف'],
+      ['B1', 'فرع 1', 'التوريد المباشر', 50000],
+      ['B2', 'فرع 2', 'التوريد المركزي', 50000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع'],
+      ['R1', 'مندوب 1', 'التوريد المباشر'],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'اسم الصنف'],
+      ['M1', 'صنف ألف'],
+      ['M2', 'صنف باء'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(txWb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+  XLSX.utils.book_append_sheet(
+    txWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'Material', 'New Total Tax', 'New Growth Value BD&T'],
+      ['B1', 'C1', '2026-11-15', 'R1', 'M1', 14, 100],
+    ]),
+    'VF05N (2)'
+  );
+  const zRows: Array<Array<string | number>> = [
+    ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+  ];
+  for (let i = 1; i <= 125; i++) {
+    zRows.push([`DOC-${String(i).padStart(4, '0')}`, '2026-11-15', 'C1', 'M1', 'R1', 2, 14, 100]);
+  }
+  for (let i = 1; i <= 15; i++) {
+    zRows.push([`OTH-${String(i).padStart(4, '0')}`, '2026-11-20', 'C2', 'M2', 'R1', 3, 21, 150]);
+  }
+  XLSX.utils.book_append_sheet(txWb, XLSX.utils.aoa_to_sheet(zRows), 'Zsales_Price (2)');
+  const txReport = validateExcelBuffer(XLSX.write(txWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, 'TxExportAll.xlsx');
+  assert.equal(txReport.canCommit, true);
+  commitValidatedImport(db, txReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const pagedTx = getSalesTransactions(db, adminUser, {
+    source: 'ZSALES',
+    sector: 'التوريد المباشر',
+    startDate: '2026-11-01',
+    endDate: '2026-11-18',
+    search: 'DOC-',
+    linkStatus: 'all',
+    page: 1,
+    pageSize: 50,
+  });
+  assert.equal(pagedTx.totalCount, 125);
+  assert.equal(pagedTx.rows.length, 50);
+
+  const exportedAllTx = getSalesTransactions(db, adminUser, {
+    source: 'ZSALES',
+    sector: 'التوريد المباشر',
+    startDate: '2026-11-01',
+    endDate: '2026-11-18',
+    search: 'DOC-',
+    linkStatus: 'all',
+    exportAll: true,
+  });
+  assert.equal(exportedAllTx.totalCount, 125);
+  assert.equal(exportedAllTx.rows.length, 125);
+  assert.equal(
+    exportedAllTx.rows.reduce((sum, r) => sum + r.quantity, 0),
+    250
+  );
+  assert.equal(
+    exportedAllTx.rows.reduce((sum, r) => sum + r.salesValue, 0),
+    12500
+  );
+
+  console.log('All Sales BI Engine tests PASSED (36/36 assertion groups verified).');
 }
 
 runTests();

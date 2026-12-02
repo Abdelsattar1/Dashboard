@@ -98,21 +98,26 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
   const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
 
-  const pageTotals = useMemo(() => {
+  const computeRowsTotals = (targetRows: SalesTransactionRow[]) => {
     let quantity = 0;
     let salesValue = 0;
     let netSalesValue = 0;
     let taxValue = 0;
-    for (const r of rows) {
+    for (const r of targetRows) {
       quantity += r.quantity;
       salesValue += r.salesValue;
       netSalesValue += r.netSalesValue ?? 0;
       taxValue += r.taxValue;
     }
     return { quantity, salesValue, netSalesValue, taxValue };
-  }, [rows]);
+  };
 
-  const getExportMeta = () => {
+  const pageTotals = useMemo(() => computeRowsTotals(rows), [rows]);
+
+  const buildTransactionsExportData = (
+    targetRows: SalesTransactionRow[],
+    options: { includePageMeta: boolean }
+  ) => {
     const meta = buildActiveFilterMeta({
       source,
       sector: sectorFilter,
@@ -123,7 +128,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
           ? { label: 'حالة الربط', value: LINK_STATUS_LABELS[linkStatus], fileTag: LINK_STATUS_LABELS[linkStatus] }
           : { label: 'حالة الربط', value: 'جميع الحالات' },
         ...(debouncedSearch.trim() ? [{ label: 'بحث', value: debouncedSearch.trim(), fileTag: debouncedSearch.trim() }] : []),
-        { label: 'الصفحة', value: `${page} من ${totalPages}`, fileTag: totalPages > 1 ? `ص${page}` : null },
+        options.includePageMeta
+          ? { label: 'الصفحة', value: `${page} من ${totalPages}`, fileTag: totalPages > 1 ? `ص${page}` : null }
+          : { label: 'نطاق التصدير', value: `جميع السجلات المطابقة (${formatNum(targetRows.length)} سجل)` },
       ],
     });
 
@@ -143,7 +150,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       { header: 'الضريبة', key: 'taxValue', type: 'currency', minWidth: 14 },
     ];
 
-    const exportRows = rows.map((r) => ({
+    const exportRows = targetRows.map((r) => ({
       docNumber: r.docNumber || '—',
       billingDate: r.billingDate || '—',
       payerCode: r.payerCode || '—',
@@ -159,10 +166,13 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       taxValue: r.taxValue,
     }));
 
+    const totals = computeRowsTotals(targetRows);
     const totalRow =
-      rows.length > 0
+      targetRows.length > 0
         ? {
-            docNumber: `إجمالي الصفحة (${formatNum(rows.length)} سجل)`,
+            docNumber: options.includePageMeta
+              ? `إجمالي الصفحة (${formatNum(targetRows.length)} سجل)`
+              : `الإجمالي (${formatNum(targetRows.length)} سجل)`,
             billingDate: '',
             payerCode: '',
             resolvedSector: '',
@@ -171,18 +181,39 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
             branchName: '',
             itemCode: '',
             itemName: '',
-            quantity: pageTotals.quantity,
-            salesValue: pageTotals.salesValue,
-            netSalesValue: pageTotals.netSalesValue,
-            taxValue: pageTotals.taxValue,
+            quantity: totals.quantity,
+            salesValue: totals.salesValue,
+            netSalesValue: totals.netSalesValue,
+            taxValue: totals.taxValue,
           }
         : null;
 
     return { meta, columns, exportRows, totalRow };
   };
 
-  const handleExportExcel = () => {
-    const { meta, columns, exportRows, totalRow } = getExportMeta();
+  const handleExportExcel = async () => {
+    let allRows = rows;
+    if (totalPages > 1 || rows.length < totalCount) {
+      const qs = new URLSearchParams({
+        source,
+        sector: sectorFilter,
+        linkStatus,
+        exportAll: '1',
+      });
+      if (startDate) qs.set('startDate', startDate);
+      if (endDate) qs.set('endDate', endDate);
+      if (debouncedSearch) qs.set('search', debouncedSearch);
+
+      const res = await apiRequest<{
+        rows: SalesTransactionRow[];
+        totalCount: number;
+      }>(`/api/analytics/transactions?${qs.toString()}`);
+      allRows = res.rows;
+    }
+
+    const { meta, columns, exportRows, totalRow } = buildTransactionsExportData(allRows, {
+      includePageMeta: false,
+    });
     exportToExcel({
       filename: buildExportFilename('تفاصيل_المبيعات', meta.fileTags, 'xlsx'),
       sheets: [
@@ -199,7 +230,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   };
 
   const handleExportPdf = async () => {
-    const { meta, columns, exportRows, totalRow } = getExportMeta();
+    const { meta, columns, exportRows, totalRow } = buildTransactionsExportData(rows, {
+      includePageMeta: true,
+    });
     await exportToPdf({
       filename: buildExportFilename('تفاصيل_المبيعات', meta.fileTags, 'pdf'),
       tabTitle: 'تفاصيل المبيعات',

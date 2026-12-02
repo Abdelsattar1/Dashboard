@@ -381,6 +381,7 @@ async function startServer() {
       : 'all';
     const page = Number(req.query.page || 1);
     const pageSize = Number(req.query.pageSize || 50);
+    const exportAll = req.query.exportAll === '1' || req.query.exportAll === 'true';
 
     const result = getSalesTransactions(db, req.user!, {
       source,
@@ -391,6 +392,7 @@ async function startServer() {
       linkStatus,
       page,
       pageSize,
+      exportAll,
     });
     res.json(result);
   });

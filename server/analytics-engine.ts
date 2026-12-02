@@ -3524,6 +3524,7 @@ export interface TransactionsQueryParams extends AnalyticsFilterParams {
   linkStatus?: 'all' | 'linked' | 'unlinked_branch' | 'unlinked_sector' | 'returns';
   page?: number;
   pageSize?: number;
+  exportAll?: boolean;
 }
 
 export function getSalesTransactions(
@@ -3563,13 +3564,14 @@ export function getSalesTransactions(
     .prepare(`SELECT COUNT(*) AS total FROM sales_records sr WHERE ${whereClause}`)
     .get(...extraArgs) as { total: number };
 
-  const pageSize = Math.min(Math.max(params.pageSize ?? 50, 10), 200);
-  const page = Math.max(params.page ?? 1, 1);
+  const exportAll = Boolean(params.exportAll);
+  const pageSize = exportAll
+    ? Math.max(countRow.total, 1)
+    : Math.min(Math.max(params.pageSize ?? 50, 10), 200);
+  const page = exportAll ? 1 : Math.max(params.page ?? 1, 1);
   const offset = (page - 1) * pageSize;
 
-  const dbRows = db
-    .prepare(
-      `SELECT
+  const baseSelect = `SELECT
         sr.id, sr.source_type, sr.doc_number, sr.billing_date,
         sr.payer_code, sr.payer_name, sr.sold_to_code, sr.sold_to_name,
         sr.item_code, COALESCE(sr.resolved_item_name, sr.item_name) AS item_name,
@@ -3580,10 +3582,11 @@ export function getSalesTransactions(
         sr.resolved_branch_code, sr.resolved_branch_name, sr.is_return
        FROM sales_records sr
        WHERE ${whereClause}
-       ORDER BY sr.billing_date DESC, sr.id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...extraArgs, pageSize, offset) as Array<{
+       ORDER BY sr.billing_date DESC, sr.id DESC`;
+
+  const dbRows = (exportAll
+    ? db.prepare(baseSelect).all(...extraArgs)
+    : db.prepare(`${baseSelect}\n       LIMIT ? OFFSET ?`).all(...extraArgs, pageSize, offset)) as Array<{
     id: number;
     source_type: SalesSource;
     doc_number: string;
