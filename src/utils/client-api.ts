@@ -494,7 +494,19 @@ export async function handleClientApiRequest<T>(
       : 'all';
     const page = Number(searchParams.get('page') || 1);
     const pageSize = Number(searchParams.get('pageSize') || 50);
-    return getSalesTransactions(db, u, { source, startDate, endDate, sector, search, linkStatus, page, pageSize }) as T;
+    const exportAllRaw = searchParams.get('exportAll');
+    const exportAll = exportAllRaw === '1' || exportAllRaw === 'true';
+    return getSalesTransactions(db, u, {
+      source,
+      startDate,
+      endDate,
+      sector,
+      search,
+      linkStatus,
+      page,
+      pageSize,
+      exportAll,
+    }) as T;
   }
 
   // ==================== COMPETITIONS ====================

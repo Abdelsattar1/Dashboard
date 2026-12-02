@@ -116,8 +116,9 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
   const buildTransactionsExportData = (
     targetRows: SalesTransactionRow[],
-    options: { includePageMeta: boolean }
+    options: { includePageMeta: boolean; searchQuery?: string }
   ) => {
+    const effectiveSearch = (options.searchQuery ?? debouncedSearch).trim();
     const meta = buildActiveFilterMeta({
       source,
       sector: sectorFilter,
@@ -127,7 +128,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
         linkStatus !== 'all'
           ? { label: 'حالة الربط', value: LINK_STATUS_LABELS[linkStatus], fileTag: LINK_STATUS_LABELS[linkStatus] }
           : { label: 'حالة الربط', value: 'جميع الحالات' },
-        ...(debouncedSearch.trim() ? [{ label: 'بحث', value: debouncedSearch.trim(), fileTag: debouncedSearch.trim() }] : []),
+        ...(effectiveSearch ? [{ label: 'بحث', value: effectiveSearch, fileTag: effectiveSearch }] : []),
         options.includePageMeta
           ? { label: 'الصفحة', value: `${page} من ${totalPages}`, fileTag: totalPages > 1 ? `ص${page}` : null }
           : { label: 'نطاق التصدير', value: `جميع السجلات المطابقة (${formatNum(targetRows.length)} سجل)` },
@@ -192,8 +193,14 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
   };
 
   const handleExportExcel = async () => {
+    const activeSearch = search.trim();
     let allRows = rows;
-    if (totalPages > 1 || rows.length < totalCount) {
+    if (
+      totalPages > 1 ||
+      rows.length < totalCount ||
+      rows.length >= pageSize ||
+      activeSearch !== debouncedSearch.trim()
+    ) {
       const qs = new URLSearchParams({
         source,
         sector: sectorFilter,
@@ -202,7 +209,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
       });
       if (startDate) qs.set('startDate', startDate);
       if (endDate) qs.set('endDate', endDate);
-      if (debouncedSearch) qs.set('search', debouncedSearch);
+      if (activeSearch) qs.set('search', activeSearch);
 
       const res = await apiRequest<{
         rows: SalesTransactionRow[];
@@ -213,6 +220,7 @@ export const TransactionsView: React.FC<TransactionsViewProps> = ({
 
     const { meta, columns, exportRows, totalRow } = buildTransactionsExportData(allRows, {
       includePageMeta: false,
+      searchQuery: activeSearch,
     });
     exportToExcel({
       filename: buildExportFilename('تفاصيل_المبيعات', meta.fileTags, 'xlsx'),
