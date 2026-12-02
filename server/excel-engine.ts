@@ -968,7 +968,8 @@ export function validateExcelBuffer(
     const colTarget = findColumnHeader(branchesTable.headers, ['إجمالى الهدف', 'اجمالي الهدف', 'الهدف', 'المستهدف', 'هدف الفرع', 'Target']);
     const colSector = findColumnHeader(branchesTable.headers, ['القطاع', 'Sector']);
     const colChain = findColumnHeader(branchesTable.headers, ['كود السلسلة', 'كود الادارة', 'كود الإدارة', 'Payer', 'Chain Code']);
-    const colChainName = findColumnHeader(branchesTable.headers, ['اسم السلسلة', 'اسم الادارة', 'اسم الإدارة', 'السلسلة', 'Chain Name']);
+    const rawColChainName = findColumnHeader(branchesTable.headers, ['اسم السلسلة', 'اسم الادارة', 'اسم الإدارة', 'السلسلة', 'Chain Name', 'الادارة', 'الإدارة']);
+    const colChainName = rawColChainName && rawColChainName !== colChain ? rawColChainName : null;
     const colRep = findColumnHeader(branchesTable.headers, ['كود المندوب', 'Rep Code']);
     const colRepName = findColumnHeader(branchesTable.headers, ['اسم المندوب', 'Rep Name']);
     const colSup = findColumnHeader(branchesTable.headers, ['اسم المشرف', 'المشرف', 'مدير المنطقة', 'Supervisor']);
@@ -996,14 +997,16 @@ export function validateExcelBuffer(
         }
         const target = colTarget ? (readCellAsNumber(row[colTarget]) ?? 0) : 0;
         const sector = colSector ? canonicalizeSectorName(readCellAsText(row[colSector])) || 'التوريد المباشر' : 'التوريد المباشر';
-        const rawChainCode = colChain ? readCellAsCode(row[colChain]) : '';
+        const rawChainCell = colChain ? readCellAsCode(row[colChain]) : '';
+        const rawChainCode = /^[-–—]+$/.test(rawChainCell) || rawChainCell === 'غير محدد' ? '' : rawChainCell;
         const rawChainName = colChainName ? readCellAsText(row[colChainName]) : '';
         const chainDef =
           (rawChainCode ? chainMap.get(rawChainCode) : undefined) ??
           (rawChainCode ? chainTrimmedMap.get(canonicalCompareCode(rawChainCode)) : undefined) ??
+          (rawChainCode ? chainByNameMap.get(normalizeArabic(rawChainCode)) : undefined) ??
           (rawChainName ? chainByNameMap.get(normalizeArabic(rawChainName)) : undefined) ??
           (!rawChainCode ? (chainMap.get(code) ?? chainTrimmedMap.get(canonicalCompareCode(code))) : undefined);
-        const resolvedChainCode = rawChainCode || chainDef?.chainCode || '';
+        const resolvedChainCode = chainDef?.chainCode || rawChainCode || '';
         const resolvedChainName = rawChainName || (!colChainName ? chainDef?.chainName || '' : '');
         // Supervisor MUST come strictly from `تعريف الفروع و الاهداف` (`اسم المشرف`) — never inferred from chain or rep
         const resolvedSupervisor = colSup ? readCellAsText(row[colSup]) : '';
@@ -1391,12 +1394,26 @@ export function validateExcelBuffer(
 
     const fallbackSheetSector = inferSectorFromName(catSheetName);
     const fallbackSheetJob = inferJobTitleFromSheetName(catSheetName);
+    const parseCategoryTargetSector = (rawSec: string): string => {
+      const trimmed = String(rawSec || '').trim();
+      if (!trimmed) return fallbackSheetSector;
+      if (/[+/\\،,&]/.test(trimmed)) {
+        const parts = trimmed
+          .split(/[+/\\،,&]+/)
+          .map((p) => canonicalizeSectorName(p))
+          .filter(Boolean);
+        if (parts.length >= 2) {
+          return Array.from(new Set(parts)).join(' + ');
+        }
+      }
+      return canonicalizeSectorName(trimmed) || fallbackSheetSector;
+    };
 
     if (colCategory && colTarget) {
       // Long format: one row per (employee/role, category, target)
       for (const row of table.rows) {
         const rawSector = colSector ? readCellAsText(row[colSector]) : '';
-        const sectorName = canonicalizeSectorName(rawSector) || fallbackSheetSector;
+        const sectorName = parseCategoryTargetSector(rawSector);
         const empCode = colEmpCode ? readCellAsCode(row[colEmpCode]) : '';
         const rawJobTitle =
           (colJobTitle ? readCellAsText(row[colJobTitle]) : '') ||
@@ -1448,7 +1465,7 @@ export function validateExcelBuffer(
 
       for (const row of table.rows) {
         const rawSector = colSector ? readCellAsText(row[colSector]) : '';
-        const sectorName = canonicalizeSectorName(rawSector) || fallbackSheetSector;
+        const sectorName = parseCategoryTargetSector(rawSector);
         const empCode = colEmpCode ? readCellAsCode(row[colEmpCode]) : '';
         const rawJobTitle =
           (colJobTitle ? readCellAsText(row[colJobTitle]) : '') ||
@@ -2035,9 +2052,9 @@ export function validateExcelBuffer(
 
       // Rep bucket
       const repCode = normalizeCode(r.resolvedRepCode || r.repCode || '');
-      const repKey = repCode || '(بدون كود)';
+      const repKey = (repCode ? canonicalCompareCode(repCode) : '') || '(بدون كود)';
       const repEntry = repAgg.get(repKey) ?? {
-        code: repKey,
+        code: repCode || repKey,
         name: r.resolvedRepName || (repCode ? `مندوب ${repCode}` : 'بدون كود مندوب'),
         sectorName: sec,
         vfCount: 0,
@@ -2058,8 +2075,8 @@ export function validateExcelBuffer(
       repAgg.set(repKey, repEntry);
 
       // Payer / Chain + VF05N Branches bucket
-      const entCode = normalizeCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون كود عميل)';
-      const entName = r.resolvedChainName || r.payerName || entCode;
+      const entCode = canonicalCompareCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون كود عميل)';
+      const entName = r.resolvedChainName || r.payerName || r.payerCode || entCode;
       const entEntry = entityAgg.get(entCode) ?? {
         code: r.payerCode || entCode,
         name: entName,
@@ -2092,12 +2109,13 @@ export function validateExcelBuffer(
 
       // Doc / Reference matching
       if (matchMode !== 'unavailable') {
+        const canonDoc = canonicalCompareCode(r.docNumber);
         const dKey =
           matchMode === 'document'
-            ? normalizeCode(r.docNumber) || '(بدون رقم مستند)'
-            : `${normalizeCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون عميل)'} · ${r.billingDate || r.monthKey}`;
+            ? canonDoc || '(بدون رقم مستند)'
+            : `${canonicalCompareCode(r.payerCode) || normalizeArabic(r.payerName) || '(بدون عميل)'} · ${r.billingDate || r.monthKey}`;
         const dEntry = docAgg.get(dKey) ?? {
-          key: dKey,
+          key: matchMode === 'document' ? normalizeCode(r.docNumber) || dKey : dKey,
           sectorName: sec,
           entityLabel: r.resolvedBranchName || r.resolvedChainName || r.payerName || r.payerCode || 'غير محدد',
           repName: r.resolvedRepName || r.repCode || 'غير محدد',
@@ -2812,7 +2830,8 @@ export function validateExcelBuffer(
       const canon = code ? canonicalCompareCode(code) : '';
       return (
         (code ? effChainsMap.get(code) ?? (canon ? effChainsTrimmed.get(canon) : undefined) : undefined) ??
-        (payerName ? effChainsByName.get(normalizeArabic(payerName)) : undefined)
+        (payerName ? effChainsByName.get(normalizeArabic(payerName)) : undefined) ??
+        (code ? effChainsByName.get(normalizeArabic(code)) : undefined)
       );
     };
     const lookupBranch = (soldToCode: string): EffBranch | undefined => {
@@ -2840,10 +2859,51 @@ export function validateExcelBuffer(
     const catTargetSectorsAvailable = new Set<string>();
     const catTargetNormCatsBySector = new Map<string, Set<string>>();
     const supAssignedSectorsInCatTargets = new Map<string, Set<string>>();
+    const normPersonKey = (raw: string) => normalizeArabic(raw).replace(/\s+/g, '');
+
+    const extractSectorsFromField = (rawSector: string): string[] => {
+      const trimmed = String(rawSector || '').trim();
+      if (!trimmed) return [];
+      if (/[+/\\،,&]/.test(trimmed)) {
+        const parts = trimmed
+          .split(/[+/\\،,&]+/)
+          .map((p) => canonicalizeSectorName(p))
+          .filter(Boolean);
+        if (parts.length > 0) return Array.from(new Set(parts));
+      }
+      const single = canonicalizeSectorName(trimmed);
+      return single ? [single] : [];
+    };
+
+    const supSectorFallbackLookup = new Map<string, string>();
+    for (const c of effChainsMap.values()) {
+      const sn = normPersonKey(c.supervisorName);
+      const sec = canonicalizeSectorName(c.sectorName);
+      if (sn && sec && !supSectorFallbackLookup.has(sn)) supSectorFallbackLookup.set(sn, sec);
+    }
+    for (const r of effRepsMap.values()) {
+      const sn = normPersonKey(r.supervisorName);
+      const sec = canonicalizeSectorName(r.sectorName);
+      if (sn && sec && !supSectorFallbackLookup.has(sn)) supSectorFallbackLookup.set(sn, sec);
+    }
+    for (const b of effBranchesMap.values()) {
+      const sn = normPersonKey(b.supervisorName);
+      const sec = canonicalizeSectorName(b.sectorName);
+      if (sn && sec && !supSectorFallbackLookup.has(sn)) supSectorFallbackLookup.set(sn, sec);
+    }
 
     for (const ct of effCatTargets) {
-      const sec = canonicalizeSectorName(ct.sectorName);
-      if (sec) {
+      const secs = extractSectorsFromField(ct.sectorName);
+      const resolvedSecs =
+        secs.length > 0
+          ? secs
+          : !isDeptMgrTitle(ct.jobTitle) && !isRepTitle(ct.jobTitle)
+            ? (() => {
+                const fb = supSectorFallbackLookup.get(normPersonKey(ct.employeeName));
+                return fb ? [fb] : [];
+              })()
+            : [];
+      for (const sec of resolvedSecs) {
         catTargetSectorsAvailable.add(sec);
         const normCat = normCatText(ct.categoryName);
         if (normCat) {
@@ -2851,8 +2911,8 @@ export function validateExcelBuffer(
           set.add(normCat);
           catTargetNormCatsBySector.set(sec, set);
         }
-        if (isSupTitle(ct.jobTitle)) {
-          const supN = normalizeArabic(ct.employeeName);
+        if (isSupTitle(ct.jobTitle) || (!isDeptMgrTitle(ct.jobTitle) && !isRepTitle(ct.jobTitle))) {
+          const supN = normPersonKey(ct.employeeName);
           if (supN) {
             const sSet = supAssignedSectorsInCatTargets.get(supN) ?? new Set<string>();
             sSet.add(sec);
@@ -2915,6 +2975,16 @@ export function validateExcelBuffer(
         if (parts.length >= 2 && parts.every((p) => effSectorsSet.has(p))) {
           return true;
         }
+      }
+      return false;
+    };
+
+    const matchesCategorySet = (nCat: string, catSet: Set<string> | undefined): boolean => {
+      if (!nCat || !catSet || catSet.size === 0) return false;
+      if (catSet.has(nCat)) return true;
+      if (nCat.includes('+')) {
+        const parts = nCat.split('+').filter(Boolean);
+        if (parts.length > 0 && parts.every((p) => catSet.has(p))) return true;
       }
       return false;
     };
@@ -3254,8 +3324,8 @@ export function validateExcelBuffer(
         } else if (effItemsMap.size > 0) {
           const secCats = sec ? itemNormCatsBySector.get(sec) : undefined;
           const matchesItem = multiSector
-            ? allDefinedItemNormCats.has(nCat)
-            : (secCats?.has(nCat) ?? false) || allDefinedChainsNormCats.has(nCat);
+            ? matchesCategorySet(nCat, allDefinedItemNormCats)
+            : matchesCategorySet(nCat, secCats) || matchesCategorySet(nCat, allDefinedChainsNormCats);
           if (!matchesItem) {
             deptBucket.masterAffected++;
             addIssueExample(
@@ -3302,7 +3372,7 @@ export function validateExcelBuffer(
           0
         );
       } else {
-        const supN = normalizeArabic(c.supervisorName);
+        const supN = normPersonKey(c.supervisorName);
         const ctSecs = supAssignedSectorsInCatTargets.get(supN);
         const cSec = canonicalizeSectorName(c.sectorName);
         if (ctSecs && cSec && !ctSecs.has(cSec)) {
@@ -3332,7 +3402,7 @@ export function validateExcelBuffer(
           0
         );
       } else {
-        const supN = normalizeArabic(b.supervisorName);
+        const supN = normPersonKey(b.supervisorName);
         const ctSecs = supAssignedSectorsInCatTargets.get(supN);
         const bSec = canonicalizeSectorName(b.sectorName);
         if (ctSecs && bSec && !ctSecs.has(bSec)) {
@@ -3351,7 +3421,15 @@ export function validateExcelBuffer(
     }
     for (const ct of effCatTargets) {
       if (isDeptMgrTitle(ct.jobTitle) || isRepTitle(ct.jobTitle)) continue;
-      const sec = canonicalizeSectorName(ct.sectorName);
+      const secs = extractSectorsFromField(ct.sectorName);
+      const resolvedSecs =
+        secs.length > 0
+          ? secs
+          : (() => {
+              const fb = supSectorFallbackLookup.get(normPersonKey(ct.employeeName));
+              return fb ? [fb] : [];
+            })();
+      const sec = resolvedSecs[0] || '';
       if (!ct.jobTitle || ct.jobTitle === 'غير محدد') {
         supBucket.masterAffected++;
         addIssueExample(
@@ -3363,7 +3441,7 @@ export function validateExcelBuffer(
           1,
           0
         );
-      } else if (!sec || !effSectorsSet.has(sec)) {
+      } else if (resolvedSecs.length === 0 || !resolvedSecs.every((s) => effSectorsSet.has(s))) {
         supBucket.masterAffected++;
         addIssueExample(
           supBucket,
@@ -3463,7 +3541,7 @@ export function validateExcelBuffer(
         if (!nCat) continue;
         const isDmMulti = isDeptMgrTitle(ct.jobTitle) && isMultiSectorScope(ct.sectorName);
         if (isDmMulti) {
-          if (!allDefinedItemNormCats.has(nCat)) {
+          if (!matchesCategorySet(nCat, allDefinedItemNormCats)) {
             itemBucket.masterAffected++;
             addIssueExample(
               itemBucket,
@@ -3477,20 +3555,32 @@ export function validateExcelBuffer(
           }
           continue;
         }
-        const sec = canonicalizeSectorName(ct.sectorName);
-        if (!sec) continue;
-        const secCats = itemNormCatsBySector.get(sec);
-        const isDirectOrCentral = sec === 'التوريد المباشر' || sec === 'التوريد المركزي';
-        const matched =
-          (secCats?.has(nCat) ?? false) || (isDirectOrCentral && allDefinedChainsNormCats.has(nCat));
+        const secs = extractSectorsFromField(ct.sectorName);
+        const resolvedSecs =
+          secs.length > 0
+            ? secs
+            : (() => {
+                const fb = supSectorFallbackLookup.get(normPersonKey(ct.employeeName));
+                return fb ? [fb] : [];
+              })();
+        if (resolvedSecs.length === 0) continue;
+        const matched = resolvedSecs.some((sec) => {
+          const secCats = itemNormCatsBySector.get(sec);
+          const isDirectOrCentral = sec === 'التوريد المباشر' || sec === 'التوريد المركزي';
+          return (
+            matchesCategorySet(nCat, secCats) ||
+            (isDirectOrCentral && matchesCategorySet(nCat, allDefinedChainsNormCats))
+          );
+        });
         if (!matched) {
+          const secLabel = resolvedSecs.join(' + ');
           itemBucket.masterAffected++;
           addIssueExample(
             itemBucket,
-            `CT_CAT_NOMATCH::${sec}::${nCat}`,
-            `${ct.categoryName} (${sec})`,
+            `CT_CAT_NOMATCH::${secLabel}::${nCat}`,
+            `${ct.categoryName} (${secLabel})`,
             'فئة في أهداف الفئات غير مطابقة لفئات الأصناف',
-            `مسندة إلى "${ct.employeeName}" (${ct.jobTitle}) ولا تطابق أي صنف في ${sec}`,
+            `مسندة إلى "${ct.employeeName}" (${ct.jobTitle}) ولا تطابق أي صنف في ${secLabel}`,
             1,
             0
           );

@@ -4563,7 +4563,108 @@ function runTests() {
     'Level 6 items_categories must also catch invalid category on multi-sector مدير إدارة'
   );
 
-  console.log('All Sales BI Engine tests PASSED (34/34 assertion groups verified).');
+  // =========================================================================
+  // 35. Compound Categories, Multi-Sector Supervisor Inference, Branch `الإدارة` & Doc Leading Zeros
+  // =========================================================================
+  const buildDiagnosticEdgeWb = (): Buffer => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['SEC-1', 'التوريد المباشر'],
+        ['SEC-2', 'التوريد المركزي'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف الشهرى'],
+        ['التوريد المباشر', 50000],
+        ['التوريد المركزي', 50000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+        ['1050', 'سلسلة النور', 'ادارة المباشر', 'التوريد المباشر', 'عبد الستار علي'],
+        ['2050', 'سلسلة المركز', 'ادارة المركزي', 'التوريد المركزي', 'عبدالستار علي'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'القطاع', 'كود السلسلة', 'الإدارة', 'كود المندوب', 'اسم المشرف', 'الهدف'],
+        // Branch uses dash placeholder '-' for كود السلسلة while `الإدارة` holds chain name 'سلسلة النور'
+        ['1050', 'فرع النور', 'التوريد المباشر', '-', 'سلسلة النور', '700', 'عبد الستار علي', 25000],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['700', 'محمد حسن', 'التوريد المباشر', 'عبد الستار علي', 50000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'اسم الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+        ['4501', 'بسكويت سادة', 'صناعى', 'بسكويت', 'بسكويت', 'بسكويت'],
+        ['4502', 'حلاوة طحينية', 'تجارى', 'حلويات', 'حلويات', 'حلويات'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Document', 'Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['0090012345', '1050', '1050', '2026-11-28', '700', 140, 1005],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['90012345', '2026-11-28', '1050', '4501', '700', 10, 140, 1000],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        // Supervisor spans two sectors (`التوريد المباشر + التوريد المركزي`) & assigned compound category `بسكويت + حلويات`
+        ['التوريد المباشر + التوريد المركزي', 'مشرف قطاع', 'SUP-1', 'عبدالستار علي', 'بسكويت + حلويات', 10000],
+      ]),
+      'اهداف الفئات'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const edgeRep = validateExcelBuffer(buildDiagnosticEdgeWb(), 'Diagnostic_Edge.xlsx');
+  assert.equal(edgeRep.canCommit, true);
+  assert.equal(
+    edgeRep.comprehensiveAudit!.cleanLevelsCount,
+    6,
+    `All 6 audit levels should be clean for compound category, compound supervisor sector, branch الإدارة name, & Arabic space normalization; got: ${JSON.stringify(edgeRep.comprehensiveAudit!.levels.filter((l) => l.hasIssues))}`
+  );
+  // Also verify Billing Document '0090012345' vs '90012345' reconciles as a single material_diff doc (NOT vf05n_only + zsales_only)
+  const docRec = edgeRep.comparison.mismatchBreakdown?.docReconciliation;
+  assert.ok(docRec);
+  assert.equal(docRec.vf05nOnlyCount, 0, 'Leading-zero doc 0090012345 must match 90012345');
+  assert.equal(docRec.zsalesOnlyCount, 0, 'Leading-zero doc 90012345 must match 0090012345');
+  assert.equal(docRec.materialDiffCount, 1);
+
+  console.log('All Sales BI Engine tests PASSED (35/35 assertion groups verified).');
 }
 
 runTests();
