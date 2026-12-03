@@ -95,7 +95,8 @@ export function initDatabase(customPath?: string): Database.Database {
       chain_name TEXT NOT NULL DEFAULT '',
       rep_code TEXT,
       rep_name TEXT NOT NULL DEFAULT '',
-      supervisor_name TEXT NOT NULL DEFAULT ''
+      supervisor_name TEXT NOT NULL DEFAULT '',
+      period_key TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS sales_reps (
@@ -259,6 +260,25 @@ export function initDatabase(customPath?: string): Database.Database {
       restored_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS entity_period_sectors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+      entity_type TEXT NOT NULL CHECK(entity_type IN ('chain', 'branch', 'rep')),
+      entity_code TEXT NOT NULL,
+      entity_name TEXT NOT NULL DEFAULT '',
+      period_key TEXT NOT NULL DEFAULT '',
+      effective_from TEXT NOT NULL DEFAULT '',
+      effective_to TEXT NOT NULL DEFAULT '',
+      sector_name TEXT NOT NULL DEFAULT '',
+      department_name TEXT NOT NULL DEFAULT '',
+      chain_code TEXT NOT NULL DEFAULT '',
+      chain_name TEXT NOT NULL DEFAULT '',
+      supervisor_name TEXT NOT NULL DEFAULT '',
+      rep_code TEXT NOT NULL DEFAULT '',
+      rep_name TEXT NOT NULL DEFAULT '',
+      monthly_target REAL NOT NULL DEFAULT 0
+    );
+
     CREATE INDEX IF NOT EXISTS idx_sales_batch_source ON sales_records(batch_id, source_type);
     CREATE INDEX IF NOT EXISTS idx_sales_sector ON sales_records(batch_id, source_type, resolved_sector);
     CREATE INDEX IF NOT EXISTS idx_sales_branch ON sales_records(batch_id, source_type, resolved_branch_code);
@@ -266,6 +286,7 @@ export function initDatabase(customPath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_branches_batch ON branches(batch_id, branch_code);
     CREATE INDEX IF NOT EXISTS idx_chains_batch ON departments_chains(batch_id, chain_code);
     CREATE INDEX IF NOT EXISTS idx_cat_targets_batch ON category_targets(batch_id, sector_name, job_title);
+    CREATE INDEX IF NOT EXISTS idx_entity_period_sectors_lookup ON entity_period_sectors(batch_id, entity_type, entity_code, period_key);
     CREATE INDEX IF NOT EXISTS idx_comp_items_comp ON competition_items(competition_id);
     CREATE INDEX IF NOT EXISTS idx_comp_targets_comp ON competition_targets(competition_id);
     CREATE INDEX IF NOT EXISTS idx_item_cat_targets_key ON item_category_targets(target_key);
@@ -292,6 +313,9 @@ export function initDatabase(customPath?: string): Database.Database {
   }
   if (!branchCols.some((c) => c.name === 'supervisor_name')) {
     db.exec(`ALTER TABLE branches ADD COLUMN supervisor_name TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!branchCols.some((c) => c.name === 'period_key')) {
+    db.exec(`ALTER TABLE branches ADD COLUMN period_key TEXT NOT NULL DEFAULT ''`);
   }
 
   // Idempotent migration for existing SQLite databases missing monthly_target on sales_reps

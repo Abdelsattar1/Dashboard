@@ -550,6 +550,288 @@ function findSheetByName(wb: XLSXModule.WorkBook, targetName: string): { actualN
   return null;
 }
 
+export interface EntityPeriodHistoryEntry {
+  entityType: 'chain' | 'branch' | 'rep';
+  entityCode: string;
+  entityName: string;
+  periodKey: string;
+  effectiveFrom: string;
+  effectiveTo: string;
+  sectorName: string;
+  departmentName: string;
+  chainCode: string;
+  chainName: string;
+  supervisorName: string;
+  repCode: string;
+  repName: string;
+  monthlyTarget: number;
+  isExplicitHistory?: boolean;
+  hasExplicitDept?: boolean;
+  seq?: number;
+}
+
+export interface PeriodHistoryIndex {
+  entries: EntityPeriodHistoryEntry[];
+  resolve: (
+    entityType: 'chain' | 'branch' | 'rep',
+    code: string | null | undefined,
+    name: string | null | undefined,
+    monthKey: string,
+    billingDate: string,
+    sectorHint?: string
+  ) => EntityPeriodHistoryEntry | undefined;
+  resolveByPeriodOnly: (
+    entityType: 'chain' | 'branch' | 'rep',
+    code: string | null | undefined,
+    name: string | null | undefined,
+    monthKey: string,
+    billingDate: string,
+    sectorHint?: string
+  ) => EntityPeriodHistoryEntry | undefined;
+  getAllForEntity: (
+    entityType: 'chain' | 'branch' | 'rep',
+    code: string | null | undefined,
+    name?: string | null
+  ) => EntityPeriodHistoryEntry[];
+  getLatest: (
+    entityType: 'chain' | 'branch' | 'rep',
+    code: string | null | undefined,
+    name?: string | null
+  ) => EntityPeriodHistoryEntry | undefined;
+}
+
+function getEffectiveOrderStamp(entry: { periodKey: string; effectiveFrom: string; seq?: number }): string {
+  if (entry.effectiveFrom) return entry.effectiveFrom;
+  if (entry.periodKey && entry.periodKey !== 'UNSPECIFIED') return `${entry.periodKey}-01`;
+  return '';
+}
+
+function pickBestPeriodEntry(
+  candidates: EntityPeriodHistoryEntry[],
+  monthKey: string,
+  billingDate: string,
+  explicitOnly = false,
+  sectorHint?: string
+): EntityPeriodHistoryEntry | undefined {
+  if (candidates.length === 0) return undefined;
+  let pool = explicitOnly
+    ? candidates.filter((c) => Boolean(c.isExplicitHistory || c.periodKey || c.effectiveFrom))
+    : candidates;
+  if (pool.length === 0) return undefined;
+  const cleanHint = sectorHint ? canonicalizeSectorName(sectorHint) : '';
+  if (cleanHint) {
+    const sectorPool = pool.filter((c) => canonicalizeSectorName(c.sectorName) === cleanHint);
+    if (sectorPool.length > 0) {
+      pool = sectorPool;
+    }
+  }
+
+  const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(billingDate) ? billingDate : '';
+  const cleanMonth =
+    monthKey && monthKey !== 'UNSPECIFIED' && /^\d{4}-\d{2}$/.test(monthKey)
+      ? monthKey
+      : cleanDate
+        ? cleanDate.slice(0, 7)
+        : '';
+  const effDate = cleanDate || (cleanMonth ? `${cleanMonth}-15` : '');
+
+  if (!cleanMonth && !effDate) {
+    const defaults = pool.filter((c) => !c.periodKey && !c.effectiveFrom);
+    if (defaults.length > 0) return defaults[defaults.length - 1];
+    return [...pool].sort((a, b) => {
+      const cmp = getEffectiveOrderStamp(b).localeCompare(getEffectiveOrderStamp(a));
+      if (cmp !== 0) return cmp;
+      return (b.seq ?? 0) - (a.seq ?? 0);
+    })[0];
+  }
+
+  // 1. Exact effective-date range match (`effectiveFrom <= effDate <= effectiveTo`)
+  const rangeMatches = pool.filter((c) => {
+    if (!c.effectiveFrom) return false;
+    if (effDate < c.effectiveFrom) return false;
+    if (c.effectiveTo && effDate > c.effectiveTo) return false;
+    return true;
+  });
+  if (rangeMatches.length > 0) {
+    rangeMatches.sort((a, b) => {
+      const fromCmp = b.effectiveFrom.localeCompare(a.effectiveFrom);
+      if (fromCmp !== 0) return fromCmp;
+      const toScoreA = a.effectiveTo ? 1 : 0;
+      const toScoreB = b.effectiveTo ? 1 : 0;
+      if (toScoreA !== toScoreB) return toScoreB - toScoreA;
+      return (b.seq ?? 0) - (a.seq ?? 0);
+    });
+    return rangeMatches[0];
+  }
+
+  // 2. Exact month (`periodKey === cleanMonth`) without violating effectiveFrom/effectiveTo
+  if (cleanMonth) {
+    const exactMonthMatches = pool.filter((c) => {
+      if (c.periodKey !== cleanMonth) return false;
+      if (c.effectiveFrom && effDate < c.effectiveFrom) return false;
+      if (c.effectiveTo && effDate > c.effectiveTo) return false;
+      return true;
+    });
+    if (exactMonthMatches.length > 0) {
+      exactMonthMatches.sort((a, b) => (b.seq ?? 0) - (a.seq ?? 0));
+      return exactMonthMatches[0];
+    }
+
+    // 3. Most recent prior explicit period <= cleanMonth (open-ended forward carry-forward)
+    const priorMatches = pool.filter((c) => {
+      if (!c.periodKey || c.periodKey === 'UNSPECIFIED') return false;
+      if (c.periodKey > cleanMonth) return false;
+      if (c.effectiveFrom && effDate < c.effectiveFrom) return false;
+      if (c.effectiveTo && effDate > c.effectiveTo) return false;
+      return true;
+    });
+    if (priorMatches.length > 0) {
+      priorMatches.sort((a, b) => {
+        const pCmp = b.periodKey.localeCompare(a.periodKey);
+        if (pCmp !== 0) return pCmp;
+        const fromCmp = (b.effectiveFrom || '').localeCompare(a.effectiveFrom || '');
+        if (fromCmp !== 0) return fromCmp;
+        return (b.seq ?? 0) - (a.seq ?? 0);
+      });
+      return priorMatches[0];
+    }
+  }
+
+  if (explicitOnly) return undefined;
+
+  // 4. Default / unbounded master entry (`periodKey === '' && effectiveFrom === ''`)
+  const defaultMatches = pool.filter((c) => !c.periodKey && !c.effectiveFrom);
+  if (defaultMatches.length > 0) {
+    return defaultMatches[defaultMatches.length - 1];
+  }
+
+  return undefined;
+}
+
+export function createPeriodHistoryIndex(rawEntries: EntityPeriodHistoryEntry[]): PeriodHistoryIndex {
+  const entries = rawEntries.map((e, idx) => ({
+    ...e,
+    seq: e.seq ?? idx,
+  }));
+
+  const byExactCode = new Map<string, EntityPeriodHistoryEntry[]>();
+  const byCanonCode = new Map<string, EntityPeriodHistoryEntry[]>();
+  const byNormName = new Map<string, EntityPeriodHistoryEntry[]>();
+
+  const pushBucket = (map: Map<string, EntityPeriodHistoryEntry[]>, key: string, val: EntityPeriodHistoryEntry) => {
+    if (!key) return;
+    const arr = map.get(key) ?? [];
+    arr.push(val);
+    map.set(key, arr);
+  };
+
+  for (const e of entries) {
+    const exact = normalizeCode(e.entityCode);
+    const canon = canonicalCompareCode(e.entityCode);
+    const normName = normalizeArabic(e.entityName);
+    if (exact) pushBucket(byExactCode, `${e.entityType}::${exact}`, e);
+    if (canon) pushBucket(byCanonCode, `${e.entityType}::${canon}`, e);
+    if (normName) pushBucket(byNormName, `${e.entityType}::${normName}`, e);
+  }
+
+  const getAllForEntity = (
+    entityType: 'chain' | 'branch' | 'rep',
+    code: string | null | undefined,
+    name?: string | null
+  ): EntityPeriodHistoryEntry[] => {
+    const exact = normalizeCode(code || '');
+    if (exact) {
+      const m1 = byExactCode.get(`${entityType}::${exact}`);
+      if (m1 && m1.length > 0) return m1;
+      const canon = canonicalCompareCode(exact);
+      if (canon) {
+        const m2 = byCanonCode.get(`${entityType}::${canon}`);
+        if (m2 && m2.length > 0) return m2;
+      }
+    }
+    const normN = normalizeArabic(name || '');
+    if (normN) {
+      const m3 = byNormName.get(`${entityType}::${normN}`);
+      if (m3 && m3.length > 0) return m3;
+    }
+    return [];
+  };
+
+  return {
+    entries,
+    resolve: (entityType, code, name, monthKey, billingDate, sectorHint) => {
+      const candidates = getAllForEntity(entityType, code, name);
+      return pickBestPeriodEntry(candidates, monthKey, billingDate, false, sectorHint);
+    },
+    resolveByPeriodOnly: (entityType, code, name, monthKey, billingDate, sectorHint) => {
+      const candidates = getAllForEntity(entityType, code, name);
+      return pickBestPeriodEntry(candidates, monthKey, billingDate, true, sectorHint);
+    },
+    getAllForEntity,
+    getLatest: (entityType, code, name) => {
+      const candidates = getAllForEntity(entityType, code, name);
+      if (candidates.length === 0) return undefined;
+      return [...candidates].sort((a, b) => {
+        const cmp = getEffectiveOrderStamp(b).localeCompare(getEffectiveOrderStamp(a));
+        if (cmp !== 0) return cmp;
+        return (b.seq ?? 0) - (a.seq ?? 0);
+      })[0];
+    },
+  };
+}
+
+export function loadEntityPeriodIndex(db: Database.Database, batchId: number): PeriodHistoryIndex {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT entity_type, entity_code, entity_name, period_key, effective_from, effective_to,
+                sector_name, department_name, chain_code, chain_name, supervisor_name,
+                rep_code, rep_name, COALESCE(monthly_target, 0) AS monthly_target
+         FROM entity_period_sectors
+         WHERE batch_id = ?
+         ORDER BY id ASC`
+      )
+      .all(batchId) as Array<{
+      entity_type: 'chain' | 'branch' | 'rep';
+      entity_code: string;
+      entity_name: string;
+      period_key: string;
+      effective_from: string;
+      effective_to: string;
+      sector_name: string;
+      department_name: string;
+      chain_code: string;
+      chain_name: string;
+      supervisor_name: string;
+      rep_code: string;
+      rep_name: string;
+      monthly_target: number;
+    }>;
+    return createPeriodHistoryIndex(
+      rows.map((r, idx) => ({
+        entityType: r.entity_type,
+        entityCode: r.entity_code,
+        entityName: r.entity_name || '',
+        periodKey: r.period_key || '',
+        effectiveFrom: r.effective_from || '',
+        effectiveTo: r.effective_to || '',
+        sectorName: canonicalizeSectorName(r.sector_name || ''),
+        departmentName: r.department_name || '',
+        chainCode: r.chain_code || '',
+        chainName: r.chain_name || '',
+        supervisorName: r.supervisor_name || '',
+        repCode: r.rep_code || '',
+        repName: r.rep_name || '',
+        monthlyTarget: Number(r.monthly_target || 0),
+        isExplicitHistory: Boolean(r.period_key || r.effective_from),
+        seq: idx,
+      }))
+    );
+  } catch {
+    return createPeriodHistoryIndex([]);
+  }
+}
+
 interface ParsedSalesRow {
   sourceType: 'VF05N' | 'ZSALES';
   docNumber: string;
@@ -595,6 +877,7 @@ interface StagedImportPayload {
     repCode: string;
     repName: string;
     supervisorName: string;
+    periodKey?: string;
   }>;
   reps: Array<{ repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }>;
   items: Array<{
@@ -615,6 +898,7 @@ interface StagedImportPayload {
     categoryName: string;
     targetValue: number;
   }>;
+  entityPeriodHistory: EntityPeriodHistoryEntry[];
   hasCategoryTargetsSheet: boolean;
   hasGlobalCategoryTargetsSheet: boolean;
   categoryTargetSectors: string[];
@@ -836,6 +1120,70 @@ export function validateExcelBuffer(
     }
   }
 
+  // Shared helper to detect optional Period & Effective-Date columns on master sheets
+  const findPeriodEffectiveColumns = (headers: string[]) => ({
+    colPeriod: findColumnHeader(headers, [
+      'الفترة',
+      'الشهر',
+      'الشهر/السنة',
+      'الشهر والسنة',
+      'تاريخ الفترة',
+      'Period',
+      'Month',
+      'Year-Month',
+      'CalMonth',
+      'Billing Month',
+    ]),
+    colEffectiveFrom: findColumnHeader(headers, [
+      'تاريخ السريان',
+      'سريان من',
+      'من تاريخ',
+      'بداية السريان',
+      'تاريخ التحويل',
+      'تاريخ التفعيل',
+      'Effective Date',
+      'Effective From',
+      'Valid From',
+      'Start Date',
+      'From Date',
+    ]),
+    colEffectiveTo: findColumnHeader(headers, [
+      'إلى تاريخ',
+      'الى تاريخ',
+      'نهاية السريان',
+      'سريان حتى',
+      'حتى تاريخ',
+      'Effective To',
+      'Valid To',
+      'End Date',
+      'To Date',
+    ]),
+  });
+
+  const extractPeriodEffectiveRange = (
+    row: Record<string, XLSXModule.CellObject | undefined>,
+    cols: ReturnType<typeof findPeriodEffectiveColumns>
+  ): { periodKey: string; effectiveFrom: string; effectiveTo: string } => {
+    let periodKey = cols.colPeriod ? parseSalesPeriodFromCell(row[cols.colPeriod]) : '';
+    let effectiveFrom = cols.colEffectiveFrom ? readCellAsDate(row[cols.colEffectiveFrom]).trim() : '';
+    if (effectiveFrom && !/^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)) {
+      const pFrom = parseSalesPeriodFromCell(row[cols.colEffectiveFrom!]);
+      effectiveFrom = pFrom ? `${pFrom}-01` : '';
+    }
+    let effectiveTo = cols.colEffectiveTo ? readCellAsDate(row[cols.colEffectiveTo]).trim() : '';
+    if (effectiveTo && !/^\d{4}-\d{2}-\d{2}$/.test(effectiveTo)) {
+      const pTo = parseSalesPeriodFromCell(row[cols.colEffectiveTo!]);
+      effectiveTo = pTo ? `${pTo}-31` : '';
+    }
+    if (!periodKey && effectiveFrom) {
+      const mk = extractMonthKey(effectiveFrom);
+      if (mk !== 'UNSPECIFIED') periodKey = mk;
+    }
+    return { periodKey, effectiveFrom, effectiveTo };
+  };
+
+  const periodHistoryEntries: EntityPeriodHistoryEntry[] = [];
+
   // Parse Chains & Departments (`تعريف الادارات والقطاعات`)
   type ChainEntry = {
     chainCode: string;
@@ -857,6 +1205,8 @@ export function validateExcelBuffer(
     const colDept = findColumnHeader(chainsTable.headers, ['الادارة', 'الإدارة', 'Department', 'القناة']);
     const colSector = findColumnHeader(chainsTable.headers, ['القطاع', 'اسم القطاع', 'Sector']);
     const colSup = findColumnHeader(chainsTable.headers, ['اسم المشرف', 'المشرف', 'مدير المنطقة', 'Supervisor', 'مشرف']);
+    const periodCols = findPeriodEffectiveColumns(chainsTable.headers);
+    const hasPeriodCols = Boolean(periodCols.colPeriod || periodCols.colEffectiveFrom);
 
     const missing: string[] = [];
     if (!colCode) missing.push('كود السلسلة');
@@ -871,12 +1221,15 @@ export function validateExcelBuffer(
       });
     } else if (colCode && colSector) {
       const dupes: string[] = [];
+      const seenChainRowKeys = new Set<string>();
+      const latestOrderByChain = new Map<string, string>();
       for (const row of chainsTable.rows) {
         const code = readCellAsCode(row[colCode]);
         const sector = canonicalizeSectorName(readCellAsText(row[colSector]));
         const chainName = colChain ? readCellAsText(row[colChain]) : code;
         const deptName = colDept ? readCellAsText(row[colDept]) : '';
         const supervisorName = colSup ? readCellAsText(row[colSup]) : '';
+        const { periodKey, effectiveFrom, effectiveTo } = extractPeriodEffectiveRange(row, periodCols);
         if (!code) {
           warnings.push({
             severity: 'warning',
@@ -886,28 +1239,59 @@ export function validateExcelBuffer(
           });
           continue;
         }
-        if (chainMap.has(code)) {
+        const rowUniqKey = `${canonicalCompareCode(code)}::${periodKey}::${effectiveFrom}::${effectiveTo}`;
+        if (hasPeriodCols ? seenChainRowKeys.has(rowUniqKey) : chainMap.has(code)) {
           dupes.push(code);
           continue;
         }
+        seenChainRowKeys.add(rowUniqKey);
+
+        const resolvedDept = deptName || supervisorName || sector;
         const entry: ChainEntry = {
           chainCode: code,
           chainName: chainName || code,
-          departmentName: deptName || supervisorName || sector,
+          departmentName: resolvedDept,
           sectorName: sector,
           supervisorName,
           hasExplicitDept: colDept ? Boolean(deptName.trim()) : true,
         };
-        chainMap.set(code, entry);
-        const trimmedCode = canonicalCompareCode(code);
-        if (trimmedCode && !chainTrimmedMap.has(trimmedCode)) {
-          chainTrimmedMap.set(trimmedCode, entry);
+
+        const isExplicit = Boolean(periodKey || effectiveFrom);
+        periodHistoryEntries.push({
+          entityType: 'chain',
+          entityCode: code,
+          entityName: entry.chainName,
+          periodKey,
+          effectiveFrom,
+          effectiveTo,
+          sectorName: entry.sectorName,
+          departmentName: entry.departmentName,
+          chainCode: code,
+          chainName: entry.chainName,
+          supervisorName: entry.supervisorName,
+          repCode: '',
+          repName: '',
+          monthlyTarget: 0,
+          isExplicitHistory: isExplicit,
+          hasExplicitDept: entry.hasExplicitDept,
+        });
+
+        const orderStamp = effectiveFrom || (periodKey ? `${periodKey}-01` : '');
+        const prevStamp = latestOrderByChain.get(code) ?? '';
+        if (!chainMap.has(code) || (orderStamp && orderStamp >= prevStamp)) {
+          if (orderStamp) latestOrderByChain.set(code, orderStamp);
+          const existingIdx = chainsList.findIndex((c) => c.chainCode === code);
+          if (existingIdx >= 0) {
+            chainsList[existingIdx] = entry;
+          } else {
+            chainsList.push(entry);
+          }
+          chainMap.set(code, entry);
+          const trimmedCode = canonicalCompareCode(code);
+          if (trimmedCode) chainTrimmedMap.set(trimmedCode, entry);
+          const normName = normalizeArabic(entry.chainName);
+          if (normName) chainByNameMap.set(normName, entry);
         }
-        const normName = normalizeArabic(entry.chainName);
-        if (normName && !chainByNameMap.has(normName)) {
-          chainByNameMap.set(normName, entry);
-        }
-        chainsList.push(entry);
       }
       if (dupes.length > 0) {
         warnings.push({
@@ -922,35 +1306,7 @@ export function validateExcelBuffer(
   }
 
   // Parse Branches & Targets (`تعريف الفروع و الاهداف`)
-  const branchMap = new Map<
-    string,
-    {
-      branchCode: string;
-      branchName: string;
-      sectorName: string;
-      branchTarget: number;
-      chainCode: string;
-      chainName: string;
-      repCode: string;
-      repName: string;
-      supervisorName: string;
-    }
-  >();
-  const branchTrimmedMap = new Map<
-    string,
-    {
-      branchCode: string;
-      branchName: string;
-      sectorName: string;
-      branchTarget: number;
-      chainCode: string;
-      chainName: string;
-      repCode: string;
-      repName: string;
-      supervisorName: string;
-    }
-  >();
-  const branchesList: Array<{
+  type ParsedBranchDef = {
     branchCode: string;
     branchName: string;
     sectorName: string;
@@ -960,7 +1316,12 @@ export function validateExcelBuffer(
     repCode: string;
     repName: string;
     supervisorName: string;
-  }> = [];
+    periodKey: string;
+  };
+  const branchMap = new Map<string, ParsedBranchDef>();
+  const branchTrimmedMap = new Map<string, ParsedBranchDef>();
+  const branchBySectorMap = new Map<string, ParsedBranchDef>();
+  const branchesList: ParsedBranchDef[] = [];
   const branchesTable = sheetTables.get('تعريف الفروع و الاهداف');
   if (branchesTable) {
     const colCode = findColumnHeader(branchesTable.headers, ['كود الفرع', 'Branch Code', 'Sold-to Party', 'Sold-To']);
@@ -973,6 +1334,7 @@ export function validateExcelBuffer(
     const colRep = findColumnHeader(branchesTable.headers, ['كود المندوب', 'Rep Code']);
     const colRepName = findColumnHeader(branchesTable.headers, ['اسم المندوب', 'Rep Name']);
     const colSup = findColumnHeader(branchesTable.headers, ['اسم المشرف', 'المشرف', 'مدير المنطقة', 'Supervisor']);
+    const periodCols = findPeriodEffectiveColumns(branchesTable.headers);
 
     const missing: string[] = [];
     if (!colCode) missing.push('كود الفرع');
@@ -987,31 +1349,48 @@ export function validateExcelBuffer(
       });
     } else if (colCode && colName) {
       const dupes: string[] = [];
+      const seenBranchRowKeys = new Set<string>();
+      const latestOrderByBranch = new Map<string, string>();
+      const sheetChainPeriodIdx = createPeriodHistoryIndex(periodHistoryEntries.filter((e) => e.entityType === 'chain'));
       for (const row of branchesTable.rows) {
         const code = readCellAsCode(row[colCode]);
         const name = readCellAsText(row[colName]);
         if (!code) continue;
-        if (branchMap.has(code)) {
+        const sector = colSector ? canonicalizeSectorName(readCellAsText(row[colSector])) || 'التوريد المباشر' : 'التوريد المباشر';
+        const { periodKey, effectiveFrom, effectiveTo } = extractPeriodEffectiveRange(row, periodCols);
+        const canonCode = canonicalCompareCode(code);
+        const rowUniqKey = `${canonCode}::${sector}::${periodKey}::${effectiveFrom}::${effectiveTo}`;
+        if (seenBranchRowKeys.has(rowUniqKey)) {
           dupes.push(code);
           continue;
         }
+        seenBranchRowKeys.add(rowUniqKey);
+
         const target = colTarget ? (readCellAsNumber(row[colTarget]) ?? 0) : 0;
-        const sector = colSector ? canonicalizeSectorName(readCellAsText(row[colSector])) || 'التوريد المباشر' : 'التوريد المباشر';
         const rawChainCell = colChain ? readCellAsCode(row[colChain]) : '';
         const rawChainCode = /^[-–—]+$/.test(rawChainCell) || rawChainCell === 'غير محدد' ? '' : rawChainCell;
         const rawChainName = colChainName ? readCellAsText(row[colChainName]) : '';
-        const chainDef =
+        const periodChainDef = sheetChainPeriodIdx.resolve(
+          'chain',
+          rawChainCode || (!rawChainCode ? code : ''),
+          rawChainName,
+          periodKey,
+          effectiveFrom,
+          sector
+        );
+        const flatChainDef =
           (rawChainCode ? chainMap.get(rawChainCode) : undefined) ??
           (rawChainCode ? chainTrimmedMap.get(canonicalCompareCode(rawChainCode)) : undefined) ??
           (rawChainCode ? chainByNameMap.get(normalizeArabic(rawChainCode)) : undefined) ??
           (rawChainName ? chainByNameMap.get(normalizeArabic(rawChainName)) : undefined) ??
-          (!rawChainCode ? (chainMap.get(code) ?? chainTrimmedMap.get(canonicalCompareCode(code))) : undefined);
-        const resolvedChainCode = chainDef?.chainCode || rawChainCode || '';
-        const resolvedChainName = rawChainName || (!colChainName ? chainDef?.chainName || '' : '');
+          (!rawChainCode ? (chainMap.get(code) ?? chainTrimmedMap.get(canonCode)) : undefined);
+        const resolvedChainCode = periodChainDef?.chainCode || flatChainDef?.chainCode || rawChainCode || '';
+        const resolvedChainName = rawChainName || (!colChainName ? (periodChainDef?.chainName || flatChainDef?.chainName || '') : '');
         // Supervisor MUST come strictly from `تعريف الفروع و الاهداف` (`اسم المشرف`) — never inferred from chain or rep
         const resolvedSupervisor = colSup ? readCellAsText(row[colSup]) : '';
+        const rowPeriodStorageKey = periodKey || effectiveFrom || '';
 
-        const entry = {
+        const entry: ParsedBranchDef = {
           branchCode: code,
           branchName: name || code,
           sectorName: sector,
@@ -1021,13 +1400,50 @@ export function validateExcelBuffer(
           repCode: colRep ? readCellAsCode(row[colRep]) : '',
           repName: colRepName ? readCellAsText(row[colRepName]) : '',
           supervisorName: resolvedSupervisor,
+          periodKey: rowPeriodStorageKey,
         };
-        branchMap.set(code, entry);
-        const trimmedBranchCode = canonicalCompareCode(code);
-        if (trimmedBranchCode && !branchTrimmedMap.has(trimmedBranchCode)) {
-          branchTrimmedMap.set(trimmedBranchCode, entry);
+
+        periodHistoryEntries.push({
+          entityType: 'branch',
+          entityCode: code,
+          entityName: entry.branchName,
+          periodKey,
+          effectiveFrom,
+          effectiveTo,
+          sectorName: entry.sectorName,
+          departmentName: periodChainDef?.departmentName || flatChainDef?.departmentName || '',
+          chainCode: entry.chainCode,
+          chainName: entry.chainName,
+          supervisorName: entry.supervisorName,
+          repCode: entry.repCode,
+          repName: entry.repName,
+          monthlyTarget: entry.branchTarget,
+          isExplicitHistory: Boolean(periodKey || effectiveFrom),
+        });
+
+        const existingIdx = branchesList.findIndex(
+          (b) =>
+            canonicalCompareCode(b.branchCode) === canonCode &&
+            canonicalizeSectorName(b.sectorName) === sector &&
+            (b.periodKey || '') === rowPeriodStorageKey
+        );
+        if (existingIdx >= 0) {
+          branchesList[existingIdx] = entry;
+        } else {
+          branchesList.push(entry);
         }
-        branchesList.push(entry);
+
+        if (canonCode) {
+          branchBySectorMap.set(`${sector}::${canonCode}`, entry);
+        }
+
+        const orderStamp = effectiveFrom || (periodKey ? `${periodKey}-01` : '');
+        const prevStamp = latestOrderByBranch.get(code) ?? '';
+        if (!branchMap.has(code) || (orderStamp && orderStamp >= prevStamp)) {
+          if (orderStamp) latestOrderByBranch.set(code, orderStamp);
+          branchMap.set(code, entry);
+          if (canonCode) branchTrimmedMap.set(canonCode, entry);
+        }
       }
       if (dupes.length > 0) {
         warnings.push({
@@ -1052,6 +1468,8 @@ export function validateExcelBuffer(
     const colSector = findColumnHeader(repsTable.headers, ['القطاع', 'Sector']);
     const colSup = findColumnHeader(repsTable.headers, ['اسم المشرف', 'المشرف', 'مدير المنطقة', 'Supervisor', 'مشرف']);
     const colTarget = findColumnHeader(repsTable.headers, ['إجمالى الهدف', 'اجمالي الهدف', 'هدف المندوب', 'الهدف', 'المستهدف', 'Target']);
+    const periodCols = findPeriodEffectiveColumns(repsTable.headers);
+    const hasPeriodCols = Boolean(periodCols.colPeriod || periodCols.colEffectiveFrom);
 
     const missing: string[] = [];
     if (!colCode) missing.push('كود المندوب');
@@ -1066,14 +1484,20 @@ export function validateExcelBuffer(
       });
     } else if (colCode && colName) {
       const dupes: string[] = [];
+      const seenRepRowKeys = new Set<string>();
+      const latestOrderByRep = new Map<string, string>();
       for (const row of repsTable.rows) {
         const code = readCellAsCode(row[colCode]);
         const name = readCellAsText(row[colName]);
         if (!code) continue;
-        if (repMap.has(code)) {
+        const { periodKey, effectiveFrom, effectiveTo } = extractPeriodEffectiveRange(row, periodCols);
+        const rowUniqKey = `${canonicalCompareCode(code)}::${periodKey}::${effectiveFrom}::${effectiveTo}`;
+        if (hasPeriodCols ? seenRepRowKeys.has(rowUniqKey) : repMap.has(code)) {
           dupes.push(code);
           continue;
         }
+        seenRepRowKeys.add(rowUniqKey);
+
         const entry = {
           repCode: code,
           repName: name || code,
@@ -1081,12 +1505,39 @@ export function validateExcelBuffer(
           supervisorName: colSup ? readCellAsText(row[colSup]) : '',
           monthlyTarget: colTarget ? (readCellAsNumber(row[colTarget]) ?? 0) : 0,
         };
-        repMap.set(code, entry);
-        const trimmedRepCode = canonicalCompareCode(code);
-        if (trimmedRepCode && !repTrimmedMap.has(trimmedRepCode)) {
-          repTrimmedMap.set(trimmedRepCode, entry);
+
+        periodHistoryEntries.push({
+          entityType: 'rep',
+          entityCode: code,
+          entityName: entry.repName,
+          periodKey,
+          effectiveFrom,
+          effectiveTo,
+          sectorName: entry.sectorName,
+          departmentName: '',
+          chainCode: '',
+          chainName: '',
+          supervisorName: entry.supervisorName,
+          repCode: code,
+          repName: entry.repName,
+          monthlyTarget: entry.monthlyTarget,
+          isExplicitHistory: Boolean(periodKey || effectiveFrom),
+        });
+
+        const orderStamp = effectiveFrom || (periodKey ? `${periodKey}-01` : '');
+        const prevStamp = latestOrderByRep.get(code) ?? '';
+        if (!repMap.has(code) || (orderStamp && orderStamp >= prevStamp)) {
+          if (orderStamp) latestOrderByRep.set(code, orderStamp);
+          const existingIdx = repsList.findIndex((r) => r.repCode === code);
+          if (existingIdx >= 0) {
+            repsList[existingIdx] = entry;
+          } else {
+            repsList.push(entry);
+          }
+          repMap.set(code, entry);
+          const trimmedRepCode = canonicalCompareCode(code);
+          if (trimmedRepCode) repTrimmedMap.set(trimmedRepCode, entry);
         }
-        repsList.push(entry);
       }
       if (dupes.length > 0) {
         warnings.push({
@@ -1100,6 +1551,125 @@ export function validateExcelBuffer(
     }
   }
 
+  // Parse Optional Transfer History Sheet (`سجل نقل القطاعات` / `تحويلات القطاعات` / `تاريخ القطاعات`)
+  const transferSheetNames = wb.SheetNames.filter((sName) => {
+    const norm = normalizeArabic(sName);
+    return (
+      norm.includes('نقل القطاع') ||
+      norm.includes('تحويلات القطاع') ||
+      norm.includes('تحويل القطاع') ||
+      norm.includes('تاريخ القطاع') ||
+      norm.includes('سجل التحويلات') ||
+      norm.includes('سجل الانتقال') ||
+      norm.includes('تغيير القطاع') ||
+      norm.includes('تغييرات القطاع') ||
+      norm.includes('sector transfer') ||
+      norm.includes('sector history')
+    );
+  });
+  for (const tSheetName of transferSheetNames) {
+    const ws = wb.Sheets[tSheetName];
+    if (!ws) continue;
+    const tTable = extractSheetTable(ws, [
+      'نوع الكيان',
+      'الكيان',
+      'الكود',
+      'كود العميل',
+      'كود السلسلة',
+      'كود الفرع',
+      'كود المندوب',
+      'القطاع',
+      'تاريخ السريان',
+      'الفترة',
+      'الشهر',
+    ]);
+    sheetsSummary.push({
+      sheetName: tSheetName,
+      found: true,
+      rowCount: tTable.rows.length,
+      detectedColumns: tTable.headers,
+      missingColumns: [],
+    });
+    if (tTable.rows.length === 0) continue;
+
+    const colEntityType = findColumnHeader(tTable.headers, ['نوع الكيان', 'الكيان', 'النوع', 'Entity Type', 'Type']);
+    const colCode = findColumnHeader(tTable.headers, [
+      'كود الكيان',
+      'الكود',
+      'كود العميل',
+      'كود السلسلة',
+      'كود الفرع',
+      'كود المندوب',
+      'Payer',
+      'Sold-to Party',
+      'Code',
+    ]);
+    const colName = findColumnHeader(tTable.headers, [
+      'اسم الكيان',
+      'الاسم',
+      'اسم السلسلة',
+      'اسم الفرع',
+      'اسم المندوب',
+      'Name',
+    ]);
+    const colSector = findColumnHeader(tTable.headers, ['القطاع الفعلي', 'القطاع الجديد', 'القطاع', 'Sector']);
+    const colDept = findColumnHeader(tTable.headers, ['الادارة', 'الإدارة', 'Department']);
+    const colSup = findColumnHeader(tTable.headers, ['اسم المشرف', 'المشرف', 'Supervisor']);
+    const colChainCode = findColumnHeader(tTable.headers, ['كود السلسلة', 'كود الادارة', 'Chain Code']);
+    const colChainName = findColumnHeader(tTable.headers, ['اسم السلسلة', 'السلسلة', 'Chain Name']);
+    const colRepCode = findColumnHeader(tTable.headers, ['كود المندوب', 'Rep Code']);
+    const colRepName = findColumnHeader(tTable.headers, ['اسم المندوب', 'Rep Name']);
+    const periodCols = findPeriodEffectiveColumns(tTable.headers);
+
+    if (!colCode || !colSector) continue;
+
+    for (const row of tTable.rows) {
+      const code = readCellAsCode(row[colCode]);
+      const sectorName = canonicalizeSectorName(readCellAsText(row[colSector]));
+      if (!code || !sectorName) continue;
+
+      const rawType = colEntityType ? normalizeArabic(readCellAsText(row[colEntityType])) : '';
+      let entityType: 'chain' | 'branch' | 'rep' = 'chain';
+      if (rawType.includes('فرع') || rawType.includes('branch') || rawType.includes('sold')) {
+        entityType = 'branch';
+      } else if (rawType.includes('مندوب') || rawType.includes('rep')) {
+        entityType = 'rep';
+      } else if (colEntityType === null && colCode) {
+        const hdr = normalizeArabic(colCode);
+        if (hdr.includes('فرع')) entityType = 'branch';
+        else if (hdr.includes('مندوب')) entityType = 'rep';
+      }
+
+      const name = (colName ? readCellAsText(row[colName]) : '') || code;
+      const { periodKey, effectiveFrom, effectiveTo } = extractPeriodEffectiveRange(row, periodCols);
+      const deptName = colDept ? readCellAsText(row[colDept]) : '';
+      const supName = colSup ? readCellAsText(row[colSup]) : '';
+      const chainCodeVal = colChainCode ? readCellAsCode(row[colChainCode]) : entityType === 'chain' ? code : '';
+      const chainNameVal = colChainName ? readCellAsText(row[colChainName]) : entityType === 'chain' ? name : '';
+      const repCodeVal = colRepCode ? readCellAsCode(row[colRepCode]) : entityType === 'rep' ? code : '';
+      const repNameVal = colRepName ? readCellAsText(row[colRepName]) : entityType === 'rep' ? name : '';
+
+      periodHistoryEntries.push({
+        entityType,
+        entityCode: code,
+        entityName: name,
+        periodKey,
+        effectiveFrom,
+        effectiveTo,
+        sectorName,
+        departmentName: deptName || supName || sectorName,
+        chainCode: chainCodeVal,
+        chainName: chainNameVal,
+        supervisorName: supName,
+        repCode: repCodeVal,
+        repName: repNameVal,
+        monthlyTarget: 0,
+        isExplicitHistory: true,
+        hasExplicitDept: true,
+      });
+    }
+  }
+
   // Enrich branch repName from parsed repMap ONLY if `اسم المندوب` was blank in `تعريف الفروع و الاهداف` (never override supervisor!)
   for (const b of branchesList) {
     if (b.repCode && !b.repName) {
@@ -1109,6 +1679,29 @@ export function validateExcelBuffer(
       }
     }
   }
+
+  // Build period-aware lookup combining workbook history entries + any prior active DB period history (if available)
+  const combinedHistoryForParse: EntityPeriodHistoryEntry[] = [];
+  if (db) {
+    try {
+      const prevBatch = db
+        .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
+        .get() as { id: number } | undefined;
+      if (prevBatch) {
+        const dbHist = loadEntityPeriodIndex(db, prevBatch.id);
+        for (const e of dbHist.entries) {
+          combinedHistoryForParse.push(e);
+        }
+      }
+    } catch {
+      // ignore optional DB lookup
+    }
+  }
+  for (const e of periodHistoryEntries) {
+    combinedHistoryForParse.push(e);
+  }
+  const workbookPeriodLookup = createPeriodHistoryIndex(combinedHistoryForParse);
+  const workbookOnlyPeriodLookup = createPeriodHistoryIndex(periodHistoryEntries);
 
   // Parse Items (`تعريف الاصناف`)
   interface ParsedItemDef {
@@ -1800,26 +2393,80 @@ export function validateExcelBuffer(
       const itemName = colItemName ? readCellAsText(row[colItemName]) : '';
       const rawRepCode = colRep ? readCellAsCode(row[colRep]) : '';
 
-      // Join 1: Payer (or Customer in Zsales_Price) -> Chain/Department -> Sector
-      // Priority: exact preserved-leading-zero code -> canonical normalized code (leading-zero/case-insensitive) -> normalized chain name (`السلسلة`)
-      const chainMatch =
+      // Join 1: Payer (or Customer in Zsales_Price) -> Period/Effective-Date Chain/Department -> Sector
+      // Priority: explicit period/effective-date entry for (monthKey, billingDate) -> workbook flat/default chain -> prior DB history if carried over
+      const periodChainMatch = workbookOnlyPeriodLookup.resolve('chain', payerCode, payerName, monthKey, billingDate);
+      const flatChainMatch =
         (payerCode ? chainMap.get(payerCode) : undefined) ??
         (payerCode ? chainTrimmedMap.get(canonicalCompareCode(payerCode)) : undefined) ??
         (payerName ? chainByNameMap.get(normalizeArabic(payerName)) : undefined);
-      // Join 2: Sold-to Party -> Branch (VF05N only; Zsales_Price has no Sold-to Party)
-      // Priority: exact preserved-leading-zero code -> canonical normalized code
-      const branchMatch =
+      const chainMatch =
+        periodChainMatch ??
+        flatChainMatch ??
+        workbookPeriodLookup.resolve('chain', payerCode, payerName, monthKey, billingDate);
+
+      // Join 2: Sold-to Party -> Period/Effective-Date & Sector Branch (VF05N only; Zsales_Price has no Sold-to Party)
+      const chainSectorHint = chainMatch?.sectorName ? canonicalizeSectorName(chainMatch.sectorName) : '';
+      const periodBranchMatch = soldToCode
+        ? workbookOnlyPeriodLookup.resolveByPeriodOnly('branch', soldToCode, soldToName, monthKey, billingDate, chainSectorHint)
+        : undefined;
+      const sectorBranchMatch =
+        soldToCode && chainSectorHint
+          ? branchBySectorMap.get(`${chainSectorHint}::${canonicalCompareCode(soldToCode)}`)
+          : undefined;
+      const flatBranchMatch =
+        sectorBranchMatch ??
         (soldToCode ? branchMap.get(soldToCode) : undefined) ??
         (soldToCode ? branchTrimmedMap.get(canonicalCompareCode(soldToCode)) : undefined);
-      // Join 3: Rep code (Sales Emp. / Sales Employee or branch metadata if defined)
-      const effectiveRepCode = rawRepCode || branchMatch?.repCode || '';
-      const repMatch = effectiveRepCode
+      const branchMatch =
+        periodBranchMatch ??
+        sectorBranchMatch ??
+        (soldToCode ? workbookOnlyPeriodLookup.resolve('branch', soldToCode, soldToName, monthKey, billingDate, chainSectorHint) : undefined) ??
+        flatBranchMatch ??
+        (soldToCode ? workbookPeriodLookup.resolve('branch', soldToCode, soldToName, monthKey, billingDate, chainSectorHint) : undefined);
+
+      // Join 3: Rep code (Sales Emp. / Sales Employee or period-resolved branch metadata)
+      const effectiveRepCode = rawRepCode || (periodBranchMatch?.repCode ?? flatBranchMatch?.repCode ?? (branchMatch && 'repCode' in branchMatch ? branchMatch.repCode : '')) || '';
+      const periodRepMatch = effectiveRepCode
+        ? workbookOnlyPeriodLookup.resolve('rep', effectiveRepCode, '', monthKey, billingDate)
+        : undefined;
+      const flatRepMatch = effectiveRepCode
         ? repMap.get(effectiveRepCode) ?? repTrimmedMap.get(canonicalCompareCode(effectiveRepCode))
         : undefined;
+      const repMatch =
+        periodRepMatch ??
+        flatRepMatch ??
+        (effectiveRepCode ? workbookPeriodLookup.resolve('rep', effectiveRepCode, '', monthKey, billingDate) : undefined);
+
       // Join 4: Item code (Material)
       const itemMatch = itemCode
         ? itemMap.get(itemCode) ?? itemTrimmedMap.get(canonicalCompareCode(itemCode))
         : undefined;
+
+      // Explicit branch transfer override: if branch has an explicit period/effective-date transfer record for this date, prefer its sector/chain when present
+      const explicitBranchTransfer =
+        periodBranchMatch && periodBranchMatch.isExplicitHistory && periodBranchMatch.sectorName
+          ? periodBranchMatch
+          : undefined;
+      const resolvedSector = explicitBranchTransfer
+        ? explicitBranchTransfer.sectorName
+        : chainMatch
+          ? chainMatch.sectorName
+          : null;
+      const resolvedDepartment =
+        (explicitBranchTransfer?.departmentName || chainMatch?.departmentName || null);
+      const resolvedChainName =
+        (explicitBranchTransfer?.chainName || chainMatch?.chainName || null);
+      const resolvedChainCode: string =
+        explicitBranchTransfer?.chainCode ||
+        (chainMatch ? chainMatch.chainCode : '') ||
+        '';
+
+      const repRec = repMatch as { repCode?: string; repName?: string; entityCode?: string; entityName?: string } | undefined;
+      const resolvedRepCodeVal: string | null =
+        (repRec?.repCode || repRec?.entityCode || effectiveRepCode || '').trim() || null;
+      const resolvedRepNameVal: string | null =
+        (repRec?.repName || repRec?.entityName || '').trim() || null;
 
       records.push({
         sourceType,
@@ -1827,7 +2474,7 @@ export function validateExcelBuffer(
         billingType,
         billingDate,
         monthKey,
-        payerCode: payerCode || chainMatch?.chainCode || '',
+        payerCode: payerCode || resolvedChainCode || '',
         payerName,
         soldToCode,
         soldToName,
@@ -1838,13 +2485,13 @@ export function validateExcelBuffer(
         salesValue: salesNum,
         netSalesValue: netSalesNum,
         taxValue: taxNum,
-        resolvedSector: chainMatch ? chainMatch.sectorName : null,
-        resolvedDepartment: chainMatch ? chainMatch.departmentName : null,
-        resolvedChainName: chainMatch ? chainMatch.chainName : null,
-        resolvedBranchCode: branchMatch ? branchMatch.branchCode : null,
-        resolvedBranchName: branchMatch ? branchMatch.branchName : null,
-        resolvedRepCode: repMatch ? repMatch.repCode : effectiveRepCode || null,
-        resolvedRepName: repMatch ? repMatch.repName : null,
+        resolvedSector,
+        resolvedDepartment,
+        resolvedChainName,
+        resolvedBranchCode: branchMatch ? ('branchCode' in branchMatch ? branchMatch.branchCode : branchMatch.entityCode) : null,
+        resolvedBranchName: branchMatch ? ('branchName' in branchMatch ? branchMatch.branchName : branchMatch.entityName) : null,
+        resolvedRepCode: resolvedRepCodeVal,
+        resolvedRepName: resolvedRepNameVal,
         resolvedItemName: itemMatch ? itemMatch.itemName : itemName || null,
         isReturn: salesNum < 0 ? 1 : 0,
       });
@@ -2563,15 +3210,24 @@ export function validateExcelBuffer(
       repCode: string;
       repName: string;
       supervisorName: string;
+      periodKey?: string;
     };
     const effBranchesMap = new Map<string, EffBranch>();
+    const effBranchesByCode = new Map<string, EffBranch>();
     const effBranchesTrimmed = new Map<string, EffBranch>();
+    const effBranchesBySectorCode = new Map<string, EffBranch>();
     const addEffBranch = (entry: EffBranch) => {
       const key = normalizeCode(entry.branchCode);
       if (!key) return;
-      effBranchesMap.set(key, entry);
-      const trimmed = canonicalCompareCode(key);
-      if (trimmed) effBranchesTrimmed.set(trimmed, entry);
+      const sec = canonicalizeSectorName(entry.sectorName);
+      const canon = canonicalCompareCode(key);
+      const pKey = String(entry.periodKey || '').trim();
+      effBranchesMap.set(`${canon}::${sec}::${pKey}`, entry);
+      if (sec && canon) {
+        effBranchesBySectorCode.set(`${sec}::${canon}`, entry);
+      }
+      effBranchesByCode.set(key, entry);
+      if (canon) effBranchesTrimmed.set(canon, entry);
     };
 
     type EffRep = {
@@ -2641,7 +3297,8 @@ export function validateExcelBuffer(
 
           const prevBranches = db
             .prepare(
-              `SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name
+              `SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name,
+                      COALESCE(period_key, '') AS period_key
                FROM branches WHERE batch_id = ?`
             )
             .all(prevBatch.id) as Array<{
@@ -2654,6 +3311,7 @@ export function validateExcelBuffer(
             rep_code: string | null;
             rep_name: string;
             supervisor_name: string;
+            period_key: string;
           }>;
           for (const b of prevBranches) {
             addEffBranch({
@@ -2666,6 +3324,7 @@ export function validateExcelBuffer(
               repCode: normalizeCode(b.rep_code || ''),
               repName: b.rep_name || '',
               supervisorName: b.supervisor_name || '',
+              periodKey: b.period_key || '',
             });
           }
 
@@ -2834,11 +3493,16 @@ export function validateExcelBuffer(
         (code ? effChainsByName.get(normalizeArabic(code)) : undefined)
       );
     };
-    const lookupBranch = (soldToCode: string): EffBranch | undefined => {
+    const lookupBranch = (soldToCode: string, sectorHint?: string): EffBranch | undefined => {
       const code = normalizeCode(soldToCode);
       if (!code) return undefined;
       const canon = canonicalCompareCode(code);
-      return effBranchesMap.get(code) ?? (canon ? effBranchesTrimmed.get(canon) : undefined);
+      const sec = sectorHint ? canonicalizeSectorName(sectorHint) : '';
+      if (sec && canon) {
+        const secMatch = effBranchesBySectorCode.get(`${sec}::${canon}`);
+        if (secMatch) return secMatch;
+      }
+      return effBranchesByCode.get(code) ?? (canon ? effBranchesTrimmed.get(canon) : undefined);
     };
     const lookupRep = (repCode: string): EffRep | undefined => {
       const code = normalizeCode(repCode);
@@ -2992,14 +3656,55 @@ export function validateExcelBuffer(
     // Track sold item codes so master catalog scan avoids duplicate sales-row notifications
     const soldFlaggedItemKeys = new Set<string>();
 
-    // Single-pass scan across all VF05N & Zsales_Price sales records
+    // Single-pass scan across all VF05N & Zsales_Price sales records (respecting each record's period/effective-date sector)
     for (const r of allSalesRows) {
       const isVf = r.sourceType === 'VF05N';
-      const chainDef = lookupChain(r.payerCode, r.payerName);
-      const branchDef = isVf ? lookupBranch(r.soldToCode) : undefined;
+      const periodChain = workbookPeriodLookup.resolve('chain', r.payerCode, r.payerName, r.monthKey, r.billingDate);
+      const flatChain = lookupChain(r.payerCode, r.payerName);
+      const chainDef: ChainEntry | undefined = periodChain
+        ? {
+            chainCode: periodChain.chainCode || periodChain.entityCode,
+            chainName: periodChain.chainName || periodChain.entityName,
+            departmentName: periodChain.departmentName,
+            sectorName: periodChain.sectorName,
+            supervisorName: periodChain.supervisorName,
+            hasExplicitDept: periodChain.hasExplicitDept ?? Boolean(periodChain.departmentName.trim()),
+          }
+        : flatChain;
+
+      const rowSecHint = r.resolvedSector || chainDef?.sectorName || '';
+      const periodBranch = isVf
+        ? workbookPeriodLookup.resolve('branch', r.soldToCode, r.soldToName, r.monthKey, r.billingDate, rowSecHint)
+        : undefined;
+      const flatBranch = isVf ? lookupBranch(r.soldToCode, rowSecHint) : undefined;
+      const branchDef: EffBranch | undefined = periodBranch
+        ? {
+            branchCode: periodBranch.entityCode,
+            branchName: periodBranch.entityName,
+            sectorName: periodBranch.sectorName,
+            branchTarget: periodBranch.monthlyTarget,
+            chainCode: periodBranch.chainCode,
+            chainName: periodBranch.chainName,
+            repCode: periodBranch.repCode,
+            repName: periodBranch.repName,
+            supervisorName: periodBranch.supervisorName,
+          }
+        : flatBranch;
+
       const effectiveRepCode = normalizeCode(r.repCode || branchDef?.repCode || '');
-      const repDef = lookupRep(effectiveRepCode);
-      const resolvedSec = chainDef ? canonicalizeSectorName(chainDef.sectorName) : canonicalizeSectorName(r.resolvedSector || '');
+      const periodRep = workbookPeriodLookup.resolve('rep', effectiveRepCode, '', r.monthKey, r.billingDate);
+      const flatRep = lookupRep(effectiveRepCode);
+      const repDef: EffRep | undefined = periodRep
+        ? {
+            repCode: periodRep.repCode || periodRep.entityCode,
+            repName: periodRep.repName || periodRep.entityName,
+            sectorName: periodRep.sectorName,
+            supervisorName: periodRep.supervisorName,
+            monthlyTarget: periodRep.monthlyTarget,
+          }
+        : flatRep;
+
+      const resolvedSec = canonicalizeSectorName(r.resolvedSector || chainDef?.sectorName || '');
       if (resolvedSec) seenSectorsWithSales.add(resolvedSec);
 
       // Level 1: Sector
@@ -3809,6 +4514,7 @@ export function validateExcelBuffer(
       reps: repsList,
       items: itemsList,
       categoryTargets: dedupedCategoryTargetsList,
+      entityPeriodHistory: periodHistoryEntries,
       hasCategoryTargetsSheet: categoryTargetSheets.length > 0,
       hasGlobalCategoryTargetsSheet,
       categoryTargetSectors,
@@ -3890,7 +4596,8 @@ export function commitValidatedImport(
 
       const prevBranches = db
         .prepare(
-          `SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name
+          `SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name,
+                  COALESCE(period_key, '') AS period_key
            FROM branches WHERE batch_id = ?`
         )
         .all(prevBatch.id) as Array<{
@@ -3903,20 +4610,25 @@ export function commitValidatedImport(
         rep_code: string | null;
         rep_name: string;
         supervisor_name: string;
+        period_key: string;
       }>;
       for (const b of prevBranches) {
         const key = normalizeCode(b.branch_code);
         if (!key) continue;
-        mergedBranchesMap.set(key, {
+        const sec = canonicalizeSectorName(b.sector_name);
+        const pKey = String(b.period_key || '').trim();
+        const compositeKey = `${canonicalCompareCode(key)}::${sec}::${pKey}`;
+        mergedBranchesMap.set(compositeKey, {
           branchCode: key,
           branchName: b.branch_name,
-          sectorName: canonicalizeSectorName(b.sector_name),
+          sectorName: sec,
           branchTarget: b.branch_target,
           chainCode: normalizeCode(b.chain_code || ''),
           chainName: b.chain_name || '',
           repCode: normalizeCode(b.rep_code || ''),
           repName: b.rep_name || '',
           supervisorName: b.supervisor_name || '',
+          periodKey: pKey,
         });
       }
 
@@ -4018,7 +4730,10 @@ export function commitValidatedImport(
     for (const b of staged.branches) {
       const key = normalizeCode(b.branchCode);
       if (!key) continue;
-      mergedBranchesMap.set(key, { ...b, branchCode: key });
+      const sec = canonicalizeSectorName(b.sectorName);
+      const pKey = String(b.periodKey || '').trim();
+      const compositeKey = `${canonicalCompareCode(key)}::${sec}::${pKey}`;
+      mergedBranchesMap.set(compositeKey, { ...b, branchCode: key, sectorName: sec, periodKey: pKey });
     }
     for (const r of staged.reps) {
       const key = normalizeCode(r.repCode);
@@ -4059,10 +4774,16 @@ export function commitValidatedImport(
       const normName = normalizeArabic(c.chainName);
       if (normName && !chainByNameLookup.has(normName)) chainByNameLookup.set(normName, c);
     }
+    const branchExactLookup = new Map<string, StagedImportPayload['branches'][number]>();
     const branchTrimmedLookup = new Map<string, StagedImportPayload['branches'][number]>();
+    const branchBySectorLookup = new Map<string, StagedImportPayload['branches'][number]>();
     for (const b of mergedBranches) {
+      branchExactLookup.set(b.branchCode, b);
       const trimmed = canonicalCompareCode(b.branchCode);
       if (trimmed && !branchTrimmedLookup.has(trimmed)) branchTrimmedLookup.set(trimmed, b);
+      if (trimmed && b.sectorName) {
+        branchBySectorLookup.set(`${canonicalizeSectorName(b.sectorName)}::${trimmed}`, b);
+      }
     }
     const repTrimmedLookup = new Map<string, StagedImportPayload['reps'][number]>();
     for (const rp of mergedReps) {
@@ -4082,100 +4803,437 @@ export function commitValidatedImport(
     const prevPeriodSet = new Set<string>();
     const retainedSales: ParsedSalesRow[] = [];
 
+    // Collect retained period history entries from previous active batch (synthesizing snapshots for legacy batches if needed)
+    let prevPeriodHistoryEntries: EntityPeriodHistoryEntry[] = [];
     if (prevBatch) {
-      const prevSalesRows = db
-        .prepare(
-          `SELECT source_type, doc_number, billing_date, payer_code, payer_name,
-                  sold_to_code, sold_to_name, item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
-                  resolved_sector, resolved_department, resolved_chain_name,
-                  resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
-                  is_return
-           FROM sales_records WHERE batch_id = ?`
-        )
+      prevPeriodHistoryEntries = loadEntityPeriodIndex(db, prevBatch.id).entries;
+    }
+
+    const prevSalesRows = prevBatch
+      ? (db
+          .prepare(
+            `SELECT source_type, doc_number, billing_date, payer_code, payer_name,
+                    sold_to_code, sold_to_name, item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
+                    resolved_sector, resolved_department, resolved_chain_name,
+                    resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
+                    is_return
+             FROM sales_records WHERE batch_id = ?`
+          )
+          .all(prevBatch.id) as Array<{
+          source_type: 'VF05N' | 'ZSALES';
+          doc_number: string | null;
+          billing_date: string | null;
+          payer_code: string | null;
+          payer_name: string | null;
+          sold_to_code: string | null;
+          sold_to_name: string | null;
+          item_code: string | null;
+          item_name: string | null;
+          rep_code: string | null;
+          quantity: number;
+          sales_value: number;
+          net_sales_value: number;
+          tax_value: number;
+          resolved_sector: string | null;
+          resolved_department: string | null;
+          resolved_chain_name: string | null;
+          resolved_branch_code: string | null;
+          resolved_branch_name: string | null;
+          resolved_rep_code: string | null;
+          resolved_rep_name: string | null;
+          resolved_item_name: string | null;
+          is_return: number;
+        }>)
+      : [];
+
+    for (const r of prevSalesRows) {
+      const bDate = (r.billing_date || '').trim();
+      const monthKey = extractMonthKey(bDate);
+      prevPeriodSet.add(monthKey);
+    }
+
+    if (prevBatch && prevPeriodHistoryEntries.length === 0) {
+      // Legacy batch migration: synthesize period-bound snapshots for all previous periods from prevBatch master definitions
+      const legacyPrevChainDept = new Map<string, string>();
+      const prevChainsRows = db
+        .prepare(`SELECT chain_code, chain_name, department_name, sector_name, supervisor_name FROM departments_chains WHERE batch_id = ?`)
         .all(prevBatch.id) as Array<{
-        source_type: 'VF05N' | 'ZSALES';
-        doc_number: string | null;
-        billing_date: string | null;
-        payer_code: string | null;
-        payer_name: string | null;
-        sold_to_code: string | null;
-        sold_to_name: string | null;
-        item_code: string | null;
-        item_name: string | null;
-        rep_code: string | null;
-        quantity: number;
-        sales_value: number;
-        net_sales_value: number;
-        tax_value: number;
-        resolved_sector: string | null;
-        resolved_department: string | null;
-        resolved_chain_name: string | null;
-        resolved_branch_code: string | null;
-        resolved_branch_name: string | null;
-        resolved_rep_code: string | null;
-        resolved_rep_name: string | null;
-        resolved_item_name: string | null;
-        is_return: number;
+        chain_code: string;
+        chain_name: string;
+        department_name: string;
+        sector_name: string;
+        supervisor_name: string;
       }>;
-
-      for (const r of prevSalesRows) {
-        const bDate = (r.billing_date || '').trim();
-        const monthKey = extractMonthKey(bDate);
-        prevPeriodSet.add(monthKey);
-        if (incomingPeriodSet.has(monthKey)) {
-          // Replaced by the newly uploaded data for this period
-          continue;
+      const prevBranchesRows = db
+        .prepare(`SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name FROM branches WHERE batch_id = ?`)
+        .all(prevBatch.id) as Array<{
+        branch_code: string;
+        branch_name: string;
+        sector_name: string;
+        branch_target: number;
+        chain_code: string | null;
+        chain_name: string;
+        rep_code: string | null;
+        rep_name: string;
+        supervisor_name: string;
+      }>;
+      const prevRepsRows = db
+        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+        .all(prevBatch.id) as Array<{
+        rep_code: string;
+        rep_name: string;
+        sector_name: string | null;
+        supervisor_name: string | null;
+        monthly_target: number;
+      }>;
+      for (const c of prevChainsRows) {
+        const cc = canonicalCompareCode(c.chain_code);
+        if (cc) legacyPrevChainDept.set(cc, c.department_name || '');
+      }
+      const targetPeriods = Array.from(prevPeriodSet).filter((p) => p && p !== 'UNSPECIFIED');
+      const snapshotPeriods = targetPeriods.length > 0 ? targetPeriods : [''];
+      for (const p of snapshotPeriods) {
+        const effFrom = p ? `${p}-01` : '';
+        const effTo = p ? `${p}-31` : '';
+        for (const c of prevChainsRows) {
+          prevPeriodHistoryEntries.push({
+            entityType: 'chain',
+            entityCode: normalizeCode(c.chain_code),
+            entityName: c.chain_name,
+            periodKey: p,
+            effectiveFrom: effFrom,
+            effectiveTo: effTo,
+            sectorName: canonicalizeSectorName(c.sector_name),
+            departmentName: c.department_name || '',
+            chainCode: normalizeCode(c.chain_code),
+            chainName: c.chain_name,
+            supervisorName: c.supervisor_name || '',
+            repCode: '',
+            repName: '',
+            monthlyTarget: 0,
+            isExplicitHistory: Boolean(p),
+          });
         }
+        for (const b of prevBranchesRows) {
+          prevPeriodHistoryEntries.push({
+            entityType: 'branch',
+            entityCode: normalizeCode(b.branch_code),
+            entityName: b.branch_name,
+            periodKey: p,
+            effectiveFrom: effFrom,
+            effectiveTo: effTo,
+            sectorName: canonicalizeSectorName(b.sector_name),
+            departmentName: legacyPrevChainDept.get(canonicalCompareCode(b.chain_code || '')) || '',
+            chainCode: normalizeCode(b.chain_code || ''),
+            chainName: b.chain_name || '',
+            supervisorName: b.supervisor_name || '',
+            repCode: normalizeCode(b.rep_code || ''),
+            repName: b.rep_name || '',
+            monthlyTarget: Number(b.branch_target || 0),
+            isExplicitHistory: Boolean(p),
+          });
+        }
+        for (const rp of prevRepsRows) {
+          prevPeriodHistoryEntries.push({
+            entityType: 'rep',
+            entityCode: normalizeCode(rp.rep_code),
+            entityName: rp.rep_name,
+            periodKey: p,
+            effectiveFrom: effFrom,
+            effectiveTo: effTo,
+            sectorName: rp.sector_name ? canonicalizeSectorName(rp.sector_name) : '',
+            departmentName: '',
+            chainCode: '',
+            chainName: '',
+            supervisorName: rp.supervisor_name || '',
+            repCode: normalizeCode(rp.rep_code),
+            repName: rp.rep_name,
+            monthlyTarget: Number(rp.monthly_target || 0),
+            isExplicitHistory: Boolean(p),
+          });
+        }
+      }
+    }
 
-        const pCode = normalizeCode(r.payer_code || '');
-        const pName = r.payer_name || '';
-        const sCode = normalizeCode(r.sold_to_code || '');
-        const rCode = normalizeCode(r.rep_code || '');
-        const iCode = normalizeCode(r.item_code || '');
+    // Track which entities are freshly updated in staged flat master data so old flat defaults don't linger twice
+    const stagedChainFlatKeys = new Set(staged.chains.map((c) => canonicalCompareCode(c.chainCode)).filter(Boolean));
+    const stagedBranchFlatKeys = new Set(staged.branches.map((b) => canonicalCompareCode(b.branchCode)).filter(Boolean));
+    const stagedRepFlatKeys = new Set(staged.reps.map((r) => canonicalCompareCode(r.repCode)).filter(Boolean));
 
-        const chainMatch =
-          (pCode ? mergedChainsMap.get(pCode) : undefined) ??
-          (pCode ? chainTrimmedLookup.get(canonicalCompareCode(pCode)) : undefined) ??
-          (pName ? chainByNameLookup.get(normalizeArabic(pName)) : undefined);
-        const branchMatch =
-          (sCode ? mergedBranchesMap.get(sCode) : undefined) ??
-          (sCode ? branchTrimmedLookup.get(canonicalCompareCode(sCode)) : undefined);
-        const effectiveRepCode = rCode || branchMatch?.repCode || '';
-        const repMatch = effectiveRepCode
-          ? mergedRepsMap.get(effectiveRepCode) ?? repTrimmedLookup.get(canonicalCompareCode(effectiveRepCode))
+    const retainedHistoryEntries = prevPeriodHistoryEntries.filter((e) => {
+      if (e.periodKey && incomingPeriodSet.has(e.periodKey)) return false;
+      if (!e.periodKey && !e.effectiveFrom) {
+        const cc = canonicalCompareCode(e.entityCode);
+        if (e.entityType === 'chain' && stagedChainFlatKeys.has(cc)) return false;
+        if (e.entityType === 'branch' && stagedBranchFlatKeys.has(cc)) return false;
+        if (e.entityType === 'rep' && stagedRepFlatKeys.has(cc)) return false;
+      }
+      return true;
+    });
+
+    const retainedHistoryLookup = createPeriodHistoryIndex(retainedHistoryEntries);
+
+    for (const r of prevSalesRows) {
+      const bDate = (r.billing_date || '').trim();
+      const monthKey = extractMonthKey(bDate);
+      if (incomingPeriodSet.has(monthKey)) {
+        // Replaced by the newly uploaded data for this period
+        continue;
+      }
+
+      const pCode = normalizeCode(r.payer_code || '');
+      const pName = r.payer_name || '';
+      const sCode = normalizeCode(r.sold_to_code || '');
+      const rCode = normalizeCode(r.rep_code || '');
+      const iCode = normalizeCode(r.item_code || '');
+
+      const histChainMatch = retainedHistoryLookup.resolve('chain', pCode, pName, monthKey, bDate);
+      const flatChainMatch =
+        (pCode ? mergedChainsMap.get(pCode) : undefined) ??
+        (pCode ? chainTrimmedLookup.get(canonicalCompareCode(pCode)) : undefined) ??
+        (pName ? chainByNameLookup.get(normalizeArabic(pName)) : undefined);
+
+      const retainedSecHint =
+        histChainMatch?.sectorName ||
+        (r.resolved_sector ? canonicalizeSectorName(r.resolved_sector) : '') ||
+        flatChainMatch?.sectorName ||
+        '';
+      const histBranchMatch = sCode
+        ? retainedHistoryLookup.resolve('branch', sCode, r.sold_to_name || '', monthKey, bDate, retainedSecHint)
+        : undefined;
+      const flatBranchMatch =
+        (sCode && retainedSecHint ? branchBySectorLookup.get(`${retainedSecHint}::${canonicalCompareCode(sCode)}`) : undefined) ??
+        (sCode ? branchExactLookup.get(sCode) : undefined) ??
+        (sCode ? branchTrimmedLookup.get(canonicalCompareCode(sCode)) : undefined);
+
+      const effectiveRepCode = rCode || histBranchMatch?.repCode || r.resolved_rep_code || flatBranchMatch?.repCode || '';
+      const histRepMatch = effectiveRepCode
+        ? retainedHistoryLookup.resolve('rep', effectiveRepCode, '', monthKey, bDate)
+        : undefined;
+      const flatRepMatch = effectiveRepCode
+        ? mergedRepsMap.get(effectiveRepCode) ?? repTrimmedLookup.get(canonicalCompareCode(effectiveRepCode))
+        : undefined;
+
+      const itemMatch = iCode
+        ? mergedItemsMap.get(iCode) ?? itemTrimmedLookup.get(canonicalCompareCode(iCode))
+        : undefined;
+
+      const explicitHistBranch =
+        histBranchMatch && histBranchMatch.isExplicitHistory && histBranchMatch.sectorName
+          ? histBranchMatch
           : undefined;
-        const itemMatch = iCode
-          ? mergedItemsMap.get(iCode) ?? itemTrimmedLookup.get(canonicalCompareCode(iCode))
-          : undefined;
 
-        retainedSales.push({
-          sourceType: r.source_type,
-          docNumber: r.doc_number || '',
-          billingDate: bDate,
-          monthKey,
-          payerCode: pCode || chainMatch?.chainCode || '',
-          payerName: pName,
-          soldToCode: sCode,
-          soldToName: r.sold_to_name || '',
-          itemCode: iCode,
-          itemName: r.item_name || itemMatch?.itemName || '',
-          repCode: effectiveRepCode,
-          quantity: r.quantity,
-          salesValue: r.sales_value,
-          netSalesValue: r.net_sales_value ?? 0,
-          taxValue: r.tax_value,
-          resolvedSector: chainMatch ? chainMatch.sectorName : r.resolved_sector,
-          resolvedDepartment: chainMatch ? chainMatch.departmentName : r.resolved_department,
-          resolvedChainName: chainMatch ? chainMatch.chainName : r.resolved_chain_name,
-          resolvedBranchCode: branchMatch ? branchMatch.branchCode : r.resolved_branch_code,
-          resolvedBranchName: branchMatch ? branchMatch.branchName : r.resolved_branch_name,
-          resolvedRepCode: repMatch ? repMatch.repCode : effectiveRepCode || r.resolved_rep_code,
-          resolvedRepName: repMatch ? repMatch.repName : r.resolved_rep_name,
-          resolvedItemName: itemMatch ? itemMatch.itemName : r.item_name || r.resolved_item_name,
-          isReturn: r.is_return,
+      // CRITICAL: Never overwrite a prior period's already-resolved historical sector with newer batch's master sector!
+      // Only enrich from flat merged maps if historical sector/branch/rep was previously unlinked (null/empty).
+      const preservedSector = r.resolved_sector ? canonicalizeSectorName(r.resolved_sector) : '';
+      const resolvedSector =
+        explicitHistBranch?.sectorName ||
+        histChainMatch?.sectorName ||
+        preservedSector ||
+        flatChainMatch?.sectorName ||
+        null;
+      const resolvedDepartment =
+        explicitHistBranch?.departmentName ||
+        histChainMatch?.departmentName ||
+        r.resolved_department ||
+        flatChainMatch?.departmentName ||
+        null;
+      const resolvedChainName =
+        explicitHistBranch?.chainName ||
+        histChainMatch?.chainName ||
+        r.resolved_chain_name ||
+        flatChainMatch?.chainName ||
+        null;
+
+      const resolvedBranchCode =
+        histBranchMatch?.entityCode ||
+        r.resolved_branch_code ||
+        flatBranchMatch?.branchCode ||
+        null;
+      const resolvedBranchName =
+        histBranchMatch?.entityName ||
+        r.resolved_branch_name ||
+        flatBranchMatch?.branchName ||
+        null;
+
+      const resolvedRepCodeVal =
+        histRepMatch?.repCode ||
+        histRepMatch?.entityCode ||
+        r.resolved_rep_code ||
+        effectiveRepCode ||
+        flatRepMatch?.repCode ||
+        null;
+      const resolvedRepNameVal =
+        histRepMatch?.repName ||
+        histRepMatch?.entityName ||
+        r.resolved_rep_name ||
+        flatRepMatch?.repName ||
+        null;
+
+      retainedSales.push({
+        sourceType: r.source_type,
+        docNumber: r.doc_number || '',
+        billingDate: bDate,
+        monthKey,
+        payerCode: pCode || flatChainMatch?.chainCode || '',
+        payerName: pName,
+        soldToCode: sCode,
+        soldToName: r.sold_to_name || '',
+        itemCode: iCode,
+        itemName: r.item_name || itemMatch?.itemName || '',
+        repCode: effectiveRepCode,
+        quantity: r.quantity,
+        salesValue: r.sales_value,
+        netSalesValue: r.net_sales_value ?? 0,
+        taxValue: r.tax_value,
+        resolvedSector,
+        resolvedDepartment,
+        resolvedChainName,
+        resolvedBranchCode,
+        resolvedBranchName,
+        resolvedRepCode: resolvedRepCodeVal,
+        resolvedRepName: resolvedRepNameVal,
+        resolvedItemName: itemMatch ? itemMatch.itemName : r.item_name || r.resolved_item_name,
+        isReturn: r.is_return,
+      });
+    }
+
+    // Build complete entity_period_sectors list for the new batch (retained history + staged history + per-period snapshots)
+    const mergedHistoryEntries: EntityPeriodHistoryEntry[] = [...retainedHistoryEntries, ...staged.entityPeriodHistory];
+    const stagedHistoryIdx = createPeriodHistoryIndex(staged.entityPeriodHistory);
+    const hasPeriodSpecificEntry = (
+      list: EntityPeriodHistoryEntry[],
+      type: 'chain' | 'branch' | 'rep',
+      code: string,
+      period: string,
+      sectorName?: string
+    ): boolean => {
+      const canon = canonicalCompareCode(code);
+      if (!canon) return false;
+      const targetSec = sectorName ? canonicalizeSectorName(sectorName) : '';
+      const midDate = `${period}-15`;
+      return list.some((e) => {
+        if (e.entityType !== type || canonicalCompareCode(e.entityCode) !== canon) return false;
+        if (targetSec && canonicalizeSectorName(e.sectorName) !== targetSec) return false;
+        if (e.periodKey === period) return true;
+        if (e.effectiveFrom && e.effectiveFrom <= midDate && (!e.effectiveTo || e.effectiveTo >= midDate)) return true;
+        return false;
+      });
+    };
+
+    const incomingRealPeriods = incomingPeriods.filter((p) => p && p !== 'UNSPECIFIED');
+    // Track branches that already have an explicit period/range entry (from `سجل نقل القطاعات`, dated branch rows, or prevBatch)
+    // so synthetic stamping never overwrites explicit historical periods, while undated multi-sector branch rows stamp all their sectors cleanly.
+    const preExistingBranchPeriods = new Set<string>();
+    for (const p of incomingRealPeriods) {
+      const midDate = `${p}-15`;
+      for (const e of mergedHistoryEntries) {
+        if (e.entityType !== 'branch') continue;
+        const cc = canonicalCompareCode(e.entityCode);
+        if (!cc) continue;
+        if (e.periodKey === p || (e.effectiveFrom && e.effectiveFrom <= midDate && (!e.effectiveTo || e.effectiveTo >= midDate))) {
+          preExistingBranchPeriods.add(`${cc}::${p}`);
+        }
+      }
+    }
+
+    const stagedBranchCodesSet = new Set(
+      staged.branches.map((b) => canonicalCompareCode(b.branchCode)).filter(Boolean)
+    );
+    for (const p of incomingRealPeriods) {
+      const midDate = `${p}-15`;
+      const effFrom = `${p}-01`;
+      const effTo = `${p}-31`;
+      for (const c of mergedChains) {
+        if (hasPeriodSpecificEntry(mergedHistoryEntries, 'chain', c.chainCode, p)) continue;
+        const resolved = stagedHistoryIdx.resolve('chain', c.chainCode, c.chainName, p, midDate);
+        mergedHistoryEntries.push({
+          entityType: 'chain',
+          entityCode: c.chainCode,
+          entityName: resolved?.entityName || c.chainName,
+          periodKey: p,
+          effectiveFrom: effFrom,
+          effectiveTo: effTo,
+          sectorName: resolved?.sectorName || c.sectorName,
+          departmentName: resolved?.departmentName || c.departmentName || '',
+          chainCode: c.chainCode,
+          chainName: resolved?.chainName || c.chainName,
+          supervisorName: resolved?.supervisorName || c.supervisorName || '',
+          repCode: '',
+          repName: '',
+          monthlyTarget: 0,
+          isExplicitHistory: true,
+        });
+      }
+      for (const b of mergedBranches) {
+        const bCanon = canonicalCompareCode(b.branchCode);
+        if (b.periodKey && b.periodKey !== p) continue;
+        if (preExistingBranchPeriods.has(`${bCanon}::${p}`)) continue;
+        const inStagedForBranch = stagedBranchCodesSet.has(bCanon);
+        const matchesStagedRow =
+          !inStagedForBranch ||
+          staged.branches.some(
+            (sb) =>
+              canonicalCompareCode(sb.branchCode) === bCanon &&
+              canonicalizeSectorName(sb.sectorName) === canonicalizeSectorName(b.sectorName)
+          );
+        if (!matchesStagedRow) continue;
+        if (hasPeriodSpecificEntry(mergedHistoryEntries, 'branch', b.branchCode, p, b.sectorName)) continue;
+        const resolved = stagedHistoryIdx.resolve('branch', b.branchCode, b.branchName, p, midDate, b.sectorName);
+        const branchChain = b.chainCode
+          ? mergedChainsMap.get(b.chainCode) ?? chainTrimmedLookup.get(canonicalCompareCode(b.chainCode))
+          : undefined;
+        mergedHistoryEntries.push({
+          entityType: 'branch',
+          entityCode: b.branchCode,
+          entityName: resolved?.entityName || b.branchName,
+          periodKey: p,
+          effectiveFrom: effFrom,
+          effectiveTo: effTo,
+          sectorName: resolved?.sectorName || b.sectorName,
+          departmentName: resolved?.departmentName || branchChain?.departmentName || '',
+          chainCode: resolved?.chainCode || b.chainCode || '',
+          chainName: resolved?.chainName || b.chainName || '',
+          supervisorName: resolved?.supervisorName || b.supervisorName || '',
+          repCode: resolved?.repCode || b.repCode || '',
+          repName: resolved?.repName || b.repName || '',
+          monthlyTarget: Number((resolved?.monthlyTarget ?? b.branchTarget) || 0),
+          isExplicitHistory: true,
+        });
+      }
+      for (const rp of mergedReps) {
+        if (hasPeriodSpecificEntry(mergedHistoryEntries, 'rep', rp.repCode, p)) continue;
+        const resolved = stagedHistoryIdx.resolve('rep', rp.repCode, rp.repName, p, midDate);
+        mergedHistoryEntries.push({
+          entityType: 'rep',
+          entityCode: rp.repCode,
+          entityName: resolved?.entityName || rp.repName,
+          periodKey: p,
+          effectiveFrom: effFrom,
+          effectiveTo: effTo,
+          sectorName: resolved?.sectorName || rp.sectorName || '',
+          departmentName: '',
+          chainCode: '',
+          chainName: '',
+          supervisorName: resolved?.supervisorName || rp.supervisorName || '',
+          repCode: rp.repCode,
+          repName: resolved?.repName || rp.repName,
+          monthlyTarget: Number((resolved?.monthlyTarget ?? rp.monthlyTarget) || 0),
+          isExplicitHistory: true,
         });
       }
     }
+
+    // Deduplicate entity_period_sectors entries preserving latest occurrence per (entityType, code, sector, period, range)
+    const dedupedPeriodMap = new Map<string, EntityPeriodHistoryEntry>();
+    for (const h of mergedHistoryEntries) {
+      const cc = canonicalCompareCode(h.entityCode) || normalizeArabic(h.entityName);
+      if (!cc) continue;
+      const hSec = canonicalizeSectorName(h.sectorName || '');
+      const dKey = `${h.entityType}::${cc}::${hSec}::${h.periodKey || ''}::${h.effectiveFrom || ''}::${h.effectiveTo || ''}`;
+      dedupedPeriodMap.set(dKey, h);
+    }
+    const finalPeriodHistoryEntries = Array.from(dedupedPeriodMap.values());
 
     const replacedPeriods = incomingPeriods.filter((p) => prevPeriodSet.has(p)).sort();
     const addedPeriods = incomingPeriods.filter((p) => !prevPeriodSet.has(p)).sort();
@@ -4283,7 +5341,7 @@ export function commitValidatedImport(
     }
 
     const insertBranch = db.prepare(
-      `INSERT INTO branches (batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO branches (batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name, period_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     for (const b of mergedBranches) {
       insertBranch.run(
@@ -4296,7 +5354,8 @@ export function commitValidatedImport(
         b.chainName,
         b.repCode,
         b.repName,
-        b.supervisorName
+        b.supervisorName,
+        b.periodKey || ''
       );
     }
 
@@ -4329,6 +5388,32 @@ export function commitValidatedImport(
     );
     for (const ct of mergedCatTargets) {
       insertCatTarget.run(batchId, ct.sectorName, ct.jobTitle, ct.employeeCode, ct.employeeName, ct.categoryName, ct.targetValue);
+    }
+
+    const insertEntityPeriod = db.prepare(
+      `INSERT INTO entity_period_sectors (
+        batch_id, entity_type, entity_code, entity_name, period_key, effective_from, effective_to,
+        sector_name, department_name, chain_code, chain_name, supervisor_name, rep_code, rep_name, monthly_target
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const h of finalPeriodHistoryEntries) {
+      insertEntityPeriod.run(
+        batchId,
+        h.entityType,
+        h.entityCode,
+        h.entityName,
+        h.periodKey || '',
+        h.effectiveFrom || '',
+        h.effectiveTo || '',
+        h.sectorName,
+        h.departmentName || '',
+        h.chainCode || '',
+        h.chainName || '',
+        h.supervisorName || '',
+        h.repCode || '',
+        h.repName || '',
+        h.monthlyTarget ?? 0
+      );
     }
 
     const insertSale = db.prepare(

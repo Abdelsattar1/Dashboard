@@ -11,11 +11,13 @@ import {
   getDashboardSummary,
   getDepartmentsChainsBreakdown,
   getItemCategoriesAnalytics,
+  getItemsAnalytics,
   getRepsAnalytics,
   getReturnsBonusAnalytics,
   getSalesTransactions,
   getSavedCommissionRules,
   getSavedRepTargetMode,
+  getTimelineSeries,
   saveCommissionRules,
   saveItemCategoryTargets,
   saveRepManualTargets,
@@ -42,6 +44,7 @@ import {
 import { initDatabase } from '../server/db.ts';
 import {
   canonicalCompareCode,
+  canonicalizeSectorName,
   commitValidatedImport,
   excelSerialToIsoDate,
   getActiveSalesPeriods,
@@ -52,6 +55,14 @@ import {
 } from '../server/excel-engine.ts';
 import { executeAutoFix, recordRuntimeError, rollbackAutoFix, runSmartAudit } from '../server/smart-auditor.ts';
 import type { UserProfile } from '../src/types/bi.ts';
+import { buildActiveFilterMeta } from '../src/utils/exporters.ts';
+import {
+  encodeSectorFilter,
+  formatSectorFilterExportTag,
+  formatSectorFilterSummary,
+  normalizeSectorQueryInput,
+  parseSectorFilter,
+} from '../src/utils/sector-filter.ts';
 import { SUPABASE_SCHEMA_SQL } from '../src/utils/supabase-sql.ts';
 
 function buildReferenceTestWorkbook(): Buffer {
@@ -5043,8 +5054,982 @@ function runTests() {
   assert.equal(abdelAfterCustom.eligible, true);
   assert.equal(abdelAfterCustom.commissionAmount, 67.5);
 
-  console.log('All Sales BI Engine tests PASSED (39/39 assertion groups verified).');
+  // =========================================================================
+  // 40. Mid-Year Sector Transfers via Incremental Monthly Uploads (Jan -> Feb)
+  // =========================================================================
+  const trDb = createSeededTestDb();
+
+  // Month 1 (2026-01): Chain 0064000777, Branch 0064000111, Rep 00501 are in Direct Supply (`التوريد المباشر`)
+  const janWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['SEC-1', 'التوريد المباشر'],
+      ['SEC-2', 'التوريد المركزي'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 50000],
+      ['التوريد المركزي', 80000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+      ['0064000777', 'سلسلة العهد', 'إدارة 1', 'التوريد المباشر', 'مشرف أول'],
+      ['0064000888', 'سلسلة ثابتة', 'إدارة 2', 'التوريد المركزي', 'مشرف ثاني'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+      ['التوريد المباشر', '0064000111', 'فرع العهد 1', '64000777', 'سلسلة العهد', '00501', 'مندوب منقول', 'مشرف أول', 40000],
+      ['التوريد المركزي', '0064000222', 'فرع ثابت', '64000888', 'سلسلة ثابتة', '502', 'مندوب ثابت', 'مشرف ثاني', 20000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف الشهري'],
+      ['00501', 'مندوب منقول', 'التوريد المباشر', 'مشرف أول', 40000],
+      ['502', 'مندوب ثابت', 'التوريد المركزي', 'مشرف ثاني', 20000],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'اسم الصنف', 'تصنيف السلاسل', 'تصنيف الجيش', 'تصنيف التجزئة المميزة', 'تصنيف A'],
+      ['ITM-COM', 'صنف تجاري', 'بسكويت', 'بسكويت', 'بسكويت', 'تجارى'],
+      ['ITM-IND', 'صنف صناعي', 'ويفر', 'ويفر', 'ويفر', 'صناعى'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم المستخدم', 'الاسم الكامل', 'البريد الإلكتروني', 'الصلاحية', 'القطاعات'],
+      ['admin', 'مدير النظام', 'admin@company.com', 'مدير', 'الكل'],
+      ['direct.user', 'مدير المباشر', 'direct@company.com', 'مستخدم قطاعي', 'التوريد المباشر'],
+    ]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الوظيفة', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+      ['التوريد المباشر', 'مشرف مبيعات', '11', 'مشرف أول', 'بسكويت', 0],
+      ['التوريد المباشر', 'مشرف مبيعات', '11', 'مشرف أول', 'ويفر', 0],
+    ]),
+    'اهداف الفئات'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+      ['INV-JAN-1', '0064000777', '0064000111', '2026-01-15', '501', 'ITM-COM', 500, 0, 50000, 45000],
+      ['RET-JAN-1', '0064000777', '0064000111', '2026-01-20', '00501', 'ITM-COM', -5, 0, -500, -450],
+      ['BON-JAN-1', '0064000777', '0064000111', '2026-01-21', '00501', 'ITM-COM', 2, 0, 0, 0],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    janWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+      ['ZS-JAN-1', '2026-01-15', '0064000777', 'ITM-COM', '00501', 300, 0, 30000, 27000],
+      ['ZS-JAN-2', '2026-01-16', '0064000777', 'ITM-IND', '501', 200, 0, 20000, 18000],
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const janReport = validateExcelBuffer(XLSX.write(janWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, 'Jan2026.xlsx', [], trDb);
+  assert.equal(janReport.canCommit, true, `Jan transfer workbook should validate cleanly: ${JSON.stringify(janReport.errors)}`);
+  commitValidatedImport(trDb, janReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  // Month 2 (2026-02): Chain 0064000777, Branch 0064000111, Rep 00501 transfer to Central Supply (`التوريد المركزي`) under `مشرف ثاني`
+  const febWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['SEC-1', 'التوريد المباشر'],
+      ['SEC-2', 'التوريد المركزي'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 50000],
+      ['التوريد المركزي', 80000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+      ['0064000777', 'سلسلة العهد', 'إدارة 2', 'التوريد المركزي', 'مشرف ثاني'],
+      ['0064000888', 'سلسلة ثابتة', 'إدارة 2', 'التوريد المركزي', 'مشرف ثاني'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+      ['التوريد المركزي', '0064000111', 'فرع العهد 1', '64000777', 'سلسلة العهد', '00501', 'مندوب منقول', 'مشرف ثاني', 60000],
+      ['التوريد المركزي', '0064000222', 'فرع ثابت', '64000888', 'سلسلة ثابتة', '502', 'مندوب ثابت', 'مشرف ثاني', 20000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف الشهري'],
+      ['00501', 'مندوب منقول', 'التوريد المركزي', 'مشرف ثاني', 60000],
+      ['502', 'مندوب ثابت', 'التوريد المركزي', 'مشرف ثاني', 20000],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'اسم الصنف', 'تصنيف السلاسل', 'تصنيف الجيش', 'تصنيف التجزئة المميزة', 'تصنيف A'],
+      ['ITM-COM', 'صنف تجاري', 'بسكويت', 'بسكويت', 'بسكويت', 'تجارى'],
+      ['ITM-IND', 'صنف صناعي', 'ويفر', 'ويفر', 'ويفر', 'صناعى'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم المستخدم', 'الاسم الكامل', 'البريد الإلكتروني', 'الصلاحية', 'القطاعات'],
+      ['admin', 'مدير النظام', 'admin@company.com', 'مدير', 'الكل'],
+      ['direct.user', 'مدير المباشر', 'direct@company.com', 'مستخدم قطاعي', 'التوريد المباشر'],
+    ]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الوظيفة', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+      ['التوريد المباشر', 'مشرف مبيعات', '11', 'مشرف أول', 'بسكويت', 0],
+      ['التوريد المباشر', 'مشرف مبيعات', '11', 'مشرف أول', 'ويفر', 0],
+      ['التوريد المركزي', 'مشرف مبيعات', '22', 'مشرف ثاني', 'بسكويت', 0],
+      ['التوريد المركزي', 'مشرف مبيعات', '22', 'مشرف ثاني', 'ويفر', 0],
+    ]),
+    'اهداف الفئات'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+      ['INV-FEB-1', '0064000777', '0064000111', '2026-02-10', '00501', 'ITM-COM', 700, 0, 70000, 63000],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    febWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+      ['ZS-FEB-1', '2026-02-10', '0064000777', 'ITM-COM', '00501', 700, 0, 70000, 63000],
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const febReport = validateExcelBuffer(
+    XLSX.write(febWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    'Feb2026.xlsx',
+    getActiveSalesPeriods(trDb),
+    trDb
+  );
+  assert.equal(febReport.canCommit, true, `Feb transfer workbook should validate cleanly: ${JSON.stringify(febReport.errors)}`);
+  commitValidatedImport(trDb, febReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const activePeriodsTr = getActiveSalesPeriods(trDb);
+  assert.deepEqual(activePeriodsTr.sort(), ['2026-01', '2026-02']);
+
+  // Dashboard Summary across full year must preserve Jan under Direct (49,500) & Feb under Central (70,000)
+  const trSummaryAll = getDashboardSummary(trDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  const trDirCard = trSummaryAll.sectors.find((s) => s.sectorName === 'التوريد المباشر')!;
+  const trCenCard = trSummaryAll.sectors.find((s) => s.sectorName === 'التوريد المركزي')!;
+  assert.equal(trDirCard.sales, 49500, 'Jan sales must stay attributed to التوريد المباشر');
+  assert.equal(trCenCard.sales, 70000, 'Feb sales must be attributed to التوريد المركزي');
+
+  // Filtering dashboard strictly to Jan should credit 100% to Direct and 0 to Central
+  const trSummaryJan = getDashboardSummary(trDb, adminUser, {
+    source: 'VF05N',
+    sector: 'ALL',
+    startDate: '2026-01-01',
+    endDate: '2026-01-31',
+  });
+  assert.equal(trSummaryJan.sectors.find((s) => s.sectorName === 'التوريد المباشر')!.sales, 49500);
+  assert.equal(trSummaryJan.sectors.find((s) => s.sectorName === 'التوريد المركزي')!.sales, 0);
+
+  // RBAC: Standard user of Direct Supply must see ONLY Jan's 49,500 and never Feb's 70,000
+  const trDirectRbac = getDashboardSummary(trDb, directUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(trDirectRbac.kpis.privateMarketsSales, 49500);
+  assert.equal(trDirectRbac.sectors.length, 1);
+
+  // Chains Breakdown: Direct filter vs Central filter vs ALL
+  const trChainsDir = getDepartmentsChainsBreakdown(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المباشر' });
+  assert.equal(trChainsDir.length, 1);
+  assert.equal(trChainsDir[0].supervisorName, 'مشرف أول');
+  assert.equal(trChainsDir[0].sales, 49500);
+  assert.equal(trChainsDir[0].commercialSales, 49500);
+
+  const trChainsDirZs = getDepartmentsChainsBreakdown(trDb, adminUser, { source: 'ZSALES', sector: 'التوريد المباشر' });
+  assert.equal(trChainsDirZs.length, 1);
+  assert.equal(trChainsDirZs[0].supervisorName, 'مشرف أول');
+  assert.equal(trChainsDirZs[0].commercialSales, 30000);
+  assert.equal(trChainsDirZs[0].industrialSales, 20000);
+
+  const trChainsCen = getDepartmentsChainsBreakdown(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المركزي' });
+  const movedChainCen = trChainsCen.find((c) => c.chainName === 'سلسلة العهد')!;
+  assert.ok(movedChainCen);
+  assert.equal(movedChainCen.supervisorName, 'مشرف ثاني');
+  assert.equal(movedChainCen.sales, 70000);
+  assert.equal(movedChainCen.commercialSales, 70000);
+
+  const trChainsAll = getDepartmentsChainsBreakdown(trDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(trChainsAll.filter((c) => c.chainName === 'سلسلة العهد').length, 2, 'ALL chains view must keep 1 period-row per sector');
+
+  // Branches Analytics: Direct filter vs Central filter vs ALL (no target double counting + diagnostics parity)
+  const trBranchesDir = getBranchesAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المباشر' });
+  assert.equal(trBranchesDir.branches.length, 1);
+  assert.equal(trBranchesDir.branches[0].sales, 49500);
+  assert.equal(trBranchesDir.branches[0].supervisorName, 'مشرف أول');
+  assert.equal(trBranchesDir.branches[0].target, 0, 'Transferred-out historical branch row must not double-count current target');
+
+  const trBranchesCen = getBranchesAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المركزي' });
+  const movedBrCen = trBranchesCen.branches.find((b) => b.branchCode === '0064000111')!;
+  assert.equal(movedBrCen.sales, 70000);
+  assert.equal(movedBrCen.supervisorName, 'مشرف ثاني');
+  assert.equal(movedBrCen.target, 60000);
+
+  const trBranchesAll = getBranchesAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  const movedBrRowsAll = trBranchesAll.branches.filter((b) => b.branchCode === '0064000111');
+  assert.equal(movedBrRowsAll.length, 2);
+  assert.equal(movedBrRowsAll.reduce((s, r) => s + r.target, 0), 60000);
+  assert.equal(movedBrRowsAll.reduce((s, r) => s + r.sales, 0), 119500);
+
+  // Reps Analytics: Direct filter (non-external + Jan target 40k), Central filter (60k), ALL narrowed Jan, and ALL full year
+  const trRepsDir = getRepsAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المباشر', targetMode: 'auto' });
+  const rep501Dir = trRepsDir.find((r) => r.repCode === '00501')!;
+  assert.ok(rep501Dir);
+  assert.equal(rep501Dir.isExternalSector, false, 'Transferred rep must NOT be treated as external guest in historical sector');
+  assert.equal(rep501Dir.sectorName, 'التوريد المباشر');
+  assert.equal(rep501Dir.supervisorName, 'مشرف أول');
+  assert.equal(rep501Dir.sales, 49500);
+  assert.equal(rep501Dir.target, 40000);
+
+  const trRepsCen = getRepsAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المركزي', targetMode: 'auto' });
+  const rep501Cen = trRepsCen.find((r) => r.repCode === '00501')!;
+  assert.equal(rep501Cen.isExternalSector, false);
+  assert.equal(rep501Cen.sectorName, 'التوريد المركزي');
+  assert.equal(rep501Cen.supervisorName, 'مشرف ثاني');
+  assert.equal(rep501Cen.sales, 70000);
+  assert.equal(rep501Cen.target, 60000);
+
+  const trRepsAllJan = getRepsAnalytics(trDb, adminUser, {
+    source: 'VF05N',
+    sector: 'ALL',
+    startDate: '2026-01-01',
+    endDate: '2026-01-31',
+    targetMode: 'auto',
+  });
+  const rep501JanAll = trRepsAllJan.find((r) => r.repCode === '00501')!;
+  assert.equal(rep501JanAll.sectorName, 'التوريد المباشر');
+  assert.equal(rep501JanAll.supervisorName, 'مشرف أول');
+  assert.equal(rep501JanAll.target, 40000);
+
+  const trRepsAll = getRepsAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'ALL', targetMode: 'auto' });
+  assert.equal(trRepsAll.filter((r) => r.repCode === '00501').length, 1, 'ALL view must stay deduplicated per repCode');
+  assert.equal(
+    trRepsAll.reduce((s, r) => s + r.branchCount, 0),
+    trBranchesAll.diagnostics.totalTargetedAssignedBranches,
+    'Smart Auditor BRANCH_REP_COUNT_DIFF parity must remain exact'
+  );
+
+  // Transactions exportAll parity per sector
+  const trTxDir = getSalesTransactions(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المباشر', exportAll: true });
+  assert.equal(trTxDir.rows.length, 3);
+  assert.ok(trTxDir.rows.every((r) => r.billingDate.startsWith('2026-01')));
+  const trTxCen = getSalesTransactions(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المركزي', exportAll: true });
+  assert.equal(trTxCen.rows.length, 1);
+  assert.equal(trTxCen.rows[0].docNumber, 'INV-FEB-1');
+
+  // Item Categories Analytics: supervisor rows in both sectors reflect exact historical sales
+  const trCatDir = getItemCategoriesAnalytics(trDb, adminUser, {
+    source: 'VF05N',
+    sector: 'التوريد المباشر',
+    jobTitle: 'مشرف مبيعات',
+  });
+  const sup1CatSales = trCatDir.rows
+    .filter((r) => r.employeeName === 'مشرف أول')
+    .reduce((s, r) => s + r.sales, 0);
+  assert.equal(Number(sup1CatSales.toFixed(2)), 49500);
+
+  // Returns & Bonus Analytics
+  const trRbDir = getReturnsBonusAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'التوريد المباشر' });
+  assert.equal(trRbDir.rows.length, 2, 'Jan return and bonus must both stay attributed to Direct Supply');
+  assert.ok(trRbDir.rows.every((r) => r.supervisorName === 'مشرف أول'));
+
+  // Commissions Analytics
+  const trComm = getCommissionsAnalytics(trDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  const trSup1Comm = trComm.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'مشرف أول')!;
+  const trSup2Comm = trComm.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'مشرف ثاني')!;
+  assert.ok(trSup1Comm);
+  assert.equal(trSup1Comm.sectorName, 'التوريد المباشر');
+  assert.equal(trSup1Comm.sales, 49500);
+  assert.equal(trSup2Comm.sectorName, 'التوريد المركزي');
+  assert.equal(trSup2Comm.sales, 70000);
+
+  // Competitions Analytics
+  const trComp = createCompetition(trDb, { id: 1 }, {
+    name: 'مسابقة النقل القطاعي',
+    items: [
+      { itemCode: 'ITM-COM', itemName: 'صنف تجاري', equivalentFactor: 1 },
+      { itemCode: 'ITM-IND', itemName: 'صنف صناعي', equivalentFactor: 1 },
+    ],
+  });
+  const trCompDir = getCompetitionAnalytics(trDb, adminUser, trComp.id, {
+    sector: 'التوريد المباشر',
+  });
+  const compSup1 = trCompDir.participants.find((r) => r.roleKind === 'supervisor' && r.employeeName === 'مشرف أول')!;
+  assert.ok(compSup1);
+  assert.equal(compSup1.commercialSoldQty, 300);
+  assert.equal(compSup1.industrialSoldQty, 200);
+  assert.equal(compSup1.soldStandardQty, 500);
+
+  // =========================================================================
+  // 41. Single Full-Year Workbook with Period Columns & `سجل نقل القطاعات` Sheet
+  // =========================================================================
+  const fyDb = createSeededTestDb();
+
+  const fyWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['SEC-1', 'التوريد المباشر'],
+      ['SEC-2', 'التوريد المركزي'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 50000],
+      ['التوريد المركزي', 60000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع', 'اسم المشرف', 'تاريخ السريان'],
+      ['0064000900', 'سلسلة التحول', 'إدارة يناير', 'التوريد المباشر', 'مشرف يناير', '2026-01-01'],
+      ['0064000900', 'سلسلة التحول', 'إدارة مارس', 'التوريد المركزي', 'مشرف مارس', '2026-03-01'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+      ['التوريد المركزي', '0064000910', 'فرع التحول', '0064000900', 'سلسلة التحول', '900', 'مندوب التحول', 'مشرف مارس', 60000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف الشهري'],
+      ['900', 'مندوب التحول', 'التوريد المركزي', 'مشرف مارس', 60000],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  // Optional transfer history sheet covering Jan-Feb effective range before March move
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['نوع الكيان', 'كود الكيان', 'اسم الكيان', 'القطاع', 'اسم المشرف', 'من تاريخ', 'إلى تاريخ'],
+      ['فرع', '0064000910', 'فرع التحول', 'التوريد المباشر', 'مشرف يناير', '2026-01-01', '2026-02-28'],
+      ['مندوب', '900', 'مندوب التحول', 'التوريد المباشر', 'مشرف يناير', '2026-01-01', '2026-02-28'],
+    ]),
+    'سجل نقل القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'اسم الصنف', 'تصنيف السلاسل', 'تصنيف الجيش', 'تصنيف التجزئة المميزة', 'تصنيف A'],
+      ['ITM-900', 'صنف سنوي', 'بسكويت', 'بسكويت', 'بسكويت', 'تجارى'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم المستخدم', 'الاسم الكامل', 'البريد الإلكتروني', 'الصلاحية', 'القطاعات'],
+      ['admin', 'مدير النظام', 'admin@company.com', 'مدير', 'الكل'],
+      ['direct.user', 'مدير المباشر', 'direct@company.com', 'مستخدم قطاعي', 'التوريد المباشر'],
+    ]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الوظيفة', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+      ['التوريد المباشر', 'مشرف مبيعات', '91', 'مشرف يناير', 'بسكويت', 0],
+      ['التوريد المركزي', 'مشرف مبيعات', '92', 'مشرف مارس', 'بسكويت', 0],
+    ]),
+    'اهداف الفئات'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+      ['FY-JAN', '0064000900', '0064000910', '2026-01-15', '900', 'ITM-900', 300, 0, 30000, 27000],
+      ['FY-FEB', '0064000900', '0064000910', '2026-02-15', '900', 'ITM-900', 200, 0, 20000, 18000],
+      ['FY-MAR', '0064000900', '0064000910', '2026-03-15', '900', 'ITM-900', 600, 0, 60000, 54000],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    fyWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+      ['FY-ZS-1', '2026-01-15', '0064000900', 'ITM-900', '900', 300, 0, 30000, 27000],
+      ['FY-ZS-2', '2026-02-15', '0064000900', 'ITM-900', '900', 200, 0, 20000, 18000],
+      ['FY-ZS-3', '2026-03-15', '0064000900', 'ITM-900', '900', 600, 0, 60000, 54000],
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const fyReport = validateExcelBuffer(XLSX.write(fyWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer, 'FullYearTransfers.xlsx', [], fyDb);
+  assert.equal(fyReport.canCommit, true, `Full-year workbook with transfer history sheet should validate cleanly: ${JSON.stringify(fyReport.errors)}`);
+  commitValidatedImport(fyDb, fyReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const fySummary = getDashboardSummary(fyDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(fySummary.sectors.find((s) => s.sectorName === 'التوريد المباشر')!.sales, 50000, 'Jan + Feb must resolve to التوريد المباشر');
+  assert.equal(fySummary.sectors.find((s) => s.sectorName === 'التوريد المركزي')!.sales, 60000, 'Mar must resolve to التوريد المركزي');
+
+  const fyAudit = runSmartAudit(fyDb, adminUser);
+  assert.equal(fyAudit.summaryCounts.total, 0, `Smart Audit should pass cleanly on transferred entities (${fyAudit.aiSummary})`);
+
+  // =========================================================================
+  // 42. Multi-Sector & Multi-Period Branch Definitions in Pre-Upload Check
+  //     (No false DUPLICATE_BRANCH_CODE when Sector or Period differs;
+  //      genuine warning only when full composite key matches)
+  // =========================================================================
+  const multiSecBranchDb = createSeededTestDb();
+  const multiSecCodes = ['64000621', '64000646', '64000773', '64000806', '64001071'];
+  const buildMultiSecBranchWb = (opts: { includePeriodCol: boolean; addTrueDuplicate?: boolean }) => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['SEC-1', 'التوريد المباشر'],
+        ['SEC-2', 'التوريد المركزي'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 100000],
+        ['التوريد المركزي', 150000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+        ['00770001', 'سلسلة مباشر', 'إدارة مباشر', 'التوريد المباشر', 'مشرف مباشر'],
+        ['00770002', 'سلسلة مركزي', 'إدارة مركزي', 'التوريد المركزي', 'مشرف مركزي'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+
+    const branchHeader = opts.includePeriodCol
+      ? ['القطاع', 'الفترة', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع']
+      : ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'];
+
+    const branchRowsAoA: (string | number)[][] = [branchHeader];
+    multiSecCodes.forEach((code, idx) => {
+      if (opts.includePeriodCol) {
+        branchRowsAoA.push(['التوريد المباشر', '2026-01', code, `فرع منقول ${idx + 1}`, '00770001', 'سلسلة مباشر', '801', 'مندوب مباشر', 'مشرف مباشر', 10000]);
+        // Same branch code & SAME sector in a DIFFERENT period (`2026-02`), plus cross-sector transfer in `2026-03`
+        if (idx === 0) {
+          branchRowsAoA.push(['التوريد المباشر', '2026-02', code, `فرع منقول ${idx + 1}`, '00770001', 'سلسلة مباشر', '801', 'مندوب مباشر', 'مشرف مباشر', 12000]);
+        }
+        branchRowsAoA.push(['التوريد المركزي', '2026-03', `00${code}`, `فرع منقول ${idx + 1}`, '00770002', 'سلسلة مركزي', '802', 'مندوب مركزي', 'مشرف مركزي', 20000]);
+      } else {
+        branchRowsAoA.push(['التوريد المباشر', code, `فرع متعدد ${idx + 1}`, '00770001', 'سلسلة مباشر', '801', 'مندوب مباشر', 'مشرف مباشر', 10000]);
+        branchRowsAoA.push(['التوريد المركزي', `00${code}`, `فرع متعدد ${idx + 1}`, '00770002', 'سلسلة مركزي', '802', 'مندوب مركزي', 'مشرف مركزي', 20000]);
+      }
+    });
+    if (opts.addTrueDuplicate) {
+      if (opts.includePeriodCol) {
+        branchRowsAoA.push(['التوريد المباشر', '2026-01', '0064000621', 'فرع منقول 1 مكرر', '00770001', 'سلسلة مباشر', '801', 'مندوب مباشر', 'مشرف مباشر', 5000]);
+      } else {
+        branchRowsAoA.push(['التوريد المباشر', '0064000621', 'فرع متعدد 1 مكرر', '00770001', 'سلسلة مباشر', '801', 'مندوب مباشر', 'مشرف مباشر', 5000]);
+      }
+    }
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(branchRowsAoA), 'تعريف الفروع و الاهداف');
+
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف الشهري'],
+        ['801', 'مندوب مباشر', 'التوريد المباشر', 'مشرف مباشر', 50000],
+        ['802', 'مندوب مركزي', 'التوريد المركزي', 'مشرف مركزي', 100000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'اسم الصنف', 'تصنيف السلاسل', 'تصنيف الجيش', 'تصنيف التجزئة المميزة', 'تصنيف A'],
+        ['ITM-MS1', 'صنف متعدد القطاعات', 'بسكويت', 'بسكويت', 'بسكويت', 'تجارى'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم المستخدم', 'الاسم الكامل', 'البريد الإلكتروني', 'الصلاحية', 'القطاعات'],
+        ['admin', 'مدير النظام', 'admin@company.com', 'مدير', 'الكل'],
+      ]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الوظيفة', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مشرف مبيعات', '71', 'مشرف مباشر', 'بسكويت', 0],
+        ['التوريد المركزي', 'مشرف مبيعات', '72', 'مشرف مركزي', 'بسكويت', 0],
+      ]),
+      'اهداف الفئات'
+    );
+
+    const vfRows: (string | number)[][] = [
+      ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+    ];
+    const zsRows: (string | number)[][] = [
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+    ];
+    multiSecCodes.forEach((code, idx) => {
+      vfRows.push([`MS-VF-DIR-${idx}`, '00770001', code, '2026-01-15', '801', 'ITM-MS1', 100, 0, 10000, 9000]);
+      vfRows.push([`MS-VF-CEN-${idx}`, '00770002', code, '2026-03-15', '802', 'ITM-MS1', 200, 0, 20000, 18000]);
+      zsRows.push([`MS-ZS-DIR-${idx}`, '2026-01-15', '00770001', 'ITM-MS1', '801', 100, 0, 10000, 9000]);
+      zsRows.push([`MS-ZS-CEN-${idx}`, '2026-03-15', '00770002', 'ITM-MS1', '802', 200, 0, 20000, 18000]);
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(vfRows), 'VF05N (2)');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(zsRows), 'Zsales_Price (2)');
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  // 42a. Same 5 branch codes across 2 different sectors (NO period column) -> NO DUPLICATE_BRANCH_CODE warning!
+  const msNoPeriodReport = validateExcelBuffer(
+    buildMultiSecBranchWb({ includePeriodCol: false }),
+    'MultiSectorBranches_NoPeriod.xlsx',
+    [],
+    multiSecBranchDb
+  );
+  assert.equal(msNoPeriodReport.canCommit, true);
+  assert.equal(
+    msNoPeriodReport.warnings.some((w) => w.code === 'DUPLICATE_BRANCH_CODE'),
+    false,
+    `Multi-sector branch rows must NOT trigger DUPLICATE_BRANCH_CODE warning: ${JSON.stringify(msNoPeriodReport.warnings)}`
+  );
+  const msBatch = commitValidatedImport(multiSecBranchDb, msNoPeriodReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+  const msDbRows = multiSecBranchDb
+    .prepare(`SELECT branch_code, sector_name FROM branches WHERE batch_id = ?`)
+    .all(msBatch.id) as Array<{ branch_code: string; sector_name: string }>;
+  assert.equal(msDbRows.length, 10, 'All 5 branches x 2 sectors (10 rows) must be stored in branches without overwrite');
+
+  const msDash = getDashboardSummary(multiSecBranchDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(msDash.sectors.find((s) => s.sectorName === 'التوريد المباشر')!.sales, 50000);
+  assert.equal(msDash.sectors.find((s) => s.sectorName === 'التوريد المركزي')!.sales, 100000);
+
+  const msBranchesAll = getBranchesAnalytics(multiSecBranchDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.equal(msBranchesAll.branches.length, 10, 'Branches analytics must display all 10 (branch, sector) rows');
+  const br621Rows = msBranchesAll.branches.filter((b) => canonicalCompareCode(b.branchCode) === '64000621');
+  assert.equal(br621Rows.length, 2);
+  assert.equal(br621Rows.find((b) => b.sectorName === 'التوريد المباشر')!.assignedRepCode, '801');
+  assert.equal(br621Rows.find((b) => b.sectorName === 'التوريد المباشر')!.sales, 10000);
+  assert.equal(br621Rows.find((b) => b.sectorName === 'التوريد المركزي')!.assignedRepCode, '802');
+  assert.equal(br621Rows.find((b) => b.sectorName === 'التوريد المركزي')!.sales, 20000);
+
+  const msRepsAll = getRepsAnalytics(multiSecBranchDb, adminUser, { source: 'VF05N', sector: 'ALL', targetMode: 'auto' });
+  assert.equal(
+    msRepsAll.reduce((s, r) => s + r.branchCount, 0),
+    msBranchesAll.diagnostics.totalTargetedAssignedBranches,
+    'Multi-sector branches must maintain exact BRANCH_REP_COUNT_DIFF === 0 parity'
+  );
+  const msAudit = runSmartAudit(multiSecBranchDb, adminUser);
+  assert.equal(
+    msAudit.findings.some((f) => f.code === 'DUP_BRANCH_ROWS' || f.code === 'BRANCH_REP_COUNT_DIFF'),
+    false,
+    `Smart Audit must not flag DUP_BRANCH_ROWS or BRANCH_REP_COUNT_DIFF on multi-sector branches: ${JSON.stringify(msAudit.findings)}`
+  );
+
+  // 42b. With `الفترة` column (same branch + same sector in 2026-01 & 2026-02, plus Central in 2026-03) -> NO warning, time-aware attribution!
+  const msPeriodDb = createSeededTestDb();
+  const msWithPeriodReport = validateExcelBuffer(
+    buildMultiSecBranchWb({ includePeriodCol: true }),
+    'MultiSectorBranches_WithPeriod.xlsx',
+    [],
+    msPeriodDb
+  );
+  assert.equal(msWithPeriodReport.canCommit, true);
+  assert.equal(
+    msWithPeriodReport.warnings.some((w) => w.code === 'DUPLICATE_BRANCH_CODE'),
+    false,
+    `Different periods in same/other sector must NOT trigger DUPLICATE_BRANCH_CODE warning: ${JSON.stringify(msWithPeriodReport.warnings)}`
+  );
+  const msPeriodBatch = commitValidatedImport(msPeriodDb, msWithPeriodReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+  const msPeriodRows = msPeriodDb
+    .prepare(`SELECT branch_code, sector_name, period_key FROM branches WHERE batch_id = ?`)
+    .all(msPeriodBatch.id) as Array<{ branch_code: string; sector_name: string; period_key: string }>;
+  assert.equal(msPeriodRows.length, 11, 'All 11 composite (branch, sector, period_key) rows must be persisted');
+  const msPeriodAudit = runSmartAudit(msPeriodDb, adminUser);
+  assert.equal(
+    msPeriodAudit.findings.some((f) => f.code === 'DUP_BRANCH_ROWS' || f.code === 'BRANCH_REP_COUNT_DIFF'),
+    false,
+    `Smart Audit must pass cleanly when branches span multiple periods & sectors: ${JSON.stringify(msPeriodAudit.findings)}`
+  );
+
+  // 42c. True duplicate on FULL composite key (`64000621` + SAME sector + SAME period) -> MUST still warn!
+  const msTrueDupNoPeriod = validateExcelBuffer(
+    buildMultiSecBranchWb({ includePeriodCol: false, addTrueDuplicate: true }),
+    'MultiSectorBranches_TrueDup.xlsx',
+    []
+  );
+  assert.equal(
+    msTrueDupNoPeriod.warnings.some((w) => w.code === 'DUPLICATE_BRANCH_CODE'),
+    true,
+    'Exact duplicate on full composite key (branchCode + sectorName + periodKey) must still trigger DUPLICATE_BRANCH_CODE warning'
+  );
+  const msTrueDupWithPeriod = validateExcelBuffer(
+    buildMultiSecBranchWb({ includePeriodCol: true, addTrueDuplicate: true }),
+    'MultiSectorBranches_TrueDupPeriod.xlsx',
+    []
+  );
+  assert.equal(
+    msTrueDupWithPeriod.warnings.some((w) => w.code === 'DUPLICATE_BRANCH_CODE'),
+    true,
+    'Exact duplicate on full composite key including period must still trigger DUPLICATE_BRANCH_CODE warning'
+  );
+
+  // =========================================================================
+  // 43. Multi-Select Sectors: utilities, exports, RBAC, mid-year transfers & all engines
+  // =========================================================================
+  const parsedEmpty = parseSectorFilter(undefined);
+  assert.equal(parsedEmpty.mode, 'ALL');
+  const parsedUnlinked = parseSectorFilter('UNLINKED');
+  assert.equal(parsedUnlinked.mode, 'UNLINKED');
+  const parsedMulti = parseSectorFilter([' التوريد المباشر ', 'توب ريتيل', 'التوريد المباشر'], canonicalizeSectorName);
+  assert.equal(parsedMulti.mode, 'MULTI');
+  assert.deepEqual(parsedMulti.sectors, ['التوريد المباشر', 'التوب ريتيل']);
+  assert.equal(encodeSectorFilter(['توب ريتيل', 'الجيش'], canonicalizeSectorName), 'التوب ريتيل,الجيش');
+  assert.equal(
+    normalizeSectorQueryInput(['التوريد المباشر', 'التوب ريتيل']),
+    'التوريد المباشر,التوب ريتيل'
+  );
+  assert.equal(formatSectorFilterSummary('التوريد المباشر,التوب ريتيل'), 'التوريد المباشر + التوب ريتيل');
+  assert.equal(
+    formatSectorFilterSummary('التوريد المباشر,التوريد المركزي,التوب ريتيل', { maxInline: 2 }),
+    '3 قطاعات: التوريد المباشر، التوريد المركزي (+1)'
+  );
+  assert.equal(formatSectorFilterExportTag('التوريد المباشر,التوب ريتيل'), 'التوريد المباشر_التوب ريتيل');
+
+  const multiExportMeta = buildActiveFilterMeta({
+    source: 'VF05N',
+    sector: 'التوريد المباشر,التوب ريتيل',
+    startDate: '2026-01-01',
+    endDate: '2026-03-31',
+  });
+  assert.equal(
+    multiExportMeta.summary.some((s) => s.includes('التوريد المباشر + التوب ريتيل')),
+    true,
+    'Export filter meta must list all selected sectors'
+  );
+  assert.equal(
+    multiExportMeta.fileTags.includes('التوريد المباشر_التوب ريتيل'),
+    true,
+    'Export filename tag must reflect selected sectors'
+  );
+
+  // Build self-contained 4-sector workbook including mid-year sector transfer & returns/bonus & competition
+  const msAnalyticsDb = createSeededTestDb();
+  const buildAllFourSectorsWb = (): Buffer => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الموظف', 'الاسم', 'كود المجموعه', 'اسم المجموعه', 'النوع', 'كود القطاع', 'القطاع'],
+        ['41', 'يوسف عصام', '91', 'مجموعة مباشر', 'مدير قطاع', 'S1', 'التوريد المباشر'],
+        ['42', 'كريم فوزي', '92', 'مجموعة مركزي', 'مدير قطاع', 'S2', 'التوريد المركزي'],
+        ['43', 'طارق نبيل', '93', 'مجموعة ريتيل', 'مدير قطاع', 'S3', 'التوب ريتيل'],
+        ['44', 'عمر شريف', '94', 'مجموعة جيش', 'مدير قطاع', 'S4', 'الجيش'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف الشهري'],
+        ['التوريد المباشر', 20000],
+        ['التوريد المركزي', 30000],
+        ['التوب ريتيل', 40000],
+        ['الجيش', 15000],
+      ]),
+      'الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الادارة', 'اسم الادارة', 'المشرف', 'كود القطاع', 'القطاع', 'السنة', 'الهدف'],
+        ['00880001', 'ادارة مباشر 1', 'مشرف مباشر', 'S1', 'التوريد المباشر', 2026, 20000],
+        ['00880002', 'ادارة مركزي 1', 'مشرف مركزي', 'S2', 'التوريد المركزي', 2026, 30000],
+        ['00880003', 'ادارة ريتيل 1', 'مشرف ريتيل', 'S3', 'التوب ريتيل', 2026, 40000],
+        ['00880004', 'ادارة جيش 1', 'مشرف جيش', 'S4', 'الجيش', 2026, 15000],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'المشرف', 'الهدف الشهري'],
+        ['901', 'مندوب مباشر', 'التوريد المباشر', 'مشرف مباشر', 20000],
+        ['902', 'مندوب مركزي', 'التوريد المركزي', 'مشرف مركزي', 30000],
+        ['903', 'مندوب ريتيل', 'التوب ريتيل', 'مشرف ريتيل', 40000],
+        ['904', 'مندوب جيش', 'الجيش', 'مشرف جيش', 15000],
+      ]),
+      'تعريف المناديب'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'الادارة', 'القطاع', 'المشرف', 'كود المندوب', 'اسم المندوب', 'الهدف', 'الفترة'],
+        // Branch 77001 starts in Direct (2026-01), moves to Central (2026-02)
+        ['77001', 'فرع انتقال 1', 'ادارة مباشر 1', 'التوريد المباشر', 'مشرف مباشر', '901', 'مندوب مباشر', 10000, '2026-01'],
+        ['77001', 'فرع انتقال 1', 'ادارة مركزي 1', 'التوريد المركزي', 'مشرف مركزي', '902', 'مندوب مركزي', 15000, '2026-02'],
+        ['77002', 'فرع مركزي', 'ادارة مركزي 1', 'التوريد المركزي', 'مشرف مركزي', '902', 'مندوب مركزي', 15000, '2026-01'],
+        ['77003', 'فرع ريتيل', 'ادارة ريتيل 1', 'التوب ريتيل', 'مشرف ريتيل', '903', 'مندوب ريتيل', 40000, '2026-01'],
+        ['77004', 'فرع جيش', 'ادارة جيش 1', 'الجيش', 'مشرف جيش', '904', 'مندوب جيش', 15000, '2026-01'],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'اسم الصنف', 'الفئة', 'تصنيف التوب ريتيل', 'تصنيف الجيش'],
+        ['ITM-4S-1', 'صنف قياسي 1', 'منظفات', 'تصنيف ريتيل 1', 'تصنيف جيش 1'],
+      ]),
+      'تعريف الأصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['الاسم', 'كود الموظف', 'المسمى الوظيفي', 'اسم السلسلة', 'القطاع', 'Category', 'الهدف الشهري'],
+        ['مندوب مباشر', '901', 'مندوب', 'ادارة مباشر 1', 'التوريد المباشر', 'منظفات', 20000],
+        ['مندوب مركزي', '902', 'مندوب', 'ادارة مركزي 1', 'التوريد المركزي', 'منظفات', 30000],
+        ['مندوب ريتيل', '903', 'مندوب', 'ادارة ريتيل 1', 'التوب ريتيل', 'تصنيف ريتيل 1', 40000],
+        ['مندوب جيش', '904', 'مندوب', 'ادارة جيش 1', 'الجيش', 'تصنيف جيش 1', 15000],
+      ]),
+      'اهداف الفئات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+        ['4S-VF-1', '00880001', '77001', '2026-01-10', '901', 'ITM-4S-1', 100, 1000, 12000, 11000],
+        ['4S-VF-1R', '00880001', '77001', '2026-01-11', '901', 'ITM-4S-1', -10, -100, -1200, -1100],
+        ['4S-VF-2', '00880002', '77001', '2026-02-12', '902', 'ITM-4S-1', 200, 2000, 25000, 23000],
+        ['4S-VF-2B', '00880002', '77002', '2026-02-14', '902', 'ITM-4S-1', 20, 0, 0, 0],
+        ['4S-VF-3', '00880003', '77003', '2026-01-15', '903', 'ITM-4S-1', 300, 3000, 36000, 33000],
+        ['4S-VF-4', '00880004', '77004', '2026-01-20', '904', 'ITM-4S-1', 150, 1500, 15000, 13500],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+        ['4S-ZS-1', '2026-01-10', '00880001', 'ITM-4S-1', '901', 100, 1000, 12000, 11000],
+        ['4S-ZS-3', '2026-01-15', '00880003', 'ITM-4S-1', '903', 300, 3000, 36000, 33000],
+      ]),
+      'Zsales_Price (2)'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const msAnalyticsRep = validateExcelBuffer(buildAllFourSectorsWb(), 'FourSectorsMulti.xlsx', [], msAnalyticsDb);
+  assert.equal(msAnalyticsRep.canCommit, true);
+  commitValidatedImport(msAnalyticsDb, msAnalyticsRep.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const comboStr = 'التوريد المباشر,التوب ريتيل';
+  const comboArr = ['التوريد المباشر', 'التوب ريتيل'];
+
+  // Dashboard multi-select matches sum of Direct (10800 net of return) + Top Retail (36000) = 46800
+  const dashMulti = getDashboardSummary(msAnalyticsDb, adminUser, { source: 'VF05N', sector: comboStr });
+  assert.equal(dashMulti.sectors.length, 2);
+  assert.equal(dashMulti.kpis.privateMarketsSales, 46800);
+  assert.equal(dashMulti.kpis.privateMarketsTarget, 60000);
+  const dashMultiArr = getDashboardSummary(msAnalyticsDb, adminUser, { source: 'VF05N', sector: comboArr });
+  assert.equal(dashMultiArr.kpis.privateMarketsSales, dashMulti.kpis.privateMarketsSales);
+
+  // Departments / Chains breakdown multi-select
+  const chainsMulti = getDepartmentsChainsBreakdown(msAnalyticsDb, adminUser, { source: 'VF05N', sector: comboStr });
+  assert.equal(chainsMulti.sectors.length, 2);
+  assert.equal(chainsMulti.chains.length, 2);
+  assert.equal(
+    chainsMulti.chains.every((c) => c.sectorName === 'التوريد المباشر' || c.sectorName === 'التوب ريتيل'),
+    true
+  );
+
+  // Branches multi-select (respecting mid-year sector attribution)
+  const branchesDirectCentral = getBranchesAnalytics(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: 'التوريد المباشر,التوريد المركزي',
+  });
+  // Branch 77001 appears in Direct (10800) AND in Central (25000), plus Branch 77002 in Central (0 bonus only)
+  assert.equal(
+    branchesDirectCentral.branches.filter((b) => b.branchCode === '77001').length,
+    2,
+    'Selecting Direct+Central must show both period sector rows for transferred branch 77001'
+  );
+  const branchesRetailArmy = getBranchesAnalytics(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: 'التوب ريتيل,الجيش',
+  });
+  assert.equal(branchesRetailArmy.branches.length, 2);
+  assert.equal(
+    branchesRetailArmy.branches.reduce((s, b) => s + b.sales, 0),
+    51000
+  );
+
+  // Reps multi-select
+  const repsMulti = getRepsAnalytics(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: comboStr,
+    targetMode: 'auto',
+  });
+  assert.equal(repsMulti.length, 2);
+  assert.equal(
+    repsMulti.map((r) => r.repCode).sort().join(','),
+    '901,903'
+  );
+  assert.equal(repsMulti.reduce((s, r) => s + r.sales, 0), 46800);
+
+  // Items & Item Categories multi-select
+  const itemCatsMulti = getItemCategoriesAnalytics(msAnalyticsDb, adminUser, { source: 'VF05N', sector: comboStr });
+  assert.equal(
+    itemCatsMulti.rows.every((r) => r.sectorName === 'التوريد المباشر' || r.sectorName === 'التوب ريتيل'),
+    true
+  );
+  assert.equal(itemCatsMulti.rows.length, 2);
+  const itemsMulti = getItemsAnalytics(msAnalyticsDb, adminUser, { source: 'VF05N', sector: comboStr });
+  assert.equal(itemsMulti.length, 1);
+  assert.equal(itemsMulti[0].sales, 46800);
+
+  // Timeline multi-select
+  const timelineMulti = getTimelineSeries(msAnalyticsDb, adminUser, { source: 'VF05N', sector: comboStr });
+  assert.equal(
+    Number(timelineMulti.reduce((s, t) => s + t.sales, 0).toFixed(2)),
+    46800
+  );
+
+  // Sales Transactions multi-select + exportAll
+  const txMulti = getSalesTransactions(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: comboStr,
+    exportAll: true,
+    page: 1,
+    pageSize: 1,
+  });
+  assert.equal(txMulti.totalCount, 3, 'Direct (2 rows incl return) + Retail (1 row) = 3 rows');
+  assert.equal(txMulti.rows.length, 3, 'exportAll must return all 3 matching multi-sector rows');
+
+  // Returns & Bonus multi-select
+  const rbDirectCentral = getReturnsBonusAnalytics(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: 'التوريد المباشر,التوريد المركزي',
+  });
+  assert.equal(rbDirectCentral.rows.length, 2, 'Should include 1 return from Direct + 1 bonus from Central');
+  assert.equal(rbDirectCentral.scopeBuckets.every((b) => b.sectorName === 'التوريد المباشر' || b.sectorName === 'التوريد المركزي'), true);
+
+  // Commissions multi-select
+  const commMulti = getCommissionsAnalytics(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: comboStr,
+  });
+  assert.equal(
+    commMulti.participants.every((p) => p.managedSectors.some((s) => s === 'التوريد المباشر' || s === 'التوب ريتيل')),
+    true
+  );
+  assert.equal(commMulti.participants.filter((p) => p.roleKind === 'sales_rep').length, 2);
+
+  // Competitions multi-select
+  const createdComp = createCompetition(msAnalyticsDb, {
+    name: 'مسابقة اختبار قطاعات متعددة',
+    startDate: '2026-01-01',
+    endDate: '2026-03-31',
+    source: 'VF05N',
+    items: [{ itemCode: 'ITM-4S-1', itemName: 'صنف قياسي 1', classAType: 'industrial', factor: 1 }],
+  });
+  const compMulti = getCompetitionAnalytics(msAnalyticsDb, adminUser, {
+    competitionId: createdComp.id,
+    sector: comboStr,
+    source: 'VF05N',
+  });
+  assert.equal(compMulti.sectorCards.length, 2);
+  assert.equal(compMulti.summary.totalIndustrialSoldQty, 390, '90 net Direct + 300 Retail = 390');
+
+  // Non-admin RBAC intersection when requesting multi-sector including an unauthorized sector
+  const limitedTwoSectorUser: UserProfile = {
+    id: 99,
+    username: 'two_sec_mgr',
+    fullName: 'مدير قطاعين',
+    role: 'sector_manager',
+    allowedSectors: ['التوريد المباشر', 'التوب ريتيل'],
+    mustChangePassword: false,
+    isActive: true,
+  };
+  const rbacMultiDash = getDashboardSummary(msAnalyticsDb, limitedTwoSectorUser, {
+    source: 'VF05N',
+    sector: 'التوريد المباشر,التوريد المركزي', // Central is NOT authorized for this user!
+  });
+  assert.equal(rbacMultiDash.sectors.length, 1);
+  assert.equal(rbacMultiDash.sectors[0].sectorName, 'التوريد المباشر');
+  assert.equal(rbacMultiDash.kpis.privateMarketsSales, 10800);
+
+  console.log('All Sales BI Engine tests PASSED (43/43 assertion groups verified).');
 }
 
 runTests();
+
+
+
 

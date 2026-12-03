@@ -33,6 +33,7 @@ import { ItemsView } from './components/ItemsView';
 import { LoginView } from './components/LoginView';
 import { RepsView } from './components/RepsView';
 import { ReturnsBonusView } from './components/ReturnsBonusView';
+import { SectorMultiSelect } from './components/SectorMultiSelect';
 import { SectorsView } from './components/SectorsView';
 import { SmartAuditorView } from './components/SmartAuditorView';
 import { TimelineView } from './components/TimelineView';
@@ -297,7 +298,9 @@ export default function App() {
   }, [checkAuthStatus]);
 
   const buildQueryString = useCallback(() => {
-    const qs = new URLSearchParams({ source, sector: sectorFilter });
+    const resolvedSector =
+      user && user.role !== 'admin' && authorizedSectors.length === 1 ? authorizedSectors[0] : sectorFilter;
+    const qs = new URLSearchParams({ source, sector: resolvedSector });
     if (section === 'items' && jobTitleFilter && jobTitleFilter !== 'ALL') {
       qs.set('jobTitle', jobTitleFilter);
     }
@@ -307,7 +310,7 @@ export default function App() {
     if (startDate) qs.set('startDate', startDate);
     if (endDate) qs.set('endDate', endDate);
     return qs.toString();
-  }, [source, sectorFilter, section, jobTitleFilter, selectedCompetitionId, startDate, endDate]);
+  }, [user, authorizedSectors, source, sectorFilter, section, jobTitleFilter, selectedCompetitionId, startDate, endDate]);
 
   useEffect(() => {
     if (!user || user.mustChangePassword) return;
@@ -691,25 +694,17 @@ export default function App() {
                   <span>القطاع: {authorizedSectors[0]}</span>
                 </div>
               ) : (
-                <select
-                  aria-label="القطاع"
+                <SectorMultiSelect
+                  ariaLabel="القطاع"
+                  options={authorizedSectors}
                   value={effectiveSectorFilter}
-                  onChange={(e) => {
-                    setSectorFilter(e.target.value);
+                  allLabel={isAdmin ? 'جميع القطاعات (الكل)' : `جميع القطاعات المصرح بها (${authorizedSectors.length})`}
+                  allowUnlinked={isAdmin}
+                  onChange={(nextSector) => {
+                    setSectorFilter(nextSector);
                     setJobTitleFilter('ALL');
                   }}
-                  className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-600"
-                >
-                  <option value="ALL">
-                    {isAdmin ? 'جميع القطاعات (الكل)' : `جميع القطاعات المصرح بها (${authorizedSectors.length})`}
-                  </option>
-                  {authorizedSectors.map((sec) => (
-                    <option key={sec} value={sec}>
-                      {sec}
-                    </option>
-                  ))}
-                  {isAdmin && <option value="UNLINKED">سجلات غير مرتبطة بقطاع</option>}
-                </select>
+                />
               )}
 
               {/* Job Title Filter beside Sector Filter (cascades from selected Sector on Item Categories tab) */}

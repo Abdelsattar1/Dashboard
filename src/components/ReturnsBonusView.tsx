@@ -14,7 +14,9 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
+import { parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
+import { SectorMultiSelect } from './SectorMultiSelect';
 
 interface ReturnsBonusViewProps {
   data: ReturnsBonusAnalyticsResponse | null;
@@ -105,7 +107,12 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
   const [sortAsc, setSortAsc] = useState(false);
   const [page, setPage] = useState(1);
 
-  const effectiveSector = selectedSector === 'UNLINKED' ? 'ALL' : selectedSector;
+  const parsedEffectiveSector = useMemo(() => {
+    const parsed = parseSectorFilter(selectedSector);
+    return parsed.mode === 'UNLINKED' ? parseSectorFilter('ALL') : parsed;
+  }, [selectedSector]);
+  const effectiveSector = parsedEffectiveSector.raw;
+  const selectedSectorSet = useMemo(() => new Set(parsedEffectiveSector.sectors), [parsedEffectiveSector]);
 
   useEffect(() => {
     setSupervisorFilter('ALL');
@@ -133,14 +140,14 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
   }, [authorizedSectors, rawRows, scopeBuckets]);
 
   const rowsBySector = useMemo(() => {
-    if (effectiveSector === 'ALL') return rawRows;
-    return rawRows.filter((r) => r.sectorName === effectiveSector);
-  }, [rawRows, effectiveSector]);
+    if (parsedEffectiveSector.mode === 'ALL') return rawRows;
+    return rawRows.filter((r) => selectedSectorSet.has(r.sectorName));
+  }, [rawRows, parsedEffectiveSector, selectedSectorSet]);
 
   const supervisorOptions = useMemo(() => {
     const map = new Map<string, string>();
     for (const b of scopeBuckets) {
-      if (effectiveSector !== 'ALL' && b.sectorName !== effectiveSector) continue;
+      if (parsedEffectiveSector.mode !== 'ALL' && !selectedSectorSet.has(b.sectorName)) continue;
       const disp = (b.supervisorName || '').trim();
       const norm = normalizeText(disp);
       if (norm && !map.has(norm)) map.set(norm, disp);
@@ -155,7 +162,7 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
       if (b === 'غير محدد') return -1;
       return a.localeCompare(b, 'ar');
     });
-  }, [scopeBuckets, rowsBySector, effectiveSector]);
+  }, [scopeBuckets, rowsBySector, parsedEffectiveSector, selectedSectorSet]);
 
   const rowsBySupervisor = useMemo(() => {
     if (supervisorFilter === 'ALL') return rowsBySector;
@@ -167,7 +174,7 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
     const map = new Map<string, string>();
     const targetSup = supervisorFilter === 'ALL' ? '' : normalizeText(supervisorFilter);
     for (const b of scopeBuckets) {
-      if (effectiveSector !== 'ALL' && b.sectorName !== effectiveSector) continue;
+      if (parsedEffectiveSector.mode !== 'ALL' && !selectedSectorSet.has(b.sectorName)) continue;
       if (targetSup && normalizeText(b.supervisorName) !== targetSup) continue;
       const disp = (b.chainName || '').trim();
       const norm = normalizeText(disp);
@@ -183,7 +190,7 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
       if (b === 'غير محدد') return -1;
       return a.localeCompare(b, 'ar');
     });
-  }, [scopeBuckets, rowsBySupervisor, effectiveSector, supervisorFilter]);
+  }, [scopeBuckets, rowsBySupervisor, parsedEffectiveSector, selectedSectorSet, supervisorFilter]);
 
   const rowsByChain = useMemo(() => {
     if (chainFilter === 'ALL') return rowsBySupervisor;
@@ -220,7 +227,7 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
     let allSalesTotal = 0;
 
     for (const b of scopeBuckets) {
-      if (effectiveSector !== 'ALL' && b.sectorName !== effectiveSector) continue;
+      if (parsedEffectiveSector.mode !== 'ALL' && !selectedSectorSet.has(b.sectorName)) continue;
       if (targetSup && normalizeText(b.supervisorName) !== targetSup) continue;
       if (targetChain && normalizeText(b.chainName) !== targetChain) continue;
       if (repFilter !== 'ALL') {
@@ -248,7 +255,7 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
       grossPositiveQty: Number(grossPositiveQty.toFixed(3)),
       allSalesTotal: Number(allSalesTotal.toFixed(2)),
     };
-  }, [scopeBuckets, effectiveSector, supervisorFilter, chainFilter, repFilter, rowsByChain]);
+  }, [scopeBuckets, parsedEffectiveSector, selectedSectorSet, supervisorFilter, chainFilter, repFilter, rowsByChain]);
 
   // Classify rows cleanly using configurable rules
   const classifiedRows = useMemo<EnrichedReturnBonusRow[]>(() => {
@@ -911,19 +918,14 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
         {/* Cascading Filters */}
         <div className="flex flex-wrap items-center gap-2.5">
           {authorizedSectors.length > 1 && (
-            <select
-              aria-label="القطاع"
+            <SectorMultiSelect
+              compact
+              ariaLabel="القطاع"
+              allLabel="جميع القطاعات"
+              options={sectorOptions}
               value={effectiveSector}
-              onChange={(e) => onSectorChange(e.target.value)}
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700"
-            >
-              <option value="ALL">جميع القطاعات</option>
-              {sectorOptions.map((sec) => (
-                <option key={sec} value={sec}>
-                  {sec}
-                </option>
-              ))}
-            </select>
+              onChange={onSectorChange}
+            />
           )}
 
           <select

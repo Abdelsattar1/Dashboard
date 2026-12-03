@@ -5,6 +5,11 @@ import cairoArabic400Url from '@fontsource/cairo/files/cairo-arabic-400-normal.w
 import cairoArabic700Url from '@fontsource/cairo/files/cairo-arabic-700-normal.woff2?url';
 import cairoLatin400Url from '@fontsource/cairo/files/cairo-latin-400-normal.woff2?url';
 import cairoLatin700Url from '@fontsource/cairo/files/cairo-latin-700-normal.woff2?url';
+import {
+  formatSectorFilterExportTag,
+  formatSectorFilterSummary,
+  parseSectorFilter,
+} from './sector-filter';
 
 export type ExportColumnType = 'string' | 'currency' | 'number' | 'percent' | 'qty' | 'integer';
 
@@ -130,7 +135,7 @@ export function buildExportFilename(
 
 export function buildActiveFilterMeta(opts: {
   source?: string;
-  sector?: string;
+  sector?: string | string[];
   startDate?: string;
   endDate?: string;
   extra?: Array<{ label: string; value?: string | null; fileTag?: string | null; includeWhenAll?: boolean }>;
@@ -144,14 +149,21 @@ export function buildActiveFilterMeta(opts: {
   }
 
   if (opts.sector) {
-    if (opts.sector === 'ALL') {
+    const parsedSector = parseSectorFilter(opts.sector);
+    if (parsedSector.mode === 'ALL') {
       summary.push('القطاع: جميع القطاعات');
-    } else if (opts.sector === 'UNLINKED') {
+    } else if (parsedSector.mode === 'UNLINKED') {
       summary.push('القطاع: سجلات غير مرتبطة بقطاع');
       fileTags.push('غير_مرتبط_بقطاع');
+    } else if (parsedSector.sectors.length === 1) {
+      summary.push(`القطاع: ${parsedSector.sectors[0]}`);
+      fileTags.push(parsedSector.sectors[0]);
     } else {
-      summary.push(`القطاع: ${opts.sector}`);
-      fileTags.push(opts.sector);
+      summary.push(
+        `القطاعات (${parsedSector.sectors.length}): ${formatSectorFilterSummary(parsedSector.sectors)}`
+      );
+      const tag = formatSectorFilterExportTag(parsedSector.sectors);
+      if (tag) fileTags.push(tag);
     }
   }
 

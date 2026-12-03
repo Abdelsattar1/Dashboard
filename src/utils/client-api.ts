@@ -44,6 +44,7 @@ import {
   rollbackAutoFix,
   runSmartAudit,
 } from '../../server/smart-audit-core.ts';
+import { normalizeSectorQueryInput } from './sector-filter.ts';
 import type {
   AutoFixActionType,
   ImportBatchHistoryItem,
@@ -355,12 +356,21 @@ export async function handleClientApiRequest<T>(
   }
 
   // ==================== ANALYTICS ====================
+  const extractClientSector = () => {
+    const secAll = searchParams.getAll('sector');
+    const secsAll = searchParams.getAll('sectors');
+    return normalizeSectorQueryInput(
+      secAll.length > 0 ? secAll : undefined,
+      secsAll.length > 0 ? secsAll : undefined
+    );
+  };
+
   if (pathname === '/api/analytics/dashboard' && method === 'GET') {
     const u = requireUser(currentUser);
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     return getDashboardSummary(db, u, { source, startDate, endDate, sector }) as T;
   }
 
@@ -369,7 +379,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const summary = getDashboardSummary(db, u, { source, startDate, endDate, sector });
     const chains = getDepartmentsChainsBreakdown(db, u, { source, startDate, endDate, sector });
     return { sectors: summary.sectors, aggregations: summary.aggregations, chains } as T;
@@ -380,7 +390,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     return getBranchesAnalytics(db, u, { source, startDate, endDate, sector }) as T;
   }
 
@@ -389,7 +399,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const rawMode = searchParams.get('targetMode')?.trim() || '';
     const targetMode =
       rawMode === 'manual' || rawMode === 'auto' ? rawMode : getSavedRepTargetMode(db);
@@ -447,7 +457,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const jobTitle = searchParams.get('jobTitle')?.trim() || undefined;
     const categoryAnalysis = getItemCategoriesAnalytics(db, u, { source, startDate, endDate, sector, jobTitle });
     const items = getItemsAnalytics(db, u, { source, startDate, endDate, sector });
@@ -481,7 +491,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const series = getTimelineSeries(db, u, { source, startDate, endDate, sector });
     return { series } as T;
   }
@@ -491,7 +501,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const search = searchParams.get('search') || undefined;
     const linkStatusRaw = searchParams.get('linkStatus') || 'all';
     const linkStatus = ['all', 'linked', 'unlinked_branch', 'unlinked_sector', 'returns'].includes(linkStatusRaw)
@@ -519,7 +529,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     return getReturnsBonusAnalytics(db, u, { source, startDate, endDate, sector }) as T;
   }
 
@@ -528,7 +538,7 @@ export async function handleClientApiRequest<T>(
     const source = parseSource(searchParams.get('source'));
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     return getCommissionsAnalytics(db, u, { source, startDate, endDate, sector }) as T;
   }
 
@@ -569,7 +579,7 @@ export async function handleClientApiRequest<T>(
     const u = requireUser(currentUser);
     const compIdRaw = searchParams.get('competitionId') ? Number(searchParams.get('competitionId')) : null;
     const compId = compIdRaw && Number.isInteger(compIdRaw) && compIdRaw > 0 ? compIdRaw : null;
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
     return getCompetitionAnalytics(db, u, compId, { sector, startDate, endDate }) as T;
@@ -579,7 +589,7 @@ export async function handleClientApiRequest<T>(
   if (compAnalyticsMatch && method === 'GET') {
     const u = requireUser(currentUser);
     const compId = Number(compAnalyticsMatch[1]);
-    const sector = searchParams.get('sector')?.trim() || undefined;
+    const sector = extractClientSector();
     const startDate = searchParams.get('startDate')?.trim() || undefined;
     const endDate = searchParams.get('endDate')?.trim() || undefined;
     return getCompetitionAnalytics(db, u, compId > 0 ? compId : null, { sector, startDate, endDate }) as T;

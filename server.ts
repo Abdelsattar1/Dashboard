@@ -68,6 +68,7 @@ import {
   runSmartAudit,
 } from './server/smart-auditor.ts';
 import type { AutoFixActionType, ImportBatchHistoryItem, SalesSource, UserRole } from './src/types/bi.ts';
+import { normalizeSectorQueryInput } from './src/utils/sector-filter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -247,7 +248,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
 
     const data = getDashboardSummary(db, req.user!, { source, startDate, endDate, sector });
     res.json(data);
@@ -257,7 +258,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
 
     const summary = getDashboardSummary(db, req.user!, { source, startDate, endDate, sector });
     const chains = getDepartmentsChainsBreakdown(db, req.user!, { source, startDate, endDate, sector });
@@ -268,7 +269,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
 
     const result = getBranchesAnalytics(db, req.user!, { source, startDate, endDate, sector });
     if (result.diagnostics.differenceCount !== 0 || result.diagnostics.consolidatedDuplicateNameCount > 0) {
@@ -281,7 +282,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
     const rawMode = typeof req.query.targetMode === 'string' ? req.query.targetMode.trim() : '';
     const targetMode =
       rawMode === 'manual' || rawMode === 'auto' ? rawMode : getSavedRepTargetMode(db);
@@ -331,7 +332,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
     const jobTitle = typeof req.query.jobTitle === 'string' ? req.query.jobTitle.trim() : undefined;
 
     const categoryAnalysis = getItemCategoriesAnalytics(db, req.user!, {
@@ -367,7 +368,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
 
     const series = getTimelineSeries(db, req.user!, { source, startDate, endDate, sector });
     res.json({ series });
@@ -377,7 +378,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     const linkStatusRaw = typeof req.query.linkStatus === 'string' ? req.query.linkStatus : 'all';
     const linkStatus = ['all', 'linked', 'unlinked_branch', 'unlinked_sector', 'returns'].includes(linkStatusRaw)
@@ -405,7 +406,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
 
     const result = getReturnsBonusAnalytics(db, req.user!, { source, startDate, endDate, sector });
     res.json(result);
@@ -415,7 +416,7 @@ async function startServer() {
     const source = parseSource(req.query.source);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
 
     const result = getCommissionsAnalytics(db, req.user!, { source, startDate, endDate, sector });
     res.json(result);
@@ -449,7 +450,7 @@ async function startServer() {
   app.get('/api/competitions/analytics', requireAuth, (req: AuthenticatedRequest, res) => {
     const compIdRaw = req.query.competitionId ? Number(req.query.competitionId) : null;
     const compId = compIdRaw && Number.isInteger(compIdRaw) && compIdRaw > 0 ? compIdRaw : null;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
 
@@ -460,7 +461,7 @@ async function startServer() {
   app.get('/api/competitions/:id/analytics', requireAuth, (req: AuthenticatedRequest, res) => {
     const compIdRaw = Number(req.params.id);
     const compId = Number.isInteger(compIdRaw) && compIdRaw > 0 ? compIdRaw : null;
-    const sector = typeof req.query.sector === 'string' ? req.query.sector.trim() : undefined;
+    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
     const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
     const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
 

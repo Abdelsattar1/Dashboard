@@ -9,7 +9,9 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
+import { formatSectorFilterSummary, parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
+import { SectorMultiSelect } from './SectorMultiSelect';
 
 interface BranchesViewProps {
   branches: BranchMetricRow[];
@@ -105,7 +107,11 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
   }, [initialTab]);
 
   // Normalize global sector value ('UNLINKED' applies only to unlinked records, not linked branches)
-  const effectiveSector = selectedSector === 'UNLINKED' ? 'ALL' : selectedSector;
+  const parsedEffectiveSector = useMemo(() => {
+    const parsed = parseSectorFilter(selectedSector);
+    return parsed.mode === 'UNLINKED' ? parseSectorFilter('ALL') : parsed;
+  }, [selectedSector]);
+  const effectiveSector = parsedEffectiveSector.raw;
 
   // Reset dependent child filters whenever parent sector changes
   useEffect(() => {
@@ -116,9 +122,9 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
 
   // 1. Branches scoped by Sector
   const branchesBySector = useMemo(() => {
-    if (effectiveSector === 'ALL') return branches;
-    return branches.filter((b) => b.sectorName === effectiveSector);
-  }, [branches, effectiveSector]);
+    if (parsedEffectiveSector.mode === 'ALL') return branches;
+    return branches.filter((b) => parsedEffectiveSector.sectors.includes(b.sectorName));
+  }, [branches, parsedEffectiveSector]);
 
   // Sector filter dropdown options
   const sectorOptions = useMemo(() => {
@@ -565,8 +571,8 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
         kpis: [
           {
             label:
-              effectiveSector !== 'ALL'
-                ? `مبيعات فروع ${effectiveSector}`
+              parsedEffectiveSector.mode !== 'ALL'
+                ? `مبيعات فروع ${formatSectorFilterSummary(effectiveSector, { maxInline: 2 })}`
                 : 'مبيعات الفروع',
             value: formatNum(tableTotals.sales, 2),
             unit: 'EGP',
@@ -682,8 +688,8 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
           <div className="text-xs font-semibold text-slate-500 mb-2">
             {tab === 'unlinked'
               ? 'مبيعات السجلات غير المرتبطة بفروع'
-              : effectiveSector !== 'ALL'
-                ? `مبيعات فروع ${effectiveSector}`
+              : parsedEffectiveSector.mode !== 'ALL'
+                ? `مبيعات فروع ${formatSectorFilterSummary(effectiveSector, { maxInline: 2 })}`
                 : 'مبيعات الفروع'}
           </div>
           <div className="space-y-1.5">
@@ -777,18 +783,13 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           <div>
             <label className="block text-[11px] font-semibold text-slate-600 mb-1">القطاع</label>
-            <select
+            <SectorMultiSelect
+              fullWidth
+              ariaLabel="القطاع"
+              options={sectorOptions}
               value={effectiveSector}
-              onChange={(e) => handleSectorSelect(e.target.value)}
-              className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600"
-            >
-              <option value="ALL">جميع القطاعات (الكل)</option>
-              {sectorOptions.map((sec) => (
-                <option key={sec} value={sec}>
-                  {sec}
-                </option>
-              ))}
-            </select>
+              onChange={handleSectorSelect}
+            />
           </div>
 
           <div>
@@ -982,11 +983,11 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredBranches.map((b) => {
+                  filteredBranches.map((b, idx) => {
                     const showPct = b.target > 0 && b.achievementPct !== null;
                     const roundedPct = showPct ? Math.round(b.achievementPct!) : null;
                     return (
-                      <tr key={`${b.sectorName}-${b.supervisorName}-${b.assignedRepCode}-${b.branchCode}`} className="hover:bg-slate-50/80 transition-colors">
+                      <tr key={`${b.sectorName}-${b.supervisorName}-${b.assignedRepCode}-${b.branchCode}-${idx}`} className="hover:bg-slate-50/80 transition-colors">
                         <td
                           className="py-2 px-4 whitespace-nowrap font-semibold text-slate-900 border-l border-slate-200"
                           title={`المشرف: ${b.supervisorName} | القطاع: ${b.sectorName}`}

@@ -10,12 +10,14 @@ import type {
 } from '../src/types/bi.ts';
 import {
   canonicalizeSectorName,
+  loadEntityPeriodIndex,
   normalizeArabic,
   normalizeCode,
   ORIGINAL_SECTORS,
   stripLeadingZeros,
 } from './excel-engine.ts';
 import { AuthorizationError } from '../src/utils/errors.ts';
+import { parseSectorFilter } from '../src/utils/sector-filter.ts';
 
 export function classifyClassA(rawClassA: string): ClassAType {
   const norm = normalizeArabic(rawClassA).replace(/\s+/g, '');
@@ -545,27 +547,24 @@ export function getCompetitionAnalytics(
   }
 
   const authorizedSectors = resolveAuthorizedSectors(user);
-  const selectedSector =
-    params.sector && params.sector !== 'ALL' && params.sector !== 'undefined' && params.sector !== 'null'
-      ? params.sector === 'UNLINKED'
-        ? 'UNLINKED'
-        : canonicalizeSectorName(params.sector)
-      : 'ALL';
+  const sectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
+  const selectedSectorSet = new Set(sectorFilter.sectors);
 
   const visibleSectors =
-    selectedSector === 'UNLINKED'
+    sectorFilter.mode === 'UNLINKED'
       ? []
       : ORIGINAL_SECTORS.filter((sec) => {
           if (user.role !== 'admin' && !authorizedSectors.includes(sec)) return false;
-          if (selectedSector !== 'ALL' && selectedSector !== sec) return false;
+          if (sectorFilter.mode === 'MULTI' && !selectedSectorSet.has(sec)) return false;
           return true;
         });
   const visibleSectorsSet = new Set<string>(visibleSectors);
 
   const isSectorVisible = (sec: string): boolean => {
-    if (!sec) return selectedSector === 'ALL';
+    if (!sec) return sectorFilter.mode === 'ALL';
     if (user.role !== 'admin' && !authorizedSectors.includes(sec)) return false;
-    if (selectedSector !== 'ALL' && sec !== selectedSector) return false;
+    if (sectorFilter.mode === 'UNLINKED') return false;
+    if (sectorFilter.mode === 'MULTI' && !selectedSectorSet.has(sec)) return false;
     return true;
   };
 
@@ -770,6 +769,34 @@ export function getCompetitionAnalytics(
     }
   }
 
+  const periodIdx = loadEntityPeriodIndex(db, batchId);
+  for (const h of periodIdx.entries) {
+    if (h.entityType !== 'chain') continue;
+    const sec = canonicalizeSectorName(h.sectorName);
+    if (!sec) continue;
+    const supClean = (h.supervisorName || '').trim();
+    const supNorm = normalizeArabic(supClean);
+    if (supNorm && supClean !== 'غير محدد') {
+      chainSupExists.add(`${sec}::${supNorm}`);
+      const secSet = chainSectorsBySupNorm.get(supNorm) ?? new Set<string>();
+      secSet.add(sec);
+      chainSectorsBySupNorm.set(supNorm, secSet);
+      if (!supervisorSectorLookup.has(supNorm)) supervisorSectorLookup.set(supNorm, sec);
+    }
+    const deptNorm = normalizeArabic(h.departmentName || '');
+    if (deptNorm) {
+      const dSet = departmentsBySector.get(sec) ?? new Set<string>();
+      dSet.add(deptNorm);
+      departmentsBySector.set(sec, dSet);
+    }
+    const normChain = normalizeArabic(h.chainName || h.entityName || '');
+    if (normChain) {
+      const cSet = chainsBySector.get(sec) ?? new Set<string>();
+      cSet.add(normChain);
+      chainsBySector.set(sec, cSet);
+    }
+  }
+
   const branchRows = db
     .prepare(
       `SELECT sector_name, COALESCE(rep_code, '') AS rep_code, COALESCE(supervisor_name, '') AS supervisor_name
@@ -877,6 +904,8 @@ export function getCompetitionAnalytics(
     .prepare(
       `SELECT
         COALESCE(sr.resolved_sector, '') AS sector_name,
+        COALESCE(sr.billing_date, '') AS billing_date,
+        COALESCE(sr.resolved_branch_code, sr.sold_to_code, '') AS branch_code,
         COALESCE(sr.payer_code, '') AS payer_code,
         COALESCE(NULLIF(sr.resolved_chain_name, ''), NULLIF(sr.payer_name, ''), '') AS chain_name,
         COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '') AS rep_code,
@@ -885,10 +914,12 @@ export function getCompetitionAnalytics(
         COALESCE(SUM(sr.quantity), 0) AS qty
        FROM sales_records sr
        WHERE ${salesConds.join(' AND ')}
-       GROUP BY sr.resolved_sector, sr.payer_code, COALESCE(NULLIF(sr.resolved_chain_name, ''), NULLIF(sr.payer_name, ''), ''), COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, ''), COALESCE(NULLIF(sr.resolved_rep_name, ''), ''), sr.item_code`
+       GROUP BY sr.resolved_sector, COALESCE(sr.billing_date, ''), COALESCE(sr.resolved_branch_code, sr.sold_to_code, ''), sr.payer_code, COALESCE(NULLIF(sr.resolved_chain_name, ''), NULLIF(sr.payer_name, ''), ''), COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, ''), COALESCE(NULLIF(sr.resolved_rep_name, ''), ''), sr.item_code`
     )
     .all(...salesArgs) as Array<{
     sector_name: string;
+    billing_date: string;
+    branch_code: string;
     payer_code: string;
     chain_name: string;
     rep_code: string;
@@ -911,12 +942,36 @@ export function getCompetitionAnalytics(
   for (const r of zsalesRows) {
     const sec = canonicalizeSectorName(r.sector_name);
     if (!sec) continue;
+    const bDate = (r.billing_date || '').trim();
+    const mKey = /^\d{4}-\d{2}/.test(bDate) ? bDate.slice(0, 7) : 'UNSPECIFIED';
     const rawItem = normalizeCode(r.item_code);
     const factor = rawItem
       ? factorByExact.get(rawItem) ?? factorByTrimmed.get(stripLeadingZeros(rawItem))
       : undefined;
 
+    const rawPeriodBranch = r.branch_code ? periodIdx.resolveByPeriodOnly('branch', r.branch_code, '', mKey, bDate) : undefined;
+    const effPeriodBranch =
+      rawPeriodBranch && (!rawPeriodBranch.sectorName || canonicalizeSectorName(rawPeriodBranch.sectorName) === sec)
+        ? rawPeriodBranch
+        : undefined;
+    const rawPeriodChain = periodIdx.resolveByPeriodOnly(
+      'chain',
+      r.payer_code || effPeriodBranch?.chainCode,
+      r.chain_name || effPeriodBranch?.chainName,
+      mKey,
+      bDate
+    );
+    const effPeriodChain =
+      rawPeriodChain && (!rawPeriodChain.sectorName || canonicalizeSectorName(rawPeriodChain.sectorName) === sec)
+        ? rawPeriodChain
+        : undefined;
+
     const rawRep = normalizeCode(r.rep_code);
+    const rawPeriodRep = rawRep ? periodIdx.resolveByPeriodOnly('rep', rawRep, r.rep_name, mKey, bDate) : undefined;
+    const effPeriodRep =
+      rawPeriodRep && (!rawPeriodRep.sectorName || canonicalizeSectorName(rawPeriodRep.sectorName) === sec)
+        ? rawPeriodRep
+        : undefined;
     const repDef = rawRep ? resolveRep(rawRep, sec) : undefined;
     const repKey = repDef ? normalizeCode(repDef.rep_code) : rawRep;
     if (repKey) {
@@ -924,7 +979,7 @@ export function getCompetitionAnalytics(
       if (!secReps.has(repKey)) {
         secReps.set(repKey, {
           repCode: repKey,
-          repName: (repDef?.rep_name || r.rep_name || repKey).trim(),
+          repName: (effPeriodRep?.repName || effPeriodRep?.entityName || repDef?.rep_name || r.rep_name || repKey).trim(),
         });
       }
       activeRepsBySector.set(sec, secReps);
@@ -955,20 +1010,46 @@ export function getCompetitionAnalytics(
     const chainDef =
       (normPayer ? chainByExact.get(normPayer) ?? chainByTrimmed.get(stripLeadingZeros(normPayer)) : undefined) ??
       (r.chain_name ? chainByNormName.get(normalizeArabic(r.chain_name)) : undefined);
+    const rawChainSup =
+      (effPeriodChain?.supervisorName && effPeriodChain.supervisorName.trim() !== 'غير محدد'
+        ? effPeriodChain.supervisorName
+        : '') ||
+      (chainDef && (!chainDef.sector_name || canonicalizeSectorName(chainDef.sector_name) === sec) && chainDef.supervisor_name.trim() !== 'غير محدد'
+        ? chainDef.supervisor_name
+        : '');
+    const rawRepSup =
+      (effPeriodRep?.supervisorName && effPeriodRep.supervisorName.trim() !== 'غير محدد'
+        ? effPeriodRep.supervisorName
+        : '') ||
+      (repDef && (!repDef.sector_name || canonicalizeSectorName(repDef.sector_name) === sec) && repDef.supervisor_name.trim() !== 'غير محدد'
+        ? repDef.supervisor_name
+        : '');
     const resolvedSupName =
-      (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '') ||
-      (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد' ? repDef.supervisor_name : '') ||
-      (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '');
+      rawChainSup ||
+      (effPeriodBranch?.supervisorName && effPeriodBranch.supervisorName.trim() !== 'غير محدد'
+        ? effPeriodBranch.supervisorName
+        : '') ||
+      rawRepSup ||
+      (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '') ||
+      (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '');
     const supNorm = normalizeArabic(resolvedSupName);
     if (supNorm) {
       addSplitBucket(supSplitMap, `${sec}::${supNorm}`, indAdd, comAdd, stdQty);
       addSplitBucket(supCatSplitMap, `${sec}::${supNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
-    const deptNorm = normalizeArabic(chainDef?.department_name || '');
+    const effDept =
+      effPeriodChain?.departmentName ||
+      (chainDef && (!chainDef.sector_name || canonicalizeSectorName(chainDef.sector_name) === sec)
+        ? chainDef.department_name
+        : '') ||
+      chainDef?.department_name ||
+      '';
+    const deptNorm = normalizeArabic(effDept);
     if (deptNorm) {
       addSplitBucket(deptCatSplitMap, `${sec}::${deptNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
-    const chainNorm = normalizeArabic(chainDef?.chain_name || r.chain_name || '');
+    const effChainName = effPeriodChain?.chainName || effPeriodBranch?.chainName || chainDef?.chain_name || r.chain_name || '';
+    const chainNorm = normalizeArabic(effChainName);
     if (chainNorm) {
       addSplitBucket(chainCatSplitMap, `${sec}::${chainNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
     }
@@ -1587,7 +1668,7 @@ export function getCompetitionAnalytics(
 
   for (const dm of deptMgrMap.values()) {
     const activeManagedSectors =
-      selectedSector === 'UNLINKED'
+      sectorFilter.mode === 'UNLINKED'
         ? []
         : dm.managedSectors.filter((sec) => visibleSectorsSet.has(sec));
     if (activeManagedSectors.length === 0) continue;

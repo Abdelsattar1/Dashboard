@@ -3,6 +3,11 @@ import { Search } from 'lucide-react';
 import type { AggregationMetricRow, DepartmentChainRow, SalesSource, SectorMetricRow } from '../types/bi';
 import { formatEGP, formatNum, formatPct, formatPctOneDecimal } from '../utils/format';
 import {
+  formatSectorFilterSummary,
+  matchesSectorFilter,
+  parseSectorFilter,
+} from '../utils/sector-filter';
+import {
   buildActiveFilterMeta,
   buildExportFilename,
   exportToExcel,
@@ -10,6 +15,7 @@ import {
   type PdfTableRow,
 } from '../utils/exporters';
 import { ExportButtons } from './ExportButtons';
+import { SectorMultiSelect } from './SectorMultiSelect';
 
 interface SectorsViewProps {
   sectors: SectorMetricRow[];
@@ -69,25 +75,27 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
     return Array.from(set);
   }, [sectors, chains]);
 
+  const parsedLocalSector = useMemo(() => parseSectorFilter(sectorFilter), [sectorFilter]);
+
   const availableSupervisors = useMemo(() => {
     const map = new Map<string, string>();
     for (const c of chains) {
-      if (sectorFilter !== 'ALL' && c.sectorName !== sectorFilter) continue;
+      if (!matchesSectorFilter(c.sectorName, parsedLocalSector)) continue;
       if (c.supervisorName) {
         const norm = normalizeArabicText(c.supervisorName);
         if (norm && !map.has(norm)) map.set(norm, c.supervisorName.trim());
       }
     }
     return Array.from(map.values());
-  }, [chains, sectorFilter]);
+  }, [chains, parsedLocalSector]);
 
   const visibleSectors = useMemo(() => {
-    if (sectorFilter === 'ALL') return sectors;
-    return sectors.filter((s) => s.sectorName === sectorFilter);
-  }, [sectors, sectorFilter]);
+    if (parsedLocalSector.mode === 'ALL') return sectors;
+    return sectors.filter((s) => matchesSectorFilter(s.sectorName, parsedLocalSector));
+  }, [sectors, parsedLocalSector]);
 
   const visibleAggregations = useMemo(() => {
-    if (sectorFilter === 'ALL') return aggregations;
+    if (parsedLocalSector.mode === 'ALL') return aggregations;
     return aggregations
       .map((agg) => {
         const matched = visibleSectors.filter((s) => agg.includedSectors.includes(s.sectorName));
@@ -121,13 +129,13 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
         };
       })
       .filter((a): a is AggregationMetricRow => a !== null);
-  }, [aggregations, visibleSectors, sectorFilter]);
+  }, [aggregations, visibleSectors, parsedLocalSector]);
 
   const filteredChains = useMemo(() => {
     const q = normalizeArabicText(search);
     const normSupFilter = supervisorFilter === 'ALL' ? 'ALL' : normalizeArabicText(supervisorFilter);
     return chains.filter((c) => {
-      if (sectorFilter !== 'ALL' && c.sectorName !== sectorFilter) return false;
+      if (!matchesSectorFilter(c.sectorName, parsedLocalSector)) return false;
       if (normSupFilter !== 'ALL' && normalizeArabicText(c.supervisorName) !== normSupFilter) return false;
       if (!q) return true;
       return (
@@ -137,7 +145,7 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
         normalizeArabicText(c.sectorName).includes(q)
       );
     });
-  }, [chains, search, sectorFilter, supervisorFilter]);
+  }, [chains, search, parsedLocalSector, supervisorFilter]);
 
   const supervisorGroups = useMemo<SupervisorGroup[]>(() => {
     const map = new Map<string, { group: SupervisorGroup; chainByNormName: Map<string, DepartmentChainRow> }>();
@@ -162,7 +170,7 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
         map.set(supKey, bucket);
       }
 
-      const normChain = normalizeArabicText(c.chainName) || c.chainCode;
+      const normChain = `${c.sectorName}::${normalizeArabicText(c.chainName) || c.chainCode}`;
       const existingChain = bucket.chainByNormName.get(normChain);
       if (!existingChain) {
         const cloned: DepartmentChainRow = { ...c, supervisorName: supDisplay };
@@ -247,7 +255,7 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
     [chains]
   );
 
-  const effectiveSectorDisplay = sectorFilter !== 'ALL' ? sectorFilter : globalSectorFilter;
+  const effectiveSectorDisplay = parsedLocalSector.mode !== 'ALL' ? sectorFilter : globalSectorFilter;
   const filterMeta = buildActiveFilterMeta({
     source,
     sector: effectiveSectorDisplay,
@@ -449,7 +457,9 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
           <div key={agg.key} className="bg-slate-100/70 border border-slate-200 rounded-xl p-4">
             <div className="text-xs font-bold text-slate-800">{agg.title}</div>
             <div className="text-[11px] text-slate-500 mb-2">
-              {sectorFilter !== 'ALL' ? `مفلتر على قطاع: ${sectorFilter}` : agg.subtitle}
+              {parsedLocalSector.mode !== 'ALL'
+                ? `مفلتر على: ${formatSectorFilterSummary(sectorFilter, { separator: '، ', maxInline: 2 })}`
+                : agg.subtitle}
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
               <div>
@@ -492,21 +502,17 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            <select
+            <SectorMultiSelect
+              compact
+              ariaLabel="القطاع"
+              allLabel="جميع القطاعات المصرح بها"
+              options={availableSectors}
               value={sectorFilter}
-              onChange={(e) => {
-                setSectorFilter(e.target.value);
+              onChange={(nextSector) => {
+                setSectorFilter(nextSector);
                 setSupervisorFilter('ALL');
               }}
-              className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-600"
-            >
-              <option value="ALL">جميع القطاعات المصرح بها</option>
-              {availableSectors.map((sectorName) => (
-                <option key={sectorName} value={sectorName}>
-                  {sectorName}
-                </option>
-              ))}
-            </select>
+            />
 
             <select
               value={supervisorFilter}
@@ -570,7 +576,7 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
 
                       return (
                         <tr
-                          key={`${group.supervisorName}-${c.chainName}-${idx}`}
+                          key={`${group.supervisorName}-${c.sectorName}-${c.chainName}-${idx}`}
                           className="border-b border-slate-100 hover:bg-slate-50/80 transition-colors"
                         >
                           <td className="py-1.5 px-3 whitespace-nowrap font-semibold text-slate-900">

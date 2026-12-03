@@ -9,6 +9,7 @@ import {
   exportToPdf,
 } from '../utils/exporters';
 import { formatEGP, formatNum } from '../utils/format';
+import { formatSectorFilterSummary, parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 
 interface RepsViewProps {
@@ -588,10 +589,11 @@ export const RepsView: React.FC<RepsViewProps> = ({
     return <div className="h-64 bg-white border border-slate-200 rounded-xl animate-pulse" />;
   }
 
+  const parsedSectorFilter = parseSectorFilter(sectorFilter);
   const effectiveSectorLabel =
-    sectorFilter && sectorFilter !== 'ALL' && sectorFilter !== 'UNLINKED'
-      ? sectorFilter
-      : sectorFilter === 'UNLINKED'
+    parsedSectorFilter.mode === 'MULTI'
+      ? formatSectorFilterSummary(sectorFilter, { maxInline: 2 })
+      : parsedSectorFilter.mode === 'UNLINKED'
         ? 'غير مرتبط بقطاع'
         : 'كل القطاعات';
 
@@ -601,7 +603,7 @@ export const RepsView: React.FC<RepsViewProps> = ({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
           <div className="text-xs font-semibold text-slate-500 mb-2">
-            {sectorFilter && sectorFilter !== 'ALL' && sectorFilter !== 'UNLINKED'
+            {parsedSectorFilter.mode === 'MULTI'
               ? `مبيعات جهاز البيع — ${effectiveSectorLabel}`
               : 'إجمالي مبيعات جهاز البيع'}
           </div>
@@ -927,7 +929,7 @@ export const RepsView: React.FC<RepsViewProps> = ({
                 const isDirty = dirtyEntries.some((d) => d.rep.repCode === r.repCode);
 
                 return (
-                  <tr key={r.repCode} className="hover:bg-slate-50/70">
+                  <tr key={`${r.sectorName}-${r.repCode}`} className="hover:bg-slate-50/70">
                     <td className="py-2.5 px-4 font-num text-xs font-medium text-slate-700 whitespace-nowrap">
                       {r.repCode}
                     </td>

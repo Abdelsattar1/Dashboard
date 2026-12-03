@@ -435,6 +435,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     rep_code: string | null;
     rep_name: string;
     supervisor_name: string;
+    period_key?: string;
   }> = [];
   let batchReps: Array<{ id: number; batch_id: number; rep_code: string; rep_name: string; sector_name: string | null; supervisor_name: string | null; monthly_target: number }> = [];
   let batchItems: Array<{
@@ -458,6 +459,24 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     employee_name: string;
     category_name: string;
     target_value: number;
+  }> = [];
+  let batchEntityPeriods: Array<{
+    id: number;
+    batch_id: number;
+    entity_type: 'chain' | 'branch' | 'rep';
+    entity_code: string;
+    entity_name: string;
+    period_key: string;
+    effective_from: string;
+    effective_to: string;
+    sector_name: string;
+    department_name: string;
+    chain_code: string;
+    chain_name: string;
+    supervisor_name: string;
+    rep_code: string;
+    rep_name: string;
+    monthly_target: number;
   }> = [];
   let batchSales: Array<{
     id: number;
@@ -488,13 +507,14 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   }> = [];
 
   if (shouldHydrateBatch && remoteBatch) {
-    const [rawSectors, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawSales] = await Promise.all([
+    const [rawSectors, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawEntityPeriods, rawSales] = await Promise.all([
       fetchAllPaged<(typeof batchSectors)[number]>('sectors'),
       fetchAllPaged<(typeof batchChains)[number]>('departments_chains'),
       fetchAllPaged<(typeof batchBranches)[number]>('branches'),
       fetchAllPaged<(typeof batchReps)[number]>('sales_reps'),
       fetchAllPaged<(typeof batchItems)[number]>('items'),
       fetchAllPaged<(typeof batchCatTargets)[number]>('category_targets'),
+      fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors'),
       fetchAllPaged<(typeof batchSales)[number]>('sales_records'),
     ]);
 
@@ -517,13 +537,22 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
 
     batchSectors = activeOnlyOrMerged(rawSectors, (s) => s.sector_name);
     batchChains = activeOnlyOrMerged(rawChains, (c) => c.chain_code);
-    batchBranches = activeOnlyOrMerged(rawBranches, (b) => b.branch_code);
+    batchBranches = activeOnlyOrMerged(
+      rawBranches,
+      (b) => `${b.branch_code}::${b.sector_name}::${b.period_key || ''}`
+    );
     batchReps = activeOnlyOrMerged(rawReps, (r) => r.rep_code);
     batchItems = activeOnlyOrMerged(rawItems, (it) => it.item_code);
     batchCatTargets = activeOnlyOrMerged(
       rawCatTargets,
       (ct) => `${(ct.sector_name || '').trim()}\u0000${(ct.job_title || '').trim()}\u0000${(ct.employee_name || '').trim()}\u0000${(ct.category_name || '').trim()}`
     );
+    batchEntityPeriods = rawEntityPeriods.ok
+      ? activeOnlyOrMerged(
+          rawEntityPeriods.rows,
+          (ep) => `${ep.entity_type}\u0000${ep.entity_code}\u0000${ep.period_key}\u0000${ep.effective_from}\u0000${ep.effective_to}`
+        )
+      : [];
 
     // Accumulate distinct months across batches, preferring the latest batch_id per month (or active remoteBatch.id)
     const monthOwnerBatch = new Map<string, number>();
@@ -707,6 +736,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       // 5. Hydrate active import batch if needed
       if (shouldClearBatch || shouldHydrateBatch) {
         db.prepare(`DELETE FROM sales_records`).run();
+        db.prepare(`DELETE FROM entity_period_sectors`).run();
         db.prepare(`DELETE FROM category_targets`).run();
         db.prepare(`DELETE FROM items`).run();
         db.prepare(`DELETE FROM sales_reps`).run();
@@ -763,7 +793,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
         }
 
         const insBr = db.prepare(
-          `INSERT INTO branches (id, batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO branches (id, batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name, period_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const b of batchBranches) {
           insBr.run(
@@ -777,7 +807,8 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
             b.chain_name,
             b.rep_code,
             b.rep_name,
-            b.supervisor_name
+            b.supervisor_name,
+            b.period_key || ''
           );
         }
 
@@ -811,6 +842,33 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
         );
         for (const ct of batchCatTargets) {
           insCt.run(ct.id, remoteBatch.id, ct.sector_name, ct.job_title, ct.employee_code, ct.employee_name, ct.category_name, ct.target_value);
+        }
+
+        const insEp = db.prepare(
+          `INSERT INTO entity_period_sectors (
+            id, batch_id, entity_type, entity_code, entity_name, period_key, effective_from, effective_to,
+            sector_name, department_name, chain_code, chain_name, supervisor_name, rep_code, rep_name, monthly_target
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const ep of batchEntityPeriods) {
+          insEp.run(
+            ep.id,
+            remoteBatch.id,
+            ep.entity_type,
+            ep.entity_code,
+            ep.entity_name || '',
+            ep.period_key || '',
+            ep.effective_from || '',
+            ep.effective_to || '',
+            ep.sector_name || '',
+            ep.department_name || '',
+            ep.chain_code || '',
+            ep.chain_name || '',
+            ep.supervisor_name || '',
+            ep.rep_code || '',
+            ep.rep_name || '',
+            Number(ep.monthly_target || 0)
+          );
         }
 
         const insSale = db.prepare(
@@ -893,7 +951,7 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
     .prepare(`SELECT chain_code, chain_name, department_name, sector_name, supervisor_name FROM departments_chains WHERE batch_id = ?`)
     .all(localBatchId) as Array<Record<string, unknown>>;
   const branches = db
-    .prepare(`SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name FROM branches WHERE batch_id = ?`)
+    .prepare(`SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name, period_key FROM branches WHERE batch_id = ?`)
     .all(localBatchId) as Array<Record<string, unknown>>;
   const reps = db
     .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
@@ -903,6 +961,12 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
     .all(localBatchId) as Array<Record<string, unknown>>;
   const catTargets = db
     .prepare(`SELECT sector_name, job_title, employee_code, employee_name, category_name, target_value FROM category_targets WHERE batch_id = ?`)
+    .all(localBatchId) as Array<Record<string, unknown>>;
+  const entityPeriods = db
+    .prepare(
+      `SELECT entity_type, entity_code, entity_name, period_key, effective_from, effective_to, sector_name, department_name, chain_code, chain_name, supervisor_name, rep_code, rep_name, monthly_target
+       FROM entity_period_sectors WHERE batch_id = ?`
+    )
     .all(localBatchId) as Array<Record<string, unknown>>;
   const sales = db
     .prepare(
@@ -970,10 +1034,22 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
   await upsertInChunks('departments_chains', upsertChains, 'chain_code');
 
   const upsertBranches = dedupeByKey(
-    branches.map((b): Record<string, unknown> => ({ ...b, batch_id: remoteBatchId })),
-    (b) => String(b.branch_code || '')
+    branches.map((b): Record<string, unknown> => ({
+      ...b,
+      period_key: String(b.period_key || ''),
+      batch_id: remoteBatchId,
+    })),
+    (b) => `${String(b.branch_code || '')}::${String(b.sector_name || '')}::${String(b.period_key || '')}`
   );
-  await upsertInChunks('branches', upsertBranches, 'branch_code');
+  try {
+    await upsertInChunks('branches', upsertBranches, 'branch_code,sector_name,period_key');
+  } catch {
+    const legacyBranches = dedupeByKey(
+      branches.map(({ period_key: _pk, ...rest }): Record<string, unknown> => ({ ...rest, batch_id: remoteBatchId })),
+      (b) => String(b.branch_code || '')
+    );
+    await upsertInChunks('branches', legacyBranches, 'branch_code');
+  }
 
   const upsertReps = dedupeByKey(
     reps.map((r): Record<string, unknown> => ({ ...r, batch_id: remoteBatchId })),
@@ -1002,6 +1078,21 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
   if (batchRow.has_category_targets_sheet === 1 || upsertCatTargets.length > 0) {
     const { error: delCatErr } = await sb.from('category_targets').delete().neq('batch_id', remoteBatchId);
     if (delCatErr) throw formatSupabaseError(delCatErr, 'تعذر تنظيف أهداف الفئات السابقة في Supabase');
+  }
+
+  if (entityPeriods.length > 0) {
+    try {
+      await insertInChunks(
+        'entity_period_sectors',
+        entityPeriods.map((ep) => ({
+          ...ep,
+          batch_id: remoteBatchId,
+        }))
+      );
+    } catch (epErr) {
+      const msg = epErr instanceof Error ? epErr.message : '';
+      if (!msg.includes('جداول Supabase')) throw epErr;
+    }
   }
 
   // 2. Partitioned Monthly Sales Sync using billing_date (YYYY-MM):

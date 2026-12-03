@@ -22,6 +22,7 @@ import {
   formatPct,
   formatPctOneDecimal,
 } from '../utils/format';
+import { formatSectorFilterSummary, parseSectorFilter } from '../utils/sector-filter';
 import {
   buildActiveFilterMeta,
   buildExportFilename,
@@ -262,8 +263,9 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   }
 
   const { kpis, sourceComparison } = data;
-  const isUnlinkedSectorFilter = sectorFilter === 'UNLINKED';
-  const isSingleSectorFilter = sectorFilter !== 'ALL' && !isUnlinkedSectorFilter;
+  const parsedSector = parseSectorFilter(sectorFilter);
+  const isUnlinkedSectorFilter = parsedSector.mode === 'UNLINKED';
+  const isSingleOrMultiSectorFilter = parsedSector.mode === 'MULTI';
   const primarySalesValue = isUnlinkedSectorFilter ? kpis.totalSourceSales : kpis.privateMarketsSales;
   const primaryNetSalesValue = isUnlinkedSectorFilter
     ? (kpis.totalSourceNetSales ?? 0)
@@ -272,8 +274,10 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
 
   const primarySalesLabel = isUnlinkedSectorFilter
     ? 'مبيعات السجلات غير المرتبطة بقطاع'
-    : isSingleSectorFilter
-      ? `مبيعات قطاع ${sectorFilter}`
+    : isSingleOrMultiSectorFilter
+      ? parsedSector.sectors.length === 1
+        ? `مبيعات قطاع ${parsedSector.sectors[0]}`
+        : `مبيعات: ${formatSectorFilterSummary(sectorFilter, { maxInline: 2 })}`
       : 'مبيعات الأسواق الخاصة';
 
   const salesCard = formatMillionOrFull(primarySalesValue);

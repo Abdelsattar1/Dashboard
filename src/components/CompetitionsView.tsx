@@ -29,6 +29,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatNum } from '../utils/format';
+import { parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 
 interface CompetitionsViewProps {
@@ -100,8 +101,10 @@ function formatClassALabel(classAType?: ClassAType, raw?: string): string {
 
 function getSectorItemCategoryLabel(cat: CompetitionCatalogItem | undefined, selectedSector: string): string {
   if (!cat) return '';
-  if (selectedSector === 'التوب ريتيل') return cat.topRetailCategory || cat.chainsCategory || '';
-  if (selectedSector === 'الجيش') return cat.armyCategory || cat.chainsCategory || '';
+  const parsed = parseSectorFilter(selectedSector);
+  const single = parsed.mode === 'MULTI' && parsed.sectors.length === 1 ? parsed.sectors[0] : '';
+  if (single === 'التوب ريتيل') return cat.topRetailCategory || cat.chainsCategory || '';
+  if (single === 'الجيش') return cat.armyCategory || cat.chainsCategory || '';
   return cat.chainsCategory || cat.topRetailCategory || cat.armyCategory || '';
 }
 
@@ -856,10 +859,12 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     if (!competition) return;
     const { meta, columns, exportRows, totalRow, itemRows } = getExportMeta();
 
+    const parsedSec = parseSectorFilter(selectedSector);
+    const singleSec = parsedSec.mode === 'MULTI' && parsedSec.sectors.length === 1 ? parsedSec.sectors[0] : '';
     const itemCategoryHeader =
-      selectedSector === 'التوب ريتيل'
+      singleSec === 'التوب ريتيل'
         ? 'تصنيف التوب ريتيل'
-        : selectedSector === 'الجيش'
+        : singleSec === 'الجيش'
           ? 'تصنيف الجيش'
           : 'الفئة / التصنيف';
 

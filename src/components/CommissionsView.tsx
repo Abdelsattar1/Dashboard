@@ -23,7 +23,9 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatPctOneDecimal } from '../utils/format';
+import { parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
+import { SectorMultiSelect } from './SectorMultiSelect';
 
 interface CommissionsViewProps {
   data: CommissionsAnalyticsResponse | null;
@@ -99,7 +101,11 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
     }
   }, [data?.rules]);
 
-  const effectiveSector = selectedSector === 'UNLINKED' ? 'ALL' : selectedSector;
+  const parsedEffectiveSector = useMemo(() => {
+    const parsed = parseSectorFilter(selectedSector);
+    return parsed.mode === 'UNLINKED' ? parseSectorFilter('ALL') : parsed;
+  }, [selectedSector]);
+  const effectiveSector = parsedEffectiveSector.raw;
 
   useEffect(() => {
     setSupervisorFilter('ALL');
@@ -127,11 +133,12 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
   }, [authorizedSectors, evaluatedParticipants]);
 
   const participantsBySector = useMemo(() => {
-    if (effectiveSector === 'ALL') return evaluatedParticipants;
+    if (parsedEffectiveSector.mode === 'ALL') return evaluatedParticipants;
+    const selectedSet = new Set(parsedEffectiveSector.sectors);
     return evaluatedParticipants.filter(
-      (p) => p.managedSectors.includes(effectiveSector) || p.sectorName === effectiveSector
+      (p) => p.managedSectors.some((s) => selectedSet.has(s)) || selectedSet.has(p.sectorName)
     );
-  }, [evaluatedParticipants, effectiveSector]);
+  }, [evaluatedParticipants, parsedEffectiveSector]);
 
   const supervisorOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -749,19 +756,14 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2.5 flex-1">
             {authorizedSectors.length > 1 && (
-              <select
-                aria-label="القطاع"
+              <SectorMultiSelect
+                compact
+                ariaLabel="القطاع"
+                allLabel="جميع القطاعات"
+                options={sectorOptions}
                 value={effectiveSector}
-                onChange={(e) => onSectorChange(e.target.value)}
-                className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700"
-              >
-                <option value="ALL">جميع القطاعات</option>
-                {sectorOptions.map((sec) => (
-                  <option key={sec} value={sec}>
-                    {sec}
-                  </option>
-                ))}
-              </select>
+                onChange={onSectorChange}
+              />
             )}
 
             <select

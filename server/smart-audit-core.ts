@@ -512,23 +512,25 @@ export function runSmartAudit(
 
     // 2b. Check duplicate branch records in `branches` table & branch/rep parity
     const batchBranches = db
-      .prepare(`SELECT id, branch_code, branch_name, sector_name, rep_code FROM branches WHERE batch_id = ?`)
+      .prepare(`SELECT id, branch_code, branch_name, sector_name, rep_code, COALESCE(period_key, '') AS period_key FROM branches WHERE batch_id = ?`)
       .all(activeBatch.id) as Array<{
       id: number;
       branch_code: string;
       branch_name: string;
       sector_name: string;
       rep_code: string | null;
+      period_key: string;
     }>;
     const seenBranchCodes = new Map<string, number>();
     const dupBranchDetails: string[] = [];
     for (const br of batchBranches) {
       const code = normalizeCode(br.branch_code);
       const sec = canonicalizeSectorName(br.sector_name);
+      const pKey = String(br.period_key || '').trim();
       if (!code) continue;
-      const key = `${sec}::${code}`;
+      const key = `${sec}::${code}::${pKey}`;
       if (seenBranchCodes.has(key)) {
-        dupBranchDetails.push(`كود مكرر ${code} في قطاع ${sec} (${br.branch_name})`);
+        dupBranchDetails.push(`كود مكرر ${code} في قطاع ${sec}${pKey ? ` (فترة ${pKey})` : ''} (${br.branch_name})`);
       } else {
         seenBranchCodes.set(key, br.id);
       }
@@ -1132,7 +1134,7 @@ export function executeAutoFix(
       backupId = Number(res.lastInsertRowid);
     } else if (actionType === 'FIX_DUPLICATE_BRANCH_RECORDS') {
       if (!activeBatch) throw new Error('لا توجد دفعة بيانات نشطة');
-      const allBranches = db.prepare(`SELECT * FROM branches WHERE batch_id = ? ORDER BY id ASC`).all(activeBatch.id) as Array<{
+      const allBranches = db.prepare(`SELECT *, COALESCE(period_key, '') AS period_key FROM branches WHERE batch_id = ? ORDER BY id ASC`).all(activeBatch.id) as Array<{
         id: number;
         batch_id: number;
         branch_code: string;
@@ -1144,11 +1146,13 @@ export function executeAutoFix(
         rep_code: string | null;
         rep_name: string;
         supervisor_name: string;
+        period_key: string;
       }>;
       const keepMap = new Map<string, (typeof allBranches)[number]>();
       const deleteIds: number[] = [];
       for (const b of allBranches) {
-        const key = `${canonicalizeSectorName(b.sector_name)}::${normalizeCode(b.branch_code)}`;
+        const pKey = String(b.period_key || '').trim();
+        const key = `${canonicalizeSectorName(b.sector_name)}::${normalizeCode(b.branch_code)}::${pKey}`;
         const existing = keepMap.get(key);
         if (!existing) {
           keepMap.set(key, { ...b });
@@ -1441,14 +1445,15 @@ export function rollbackAutoFix(
         rep_code: string | null;
         rep_name: string;
         supervisor_name: string;
+        period_key?: string;
       }>) || [];
       db.prepare(`DELETE FROM branches WHERE batch_id = ?`).run(batchId);
       const ins = db.prepare(
-        `INSERT INTO branches (id, batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO branches (id, batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name, period_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const b of branches) {
-        ins.run(b.id, b.batch_id, b.branch_code, b.branch_name, b.sector_name, b.branch_target, b.chain_code, b.chain_name, b.rep_code, b.rep_name, b.supervisor_name);
+        ins.run(b.id, b.batch_id, b.branch_code, b.branch_name, b.sector_name, b.branch_target, b.chain_code, b.chain_name, b.rep_code, b.rep_name, b.supervisor_name, b.period_key || '');
       }
     } else if (backup.action_type === 'FIX_DUPLICATE_ITEM_CATALOG') {
       const batchId = Number(snap.batchId);

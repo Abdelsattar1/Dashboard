@@ -23,6 +23,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum } from '../utils/format';
+import { formatSectorFilterSummary, parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 
 interface ItemsViewProps {
@@ -628,7 +629,10 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span>
-                القطاع: <span className="font-semibold text-slate-700">{selectedSector === 'ALL' ? 'جميع القطاعات' : selectedSector}</span>
+                القطاع:{' '}
+                <span className="font-semibold text-slate-700">
+                  {formatSectorFilterSummary(selectedSector, { maxInline: 2 })}
+                </span>
               </span>
               <span aria-hidden="true">·</span>
               <span>
@@ -721,6 +725,8 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                       ) : (
                         filteredEmployeeOptions.map((opt) => {
                           const isSelected = employeeFilter === opt.key;
+                          const parsedSec = parseSectorFilter(selectedSector);
+                          const showOptSector = parsedSec.mode !== 'MULTI' || parsedSec.sectors.length > 1;
                           return (
                             <button
                               key={opt.key}
@@ -735,12 +741,12 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                             >
                               <div className="min-w-0">
                                 <div className="truncate">{opt.name}</div>
-                                {(opt.code || selectedJobTitle === 'ALL' || selectedSector === 'ALL') && (
+                                {(opt.code || selectedJobTitle === 'ALL' || showOptSector) && (
                                   <div className="text-[11px] text-slate-500 truncate">
                                     {[
                                       opt.code ? `كود ${opt.code}` : '',
                                       selectedJobTitle === 'ALL' ? opt.jobTitle : '',
-                                      selectedSector === 'ALL' ? opt.sectorName : '',
+                                      showOptSector ? opt.sectorName : '',
                                     ]
                                       .filter(Boolean)
                                       .join(' · ')}
