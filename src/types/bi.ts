@@ -702,6 +702,7 @@ export interface SmartAuditReport {
   findings: AuditFinding[];
   runtimeErrors: RuntimeErrorLog[];
   backups: AuditFixBackup[];
+  comprehensiveAudit?: ComprehensiveAuditReport;
 }
 
 export type ReturnsBonusDetectionMode = 'zero_sales_or_net' | 'zero_sales_and_net';

@@ -6167,7 +6167,35 @@ function runTests() {
     'Lowest financial impact unmatched branch must be at the end of the full list'
   );
 
-  console.log('All Sales BI Engine tests PASSED (44/44 assertion groups verified).');
+  // =========================================================================
+  // 45. Smart Auditor (runSmartAudit) exposes full 6-Level Audit for active batch
+  // =========================================================================
+  assert.equal(auditFullRep.canCommit, true);
+  commitValidatedImport(auditFullDb, auditFullRep.validationToken, { id: 1, fullName: 'مدير النظام' });
+  const smartAuditRes = runSmartAudit(auditFullDb, adminUser);
+  assert.ok(smartAuditRes.comprehensiveAudit, 'runSmartAudit must include comprehensiveAudit for active batch');
+  assert.equal(smartAuditRes.comprehensiveAudit.levels.length, 6, 'All 6 audit levels must be present');
+  const smartBranchLevel = smartAuditRes.comprehensiveAudit.levels.find((l) => l.key === 'branch');
+  assert.ok(smartBranchLevel, 'Branch level must exist in Smart Audit report');
+  assert.equal(smartBranchLevel.distinctIssueCount, 35, 'Active-batch Smart Audit must count all 35 unmatched branches');
+  assert.equal(smartBranchLevel.examples.length, 35, 'Active-batch Smart Audit must return ALL 35 examples (no 20-row slice)');
+  assert.equal(
+    smartBranchLevel.examples[0].codeOrName.startsWith('65000035'),
+    true,
+    'Active-batch Smart Audit examples must be sorted descending by financial impact'
+  );
+  assert.equal(
+    smartBranchLevel.examples[34].codeOrName.startsWith('65000001'),
+    true,
+    'Lowest impact branch must appear last in full Smart Audit list'
+  );
+  assert.equal(
+    smartBranchLevel.affectedSalesValue,
+    63000,
+    'Sum of 100+200+...+3500 must equal 63,000 EGP'
+  );
+
+  console.log('All Sales BI Engine tests PASSED (45/45 assertion groups verified).');
 }
 
 runTests();

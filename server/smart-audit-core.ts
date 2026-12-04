@@ -19,6 +19,7 @@ import {
 } from './analytics-engine.ts';
 import { getCompetitionAnalytics, listCompetitions, saveCompetitionTargets } from './competitions-engine.ts';
 import {
+  buildActiveBatchComprehensiveAudit,
   canonicalizeSectorName,
   normalizeArabic,
   normalizeCode,
@@ -395,7 +396,7 @@ export function runSmartAudit(
       category: 'numeric_integrity',
       fixType: 'auto_fixable',
       affectedArea: 'جداول المبيعات والأهداف',
-      details: badDbNumericDetails.slice(0, 10),
+      details: badDbNumericDetails,
       autoFixAction: 'FIX_NON_FINITE_NUMBERS',
       autoFixLabel: 'تنظيف وتصحيح القيم الرقمية تلقائياً (مع نسخة احتياطية)',
     });
@@ -431,7 +432,7 @@ export function runSmartAudit(
       category: 'numeric_integrity',
       fixType: 'code_fix_required',
       affectedArea: 'محرك التحليلات / المسابقات',
-      details: computedBadValues.slice(0, 10),
+      details: computedBadValues,
       readyPrompt: [
         'أصلح ظهور قيم NaN أو Infinity في مخرجات الحسابات بالخادم (server/analytics-engine.ts أو server/competitions-engine.ts):',
         `- القيم المكتشفة: ${computedBadValues.slice(0, 5).join(' | ')}`,
@@ -501,7 +502,7 @@ export function runSmartAudit(
         category: 'data_consistency',
         fixType: 'code_fix_required',
         affectedArea: 'لوحة المعلومات / تحليل فئات الأصناف',
-        details: sectorMismatchDetails.slice(0, 10),
+        details: sectorMismatchDetails,
         readyPrompt: [
           'راجع منطق تجميع القطاعات في server/analytics-engine.ts لإصلاح تفاوت الإجماليات التالي:',
           ...sectorMismatchDetails.slice(0, 6).map((d) => `- ${d}`),
@@ -546,7 +547,7 @@ export function runSmartAudit(
         category: 'data_consistency',
         fixType: 'auto_fixable',
         affectedArea: 'تاب الفروع / جهاز البيع',
-        details: dupBranchDetails.slice(0, 10),
+        details: dupBranchDetails,
         autoFixAction: 'FIX_DUPLICATE_BRANCH_RECORDS',
         autoFixLabel: 'دمج وإزالة صفوف الفروع المكررة تلقائياً',
       });
@@ -606,7 +607,7 @@ export function runSmartAudit(
         category: 'data_consistency',
         fixType: 'auto_fixable',
         affectedArea: 'تعريف الأصناف / مسابقات',
-        details: dupItemDetails.slice(0, 10),
+        details: dupItemDetails,
         autoFixAction: 'FIX_DUPLICATE_ITEM_CATALOG',
         autoFixLabel: 'تنظيف وتوحيد الأصناف المكررة تلقائياً',
       });
@@ -659,7 +660,6 @@ export function runSmartAudit(
       fixType: 'auto_fixable',
       affectedArea: 'تبويب مسابقات',
       details: desyncedCompTargets
-        .slice(0, 10)
         .map((r) => `${r.participant_key}: مسجل=${r.target_qty} بينما (صناعى+تجارى)=${(r.industrial_target_qty + r.commercial_target_qty).toFixed(3)}`),
       autoFixAction: 'FIX_SYNC_COMPETITION_TARGET_TOTALS',
       autoFixLabel: 'مزامنة إجماليات أهداف المسابقات تلقائياً',
@@ -1000,6 +1000,8 @@ export function runSmartAudit(
       now
     );
 
+  const comprehensiveAudit = activeBatch ? buildActiveBatchComprehensiveAudit(db) : undefined;
+
   return {
     runId: Number(insertRun.lastInsertRowid),
     ranAt: now,
@@ -1014,6 +1016,7 @@ export function runSmartAudit(
     findings,
     runtimeErrors,
     backups: listAuditBackups(db),
+    comprehensiveAudit,
   };
 }
 

@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardCopy,
   Clock,
+  FileSpreadsheet,
   History,
   Info,
   RefreshCw,
@@ -16,7 +17,9 @@ import {
 } from 'lucide-react';
 import type { AuditFinding, AuditSeverity, AutoFixActionType, SmartAuditReport } from '../types/bi';
 import { apiRequest } from '../utils/api';
+import { exportFullComprehensiveAuditToExcel } from '../utils/audit-exporters';
 import { formatDateTime } from '../utils/format';
+import { ComprehensiveAuditPanel } from './ComprehensiveAuditPanel';
 
 interface SmartAuditorViewProps {
   onDataMutated: () => void;
@@ -245,6 +248,22 @@ export const SmartAuditorView: React.FC<SmartAuditorViewProps> = ({ onDataMutate
 
           <button
             type="button"
+            onClick={() =>
+              report?.comprehensiveAudit &&
+              exportFullComprehensiveAuditToExcel(
+                report.comprehensiveAudit,
+                report.activeBatchFilename || undefined
+              )
+            }
+            disabled={!report?.comprehensiveAudit}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            <span>تصدير تقرير الفحص الكامل Excel</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => runAudit(false)}
             disabled={running}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
@@ -379,6 +398,19 @@ export const SmartAuditorView: React.FC<SmartAuditorViewProps> = ({ onDataMutate
             </div>
           </div>
 
+          {/* Comprehensive 6-Level Diagnostic Audit */}
+          {report.comprehensiveAudit && (
+            <ComprehensiveAuditPanel
+              audit={report.comprehensiveAudit}
+              sourceName={report.activeBatchFilename || undefined}
+              title="الفحص التشخيصي الشامل لمستويات النظام الستة"
+              collapsible={false}
+              defaultPanelOpen={true}
+              defaultExpandWarningLevels={true}
+              variant="card"
+            />
+          )}
+
           {/* Findings List */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -462,7 +494,7 @@ export const SmartAuditorView: React.FC<SmartAuditorViewProps> = ({ onDataMutate
                       </div>
 
                       {finding.details.length > 0 && (
-                        <ul className="space-y-1 bg-white border border-slate-200 rounded-lg p-3 text-[11px] text-slate-700 font-num">
+                        <ul className="space-y-1 max-h-[240px] overflow-y-auto bg-white border border-slate-200 rounded-lg p-3 text-[11px] text-slate-700 font-num">
                           {finding.details.map((d, idx) => (
                             <li key={idx} className="break-words">
                               • {d}
