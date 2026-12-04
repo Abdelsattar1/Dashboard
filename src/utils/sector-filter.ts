@@ -128,3 +128,17 @@ export function formatSectorFilterExportTag(input?: string | string[] | null): s
   if (parsed.sectors.length === 2) return `${parsed.sectors[0]}_${parsed.sectors[1]}`;
   return `${parsed.sectors.length}_قطاعات_${parsed.sectors[0]}`;
 }
+
+export function reconcileCascadingFilterValue(
+  currentValue: string,
+  validValues: readonly string[],
+  normalizer?: (v: string) => string
+): string {
+  if (!currentValue || currentValue === 'ALL') return 'ALL';
+  const norm = normalizer ?? ((v: string) => v.trim());
+  const target = norm(currentValue);
+  if (!target) return 'ALL';
+  const match = validValues.find((v) => norm(v) === target);
+  return match !== undefined ? match : 'ALL';
+}
+

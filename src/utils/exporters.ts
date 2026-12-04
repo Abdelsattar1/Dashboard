@@ -1,15 +1,20 @@
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
-import cairoArabic400Url from '@fontsource/cairo/files/cairo-arabic-400-normal.woff2?url';
-import cairoArabic700Url from '@fontsource/cairo/files/cairo-arabic-700-normal.woff2?url';
-import cairoLatin400Url from '@fontsource/cairo/files/cairo-latin-400-normal.woff2?url';
-import cairoLatin700Url from '@fontsource/cairo/files/cairo-latin-700-normal.woff2?url';
 import {
   formatSectorFilterExportTag,
   formatSectorFilterSummary,
   parseSectorFilter,
 } from './sector-filter';
+
+let cachedFontUrlsPromise: Promise<typeof import('./pdf-font-urls')> | null = null;
+
+function getCairoFontUrls(): Promise<typeof import('./pdf-font-urls')> {
+  if (!cachedFontUrlsPromise) {
+    cachedFontUrlsPromise = import('./pdf-font-urls');
+  }
+  return cachedFontUrlsPromise;
+}
 
 export type ExportColumnType = 'string' | 'currency' | 'number' | 'percent' | 'qty' | 'integer';
 
@@ -500,6 +505,8 @@ async function getEmbeddedSvgFontCss(): Promise<string> {
   if (!cachedSvgFontCssPromise) {
     cachedSvgFontCssPromise = (async () => {
       try {
+        const { cairoArabic400Url, cairoArabic700Url, cairoLatin400Url, cairoLatin700Url } =
+          await getCairoFontUrls();
         const [ar400, ar700, lat400, lat700] = await Promise.all([
           fetchAsBase64DataUri(cairoArabic400Url, 'font/woff2'),
           fetchAsBase64DataUri(cairoArabic700Url, 'font/woff2'),
@@ -680,6 +687,8 @@ export async function exportToPdf(params: ExportToPdfParams): Promise<void> {
   const headerFooterReserve = 42;
   const maxBodyHeight = pagePxH - headerFooterReserve;
 
+  const { cairoArabic400Url, cairoArabic700Url, cairoLatin400Url, cairoLatin700Url } =
+    await getCairoFontUrls();
   const toAbsUrl = (u: string) => new URL(u, window.location.href).href;
   const exportTime = getExportDateTimeDisplay();
 

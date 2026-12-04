@@ -702,7 +702,6 @@ export default function App() {
                   allowUnlinked={isAdmin}
                   onChange={(nextSector) => {
                     setSectorFilter(nextSector);
-                    setJobTitleFilter('ALL');
                   }}
                 />
               )}

@@ -14,7 +14,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
-import { parseSectorFilter } from '../utils/sector-filter';
+import { parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';
 
@@ -115,15 +115,8 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
   const selectedSectorSet = useMemo(() => new Set(parsedEffectiveSector.sectors), [parsedEffectiveSector]);
 
   useEffect(() => {
-    setSupervisorFilter('ALL');
-    setChainFilter('ALL');
-    setRepFilter('ALL');
     setPage(1);
-  }, [effectiveSector]);
-
-  useEffect(() => {
-    setPage(1);
-  }, [supervisorFilter, chainFilter, repFilter, movementFilter, search, bonusMode, estimateBonusValue, source, startDate, endDate]);
+  }, [effectiveSector, supervisorFilter, chainFilter, repFilter, movementFilter, search, bonusMode, estimateBonusValue, source, startDate, endDate]);
 
   const rawRows = data?.rows ?? [];
   const scopeBuckets = data?.scopeBuckets ?? [];
@@ -214,6 +207,29 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
       .map(([key, info]) => ({ key, ...info }))
       .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
   }, [rowsByChain]);
+
+  useEffect(() => {
+    if (loading || supervisorFilter === 'ALL') return;
+    const nextSup = reconcileCascadingFilterValue(supervisorFilter, supervisorOptions, normalizeText);
+    if (nextSup !== supervisorFilter) {
+      setSupervisorFilter(nextSup);
+    }
+  }, [loading, supervisorOptions, supervisorFilter]);
+
+  useEffect(() => {
+    if (loading || chainFilter === 'ALL') return;
+    const nextChain = reconcileCascadingFilterValue(chainFilter, chainOptions, normalizeText);
+    if (nextChain !== chainFilter) {
+      setChainFilter(nextChain);
+    }
+  }, [loading, chainOptions, chainFilter]);
+
+  useEffect(() => {
+    if (loading || repFilter === 'ALL') return;
+    if (!repOptions.some((r) => r.key === repFilter)) {
+      setRepFilter('ALL');
+    }
+  }, [loading, repOptions, repFilter]);
 
   // Compute gross sales denominator & total net sales across the exact active cascading scope
   const scopeDenominator = useMemo(() => {
@@ -933,8 +949,6 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
             value={supervisorFilter}
             onChange={(e) => {
               setSupervisorFilter(e.target.value);
-              setChainFilter('ALL');
-              setRepFilter('ALL');
             }}
             className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700"
           >
@@ -951,7 +965,6 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
             value={chainFilter}
             onChange={(e) => {
               setChainFilter(e.target.value);
-              setRepFilter('ALL');
             }}
             className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700"
           >

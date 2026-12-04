@@ -107,13 +107,15 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
     setSaveError(null);
   }, [selectedSector, selectedJobTitle, effectiveSource]);
 
-  // Reset cascading employee & category filters when parent Sector, Job Title, Source, or Reset button triggers
+  // Reset cascading employee & category filters only on explicit global reset signal
   useEffect(() => {
+    if (filterResetSignal === 0) return;
     setEmployeeFilter('ALL');
     setEmpSearch('');
     setEmpDropdownOpen(false);
     setCategoryFilter('ALL');
-  }, [selectedSector, selectedJobTitle, effectiveSource, filterResetSignal]);
+    setSearch('');
+  }, [filterResetSignal]);
 
   // Close employee dropdown when clicking outside or pressing Escape
   useEffect(() => {
@@ -240,10 +242,11 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
 
   // If data refresh drops the selected employee from current scope, reset cleanly to ALL
   useEffect(() => {
+    if (loading) return;
     if (employeeFilter !== 'ALL' && !employeeOptions.some((o) => o.key === employeeFilter)) {
       setEmployeeFilter('ALL');
     }
-  }, [employeeOptions, employeeFilter]);
+  }, [loading, employeeOptions, employeeFilter]);
 
   const filteredEmployeeOptions = useMemo(() => {
     const qNorm = normalizeArabicCompact(empSearch);
@@ -289,10 +292,11 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
   }, [liveRows, employeeFilter]);
 
   useEffect(() => {
+    if (loading) return;
     if (categoryFilter !== 'ALL' && !categoryOptions.includes(categoryFilter)) {
       setCategoryFilter('ALL');
     }
-  }, [categoryOptions, categoryFilter]);
+  }, [loading, categoryOptions, categoryFilter]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();

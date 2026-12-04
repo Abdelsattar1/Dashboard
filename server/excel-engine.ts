@@ -4375,7 +4375,7 @@ export function validateExcelBuffer(
         affectedSalesValue,
         distinctIssueCount,
         summaryMessage,
-        examples: examplesArr.slice(0, 20),
+        examples: examplesArr,
       };
     };
 

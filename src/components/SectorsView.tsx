@@ -1,11 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { AggregationMetricRow, DepartmentChainRow, SalesSource, SectorMetricRow } from '../types/bi';
 import { formatEGP, formatNum, formatPct, formatPctOneDecimal } from '../utils/format';
 import {
+  encodeSectorFilter,
   formatSectorFilterSummary,
   matchesSectorFilter,
   parseSectorFilter,
+  reconcileCascadingFilterValue,
 } from '../utils/sector-filter';
 import {
   buildActiveFilterMeta,
@@ -88,6 +90,22 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
     }
     return Array.from(map.values());
   }, [chains, parsedLocalSector]);
+
+  useEffect(() => {
+    if (loading || availableSectors.length === 0 || parsedLocalSector.mode !== 'MULTI') return;
+    const valid = parsedLocalSector.sectors.filter((s) => availableSectors.includes(s));
+    if (valid.length !== parsedLocalSector.sectors.length) {
+      setSectorFilter(valid.length > 0 ? encodeSectorFilter(valid) : 'ALL');
+    }
+  }, [loading, availableSectors, parsedLocalSector]);
+
+  useEffect(() => {
+    if (loading || supervisorFilter === 'ALL') return;
+    const nextSup = reconcileCascadingFilterValue(supervisorFilter, availableSupervisors, normalizeArabicText);
+    if (nextSup !== supervisorFilter) {
+      setSupervisorFilter(nextSup);
+    }
+  }, [loading, availableSupervisors, supervisorFilter]);
 
   const visibleSectors = useMemo(() => {
     if (parsedLocalSector.mode === 'ALL') return sectors;
@@ -510,7 +528,6 @@ export const SectorsView: React.FC<SectorsViewProps> = ({
               value={sectorFilter}
               onChange={(nextSector) => {
                 setSectorFilter(nextSector);
-                setSupervisorFilter('ALL');
               }}
             />
 

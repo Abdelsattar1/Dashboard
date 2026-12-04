@@ -1998,8 +1998,8 @@ export function getRepsAnalytics(
   const effectiveMode: RepTargetMode =
     params.targetMode === 'manual' ? 'manual' : params.targetMode === 'auto' ? 'auto' : getSavedRepTargetMode(db);
 
-  const catSectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
-  const catSelectedSet = new Set(catSectorFilter.sectors);
+  const repSectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
+  const repSelectedSet = new Set(repSectorFilter.sectors);
 
   const manualExactMap = new Map<string, number>();
   const manualTrimmedMap = new Map<string, number>();
@@ -2983,8 +2983,8 @@ export function getItemCategoriesAnalytics(
   const authorizedSectors = user.role === 'admin' ? [...ORIGINAL_SECTORS] : scope.authorizedSectors;
   const authSectorSet = new Set(authorizedSectors);
 
-  const repSectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
-  const repSelectedSet = new Set(repSectorFilter.sectors);
+  const catSectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
+  const catSelectedSet = new Set(catSectorFilter.sectors);
 
   const selectedJobTitle =
     params.jobTitle && params.jobTitle !== 'ALL' && params.jobTitle !== 'undefined' && params.jobTitle !== 'null'

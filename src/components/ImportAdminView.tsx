@@ -26,14 +26,23 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  ComprehensiveAuditReport,
   ImportBatchHistoryItem,
   ImportValidationReport,
   SourceMismatchDocSample,
   SupabaseStatusResponse,
   UserProfile,
   UserRole,
+  ValidationDiagnosticLevel,
 } from '../types/bi';
 import { apiRequest, downloadProtectedFile } from '../utils/api';
+import {
+  buildExportFilename,
+  exportToExcel,
+  type ExcelSheetSpec,
+  type ExportColumn,
+  type ExportRowData,
+} from '../utils/exporters';
 import { formatDateTime, formatEGP, formatNum } from '../utils/format';
 import { getRoleLabel, getRolePermissionsHint } from '../utils/roles';
 import { SUPABASE_SCHEMA_SQL } from '../utils/supabase-sql';
@@ -375,6 +384,196 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   const toggleSectorInList = (list: string[], setter: (v: string[]) => void, sector: string) => {
     if (list.includes(sector)) setter(list.filter((s) => s !== sector));
     else setter([...list, sector]);
+  };
+
+  const handleExportAuditLevelExcel = (lvl: ValidationDiagnosticLevel) => {
+    const columns: ExportColumn[] = [
+      { header: 'الكود / الاسم المحدد', key: 'codeOrName', type: 'string', minWidth: 28 },
+      { header: 'نوع الخلل أو النقص', key: 'issueType', type: 'string', minWidth: 28 },
+      { header: 'التفاصيل والمصدر', key: 'detail', type: 'string', minWidth: 40 },
+      { header: 'عدد السجلات المتأثرة', key: 'recordCount', type: 'integer', minWidth: 16 },
+      { header: 'القيمة المالية المتأثرة', key: 'salesValue', type: 'currency', minWidth: 20 },
+    ];
+    const rows: ExportRowData[] = lvl.examples.map((ex) => ({
+      codeOrName: ex.codeOrName,
+      issueType: ex.issueType,
+      detail: ex.detail,
+      recordCount: ex.recordCount,
+      salesValue: ex.salesValue,
+    }));
+    const totalRecordCount = lvl.examples.reduce((s, ex) => s + ex.recordCount, 0);
+    const totalSalesValue = Number(lvl.examples.reduce((s, ex) => s + ex.salesValue, 0).toFixed(2));
+    const sourceTag = report?.filename ? report.filename.replace(/\.[^.]+$/, '') : undefined;
+
+    exportToExcel({
+      filename: buildExportFilename(`فحص_${lvl.title}`, [sourceTag], 'xlsx'),
+      sheets: [
+        {
+          name: lvl.title,
+          title: `تقرير الفحص التشخيصي — ${lvl.title}`,
+          subtitle: `${lvl.subtitle}${report?.filename ? ` | الملف: ${report.filename}` : ''}`,
+          summaryPairs: [
+            { label: 'اسم الملف المفحوص', value: report?.filename || '—', type: 'string' },
+            { label: 'إجمالي السجلات المفحوصة', value: lvl.checkedRecords, type: 'integer' },
+            { label: 'عدد القيم / الأكواد غير المطابقة', value: lvl.examples.length, type: 'integer' },
+            { label: 'إجمالي السجلات المتأثرة', value: totalRecordCount, type: 'integer' },
+            { label: 'إجمالي القيمة المالية المتأثرة', value: totalSalesValue, type: 'currency' },
+          ],
+          columns,
+          rows,
+          totalRow: {
+            codeOrName: `الإجمالي (${formatNum(lvl.examples.length)} قيمة / كود)`,
+            issueType: lvl.title,
+            detail: 'إجمالي القيم والسجلات غير المطابقة في هذا المستوى',
+            recordCount: totalRecordCount,
+            salesValue: totalSalesValue,
+          },
+        },
+      ],
+    });
+  };
+
+  const handleExportFullAuditExcel = (audit: ComprehensiveAuditReport, filename: string) => {
+    const levelCols: ExportColumn[] = [
+      { header: 'الكود / الاسم المحدد', key: 'codeOrName', type: 'string', minWidth: 28 },
+      { header: 'نوع الخلل أو النقص', key: 'issueType', type: 'string', minWidth: 28 },
+      { header: 'التفاصيل والمصدر', key: 'detail', type: 'string', minWidth: 40 },
+      { header: 'عدد السجلات المتأثرة', key: 'recordCount', type: 'integer', minWidth: 16 },
+      { header: 'القيمة المالية المتأثرة', key: 'salesValue', type: 'currency', minWidth: 20 },
+    ];
+
+    const totalFinancialImpact = Number(
+      audit.levels.reduce((s, l) => s + l.affectedSalesValue, 0).toFixed(2)
+    );
+    const totalDistinctIssues = audit.levels.reduce((s, l) => s + l.examples.length, 0);
+
+    const summarySheet: ExcelSheetSpec = {
+      name: 'ملخص المستويات الستة',
+      title: 'تقرير الفحص التشخيصي الشامل لمستويات النظام الستة',
+      subtitle: `الملف المفحوص: ${filename || '—'} | تاريخ الفحص: ${formatDateTime(audit.checkedAt)}`,
+      summaryPairs: [
+        { label: 'اسم الملف المفحوص', value: filename || '—', type: 'string' },
+        { label: 'المستويات السليمة', value: `${audit.cleanLevelsCount} / ${audit.levels.length}`, type: 'string' },
+        { label: 'المستويات ذات الملاحظات', value: audit.warningLevelsCount, type: 'integer' },
+        { label: 'إجمالي سجلات المبيعات المفحوصة', value: audit.totalSalesRecordsScanned, type: 'integer' },
+        { label: 'إجمالي المراجع التعريفية المفحوصة', value: audit.totalMasterEntitiesScanned, type: 'integer' },
+        { label: 'إجمالي الأكواد / الحالات غير المطابقة', value: totalDistinctIssues, type: 'integer' },
+        { label: 'إجمالي السجلات المتأثرة', value: audit.totalAffectedRecords, type: 'integer' },
+        { label: 'إجمالي القيمة المالية المتأثرة', value: totalFinancialImpact, type: 'currency' },
+      ],
+      columns: [
+        { header: 'المستوى', key: 'title', type: 'string', minWidth: 32 },
+        { header: 'الحالة', key: 'status', type: 'string', minWidth: 18 },
+        { header: 'السجلات المفحوصة', key: 'checkedRecords', type: 'integer', minWidth: 16 },
+        { header: 'السجلات المتأثرة', key: 'affectedRecords', type: 'integer', minWidth: 16 },
+        { header: 'عدد الحالات غير المطابقة', key: 'distinctIssueCount', type: 'integer', minWidth: 18 },
+        { header: 'القيمة المالية المتأثرة', key: 'affectedSalesValue', type: 'currency', minWidth: 20 },
+        { header: 'الوصف', key: 'subtitle', type: 'string', minWidth: 34 },
+        { header: 'ملخص النتيجة', key: 'summaryMessage', type: 'string', minWidth: 38 },
+      ],
+      rows: audit.levels.map((l) => ({
+        title: l.title,
+        status: l.hasIssues ? 'توجد ملاحظات' : 'سليم ومطابق',
+        checkedRecords: l.checkedRecords,
+        affectedRecords: l.affectedRecords,
+        distinctIssueCount: l.examples.length,
+        affectedSalesValue: l.affectedSalesValue,
+        subtitle: l.subtitle,
+        summaryMessage: l.summaryMessage,
+      })),
+      totalRow: {
+        title: 'الإجمالي العام',
+        status: audit.hasAnyIssues ? `${audit.warningLevelsCount} مستويات بملاحظات` : 'الكل سليم',
+        checkedRecords: audit.levels.reduce((s, l) => s + l.checkedRecords, 0),
+        affectedRecords: audit.totalAffectedRecords,
+        distinctIssueCount: totalDistinctIssues,
+        affectedSalesValue: totalFinancialImpact,
+        subtitle: '',
+        summaryMessage: '',
+      },
+    };
+
+    const sheets: ExcelSheetSpec[] = [summarySheet];
+
+    const consolidatedRows: ExportRowData[] = [];
+    for (const lvl of audit.levels) {
+      if (lvl.examples.length === 0) continue;
+      for (const ex of lvl.examples) {
+        consolidatedRows.push({
+          levelTitle: lvl.title,
+          codeOrName: ex.codeOrName,
+          issueType: ex.issueType,
+          detail: ex.detail,
+          recordCount: ex.recordCount,
+          salesValue: ex.salesValue,
+        });
+      }
+    }
+
+    if (consolidatedRows.length > 0) {
+      const consolidatedTotalRecords = consolidatedRows.reduce(
+        (s, r) => s + Number(r.recordCount || 0),
+        0
+      );
+      const consolidatedTotalSales = Number(
+        consolidatedRows.reduce((s, r) => s + Number(r.salesValue || 0), 0).toFixed(2)
+      );
+      sheets.push({
+        name: 'كافة الملاحظات المجمعة',
+        title: 'كافة القيم والأكواد غير المطابقة عبر جميع مستويات الفحص',
+        subtitle: `الملف المفحوص: ${filename || '—'} | إجمالي البنود: ${formatNum(consolidatedRows.length)}`,
+        columns: [
+          { header: 'مستوى الفحص', key: 'levelTitle', type: 'string', minWidth: 30 },
+          ...levelCols,
+        ],
+        rows: consolidatedRows,
+        totalRow: {
+          levelTitle: `الإجمالي (${formatNum(consolidatedRows.length)} بند)`,
+          codeOrName: '',
+          issueType: '',
+          detail: '',
+          recordCount: consolidatedTotalRecords,
+          salesValue: consolidatedTotalSales,
+        },
+      });
+    }
+
+    for (const lvl of audit.levels) {
+      if (lvl.examples.length === 0) continue;
+      const lvlRecords = lvl.examples.reduce((s, ex) => s + ex.recordCount, 0);
+      const lvlSales = Number(lvl.examples.reduce((s, ex) => s + ex.salesValue, 0).toFixed(2));
+      sheets.push({
+        name: lvl.title,
+        title: lvl.title,
+        subtitle: `${lvl.subtitle} | ${lvl.summaryMessage}`,
+        summaryPairs: [
+          { label: 'عدد القيم / الأكواد غير المطابقة', value: lvl.examples.length, type: 'integer' },
+          { label: 'إجمالي السجلات المتأثرة', value: lvlRecords, type: 'integer' },
+          { label: 'إجمالي القيمة المالية المتأثرة', value: lvlSales, type: 'currency' },
+        ],
+        columns: levelCols,
+        rows: lvl.examples.map((ex) => ({
+          codeOrName: ex.codeOrName,
+          issueType: ex.issueType,
+          detail: ex.detail,
+          recordCount: ex.recordCount,
+          salesValue: ex.salesValue,
+        })),
+        totalRow: {
+          codeOrName: `الإجمالي (${formatNum(lvl.examples.length)} قيمة / كود)`,
+          issueType: lvl.title,
+          detail: 'مجموع هذا المستوى',
+          recordCount: lvlRecords,
+          salesValue: lvlSales,
+        },
+      });
+    }
+
+    const baseName = filename ? filename.replace(/\.[^.]+$/, '') : undefined;
+    exportToExcel({
+      filename: buildExportFilename('تقرير_الفحص_الشامل_6_مستويات', [baseName], 'xlsx'),
+      sheets,
+    });
   };
 
   return (
@@ -1146,24 +1345,37 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                       </div>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setAuditPanelOpen((v) => !v)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-bold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
-                    >
-                      <span>{auditPanelOpen ? 'طي التقرير التشخيصي' : 'عرض التقرير التشخيصي'}</span>
-                      {auditPanelOpen ? (
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      )}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleExportFullAuditExcel(report.comprehensiveAudit!, report.filename)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" />
+                        <span>تصدير تقرير الفحص الكامل Excel</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setAuditPanelOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 text-[11px] font-bold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer"
+                      >
+                        <span>{auditPanelOpen ? 'طي التقرير التشخيصي' : 'عرض التقرير التشخيصي'}</span>
+                        {auditPanelOpen ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
                   </div>
 
                   {auditPanelOpen && (
                     <div className="grid grid-cols-1 gap-2.5">
                       {report.comprehensiveAudit.levels.map((lvl) => {
                         const isExpanded = Boolean(expandedAuditLevels[lvl.key]);
+                        const levelTotalRecords = lvl.examples.reduce((s, ex) => s + ex.recordCount, 0);
+                        const levelTotalSales = lvl.examples.reduce((s, ex) => s + ex.salesValue, 0);
                         return (
                           <div
                             key={lvl.key}
@@ -1202,7 +1414,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                                 </div>
                               </div>
 
-                              <div className="flex flex-wrap items-center gap-4 text-[11px] font-num shrink-0">
+                              <div className="flex flex-wrap items-center gap-3 text-[11px] font-num shrink-0">
                                 <div className="text-right">
                                   <div className="text-slate-400 text-[10px]">المتأثر / المفحوص</div>
                                   <div className={`font-bold ${lvl.hasIssues ? 'text-amber-900' : 'text-slate-700'}`}>
@@ -1216,63 +1428,91 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                                   </div>
                                 </div>
                                 {lvl.examples.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setExpandedAuditLevels((prev) => ({
-                                        ...prev,
-                                        [lvl.key]: !prev[lvl.key],
-                                      }))
-                                    }
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-amber-300 bg-amber-50/70 hover:bg-amber-100 text-amber-900 rounded-md cursor-pointer"
-                                  >
-                                    <span>
-                                      {isExpanded
-                                        ? 'إخفاء الأمثلة'
-                                        : `عرض الأمثلة (${formatNum(lvl.distinctIssueCount)})`}
-                                    </span>
-                                    {isExpanded ? (
-                                      <ChevronUp className="w-3.5 h-3.5" />
-                                    ) : (
-                                      <ChevronDown className="w-3.5 h-3.5" />
-                                    )}
-                                  </button>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleExportAuditLevelExcel(lvl)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-md cursor-pointer"
+                                      title="تصدير كافة القيم والأكواد غير المطابقة في هذا المستوى إلى Excel"
+                                    >
+                                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                                      <span>تصدير Excel</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedAuditLevels((prev) => ({
+                                          ...prev,
+                                          [lvl.key]: !prev[lvl.key],
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-amber-300 bg-amber-50/70 hover:bg-amber-100 text-amber-900 rounded-md cursor-pointer"
+                                    >
+                                      <span>
+                                        {isExpanded
+                                          ? `إخفاء القائمة (${formatNum(lvl.examples.length)})`
+                                          : `عرض الكل (${formatNum(lvl.examples.length)})`}
+                                      </span>
+                                      {isExpanded ? (
+                                        <ChevronUp className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <ChevronDown className="w-3.5 h-3.5" />
+                                      )}
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             </div>
 
                             {isExpanded && lvl.examples.length > 0 && (
-                              <div className="border-t border-amber-100 bg-slate-50/60 overflow-x-auto">
-                                <table className="w-full text-[11px] text-right border-collapse">
-                                  <thead className="bg-slate-100/70 text-slate-600 border-b border-slate-200">
-                                    <tr>
-                                      <th className="py-2 px-3">الكود / الاسم المحدد</th>
-                                      <th className="py-2 px-3">نوع الخلل أو النقص</th>
-                                      <th className="py-2 px-3">التفاصيل والمصدر</th>
-                                      <th className="py-2 px-2.5">السجلات المتأثرة</th>
-                                      <th className="py-2 px-3">القيمة المالية</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-slate-100 bg-white">
-                                    {lvl.examples.map((ex, idx) => (
-                                      <tr key={`${lvl.key}-${idx}`} className="hover:bg-slate-50/70">
-                                        <td className="py-2 px-3 font-bold font-num text-slate-900">{ex.codeOrName}</td>
-                                        <td className="py-2 px-3">
-                                          <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-[10px]">
-                                            {ex.issueType}
-                                          </span>
+                              <div className="border-t border-amber-100 bg-slate-50/60">
+                                <div className="max-h-[420px] overflow-auto">
+                                  <table className="w-full text-[11px] text-right border-collapse">
+                                    <thead className="sticky top-0 z-10 bg-slate-100 text-slate-700 border-b border-slate-200 shadow-[0_1px_0_0_rgba(226,232,240,1)]">
+                                      <tr>
+                                        <th className="py-2 px-3">#</th>
+                                        <th className="py-2 px-3">الكود / الاسم المحدد</th>
+                                        <th className="py-2 px-3">نوع الخلل أو النقص</th>
+                                        <th className="py-2 px-3">التفاصيل والمصدر</th>
+                                        <th className="py-2 px-2.5">السجلات المتأثرة</th>
+                                        <th className="py-2 px-3">القيمة المالية</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100 bg-white">
+                                      {lvl.examples.map((ex, idx) => (
+                                        <tr key={`${lvl.key}-${idx}`} className="hover:bg-slate-50/70">
+                                          <td className="py-2 px-3 font-num text-slate-400">{idx + 1}</td>
+                                          <td className="py-2 px-3 font-bold font-num text-slate-900">{ex.codeOrName}</td>
+                                          <td className="py-2 px-3">
+                                            <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold text-[10px]">
+                                              {ex.issueType}
+                                            </span>
+                                          </td>
+                                          <td className="py-2 px-3 text-slate-600">{ex.detail}</td>
+                                          <td className="py-2 px-2.5 font-num font-semibold text-slate-800">
+                                            {formatNum(ex.recordCount)}
+                                          </td>
+                                          <td className="py-2 px-3 font-num font-semibold text-slate-800" dir="ltr">
+                                            {ex.salesValue !== 0 ? formatEGP(ex.salesValue) : '—'}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                    <tfoot className="sticky bottom-0 z-10 bg-slate-100/95 text-slate-900 font-bold border-t border-slate-200">
+                                      <tr>
+                                        <td className="py-2 px-3" colSpan={4}>
+                                          الإجمالي ({formatNum(lvl.examples.length)} قيمة / كود غير مطابق)
                                         </td>
-                                        <td className="py-2 px-3 text-slate-600">{ex.detail}</td>
-                                        <td className="py-2 px-2.5 font-num font-semibold text-slate-800">
-                                          {formatNum(ex.recordCount)}
+                                        <td className="py-2 px-2.5 font-num">
+                                          {formatNum(levelTotalRecords)}
                                         </td>
-                                        <td className="py-2 px-3 font-num font-semibold text-slate-800" dir="ltr">
-                                          {ex.salesValue !== 0 ? formatEGP(ex.salesValue) : '—'}
+                                        <td className="py-2 px-3 font-num" dir="ltr">
+                                          {levelTotalSales !== 0 ? formatEGP(levelTotalSales) : '—'}
                                         </td>
                                       </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
+                                    </tfoot>
+                                  </table>
+                                </div>
                               </div>
                             )}
                           </div>

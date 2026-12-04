@@ -23,7 +23,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatPctOneDecimal } from '../utils/format';
-import { parseSectorFilter } from '../utils/sector-filter';
+import { parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';
 
@@ -107,11 +107,7 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
   }, [selectedSector]);
   const effectiveSector = parsedEffectiveSector.raw;
 
-  useEffect(() => {
-    setSupervisorFilter('ALL');
-    setChainFilter('ALL');
-    setRepFilter('ALL');
-  }, [effectiveSector]);
+  // Child filters reconcile cleanly against updated cascaded options below so active filters survive multi-sector updates
 
   // Re-evaluate all participants live whenever rulesDraft changes
   const evaluatedParticipants = useMemo<CommissionParticipantRow[]>(() => {
@@ -196,6 +192,29 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
       .map(([key, v]) => ({ key, ...v }))
       .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
   }, [participantsByChain]);
+
+  useEffect(() => {
+    if (loading || supervisorFilter === 'ALL') return;
+    const nextSup = reconcileCascadingFilterValue(supervisorFilter, supervisorOptions, normalizeText);
+    if (nextSup !== supervisorFilter) {
+      setSupervisorFilter(nextSup);
+    }
+  }, [loading, supervisorOptions, supervisorFilter]);
+
+  useEffect(() => {
+    if (loading || chainFilter === 'ALL') return;
+    const nextChain = reconcileCascadingFilterValue(chainFilter, chainOptions, normalizeText);
+    if (nextChain !== chainFilter) {
+      setChainFilter(nextChain);
+    }
+  }, [loading, chainOptions, chainFilter]);
+
+  useEffect(() => {
+    if (loading || repFilter === 'ALL') return;
+    if (!repOptions.some((r) => r.key === repFilter)) {
+      setRepFilter('ALL');
+    }
+  }, [loading, repOptions, repFilter]);
 
   const filteredParticipants = useMemo(() => {
     const q = normalizeText(search);
@@ -771,8 +790,6 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
               value={supervisorFilter}
               onChange={(e) => {
                 setSupervisorFilter(e.target.value);
-                setChainFilter('ALL');
-                setRepFilter('ALL');
               }}
               className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700"
             >
@@ -789,7 +806,6 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
               value={chainFilter}
               onChange={(e) => {
                 setChainFilter(e.target.value);
-                setRepFilter('ALL');
               }}
               className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700"
             >

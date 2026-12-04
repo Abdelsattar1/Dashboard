@@ -9,7 +9,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
-import { formatSectorFilterSummary, parseSectorFilter } from '../utils/sector-filter';
+import { formatSectorFilterSummary, parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';
 
@@ -113,12 +113,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
   }, [selectedSector]);
   const effectiveSector = parsedEffectiveSector.raw;
 
-  // Reset dependent child filters whenever parent sector changes
-  useEffect(() => {
-    setSupervisorFilter('ALL');
-    setChainFilter('ALL');
-    setRepFilter('ALL');
-  }, [effectiveSector]);
+  // Note: child filters reconcile against updated cascaded options below so valid selections survive sector additions/changes
 
   // 1. Branches scoped by Sector
   const branchesBySector = useMemo(() => {
@@ -211,6 +206,29 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
     return Array.from(map.values()).sort((a, b) => a.repName.localeCompare(b.repName, 'ar'));
   }, [branchesByChain]);
 
+  useEffect(() => {
+    if (loading || supervisorFilter === 'ALL') return;
+    const nextSup = reconcileCascadingFilterValue(supervisorFilter, supervisorOptions, normalizeArabicText);
+    if (nextSup !== supervisorFilter) {
+      setSupervisorFilter(nextSup);
+    }
+  }, [loading, supervisorOptions, supervisorFilter]);
+
+  useEffect(() => {
+    if (loading || chainFilter === 'ALL') return;
+    const nextChain = reconcileCascadingFilterValue(chainFilter, chainOptions, normalizeArabicText);
+    if (nextChain !== chainFilter) {
+      setChainFilter(nextChain);
+    }
+  }, [loading, chainOptions, chainFilter]);
+
+  useEffect(() => {
+    if (loading || repFilter === 'ALL') return;
+    if (!repOptions.some((r) => r.repCode === repFilter)) {
+      setRepFilter('ALL');
+    }
+  }, [loading, repOptions, repFilter]);
+
   // Branches scoped by all 4 interdependent filters + search
   const filteredBranches = useMemo(() => {
     const q = normalizeArabicText(search);
@@ -302,6 +320,11 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
   const filteredUnlinked = useMemo(() => {
     const q = search.trim().toLowerCase();
     return unlinkedRecords.filter((r) => {
+      if (parsedEffectiveSector.mode === 'MULTI') {
+        if (!r.resolvedSector || !parsedEffectiveSector.sectors.includes(r.resolvedSector)) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         r.soldToCode.toLowerCase().includes(q) ||
@@ -310,24 +333,18 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
         r.docNumber.toLowerCase().includes(q)
       );
     });
-  }, [unlinkedRecords, search]);
+  }, [unlinkedRecords, parsedEffectiveSector, search]);
 
   const handleSectorSelect = (val: string) => {
     onSectorChange(val);
-    setSupervisorFilter('ALL');
-    setChainFilter('ALL');
-    setRepFilter('ALL');
   };
 
   const handleSupervisorSelect = (val: string) => {
     setSupervisorFilter(val);
-    setChainFilter('ALL');
-    setRepFilter('ALL');
   };
 
   const handleChainSelect = (val: string) => {
     setChainFilter(val);
-    setRepFilter('ALL');
   };
 
   const handleResetFilters = () => {
@@ -379,7 +396,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
 
     const meta = buildActiveFilterMeta({
       source,
-      sector: effectiveSector,
+      sector: tab === 'unlinked' ? selectedSector : effectiveSector,
       startDate,
       endDate,
       extra: [
@@ -881,7 +898,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
                 tab === 'unlinked' ? 'bg-white text-amber-800 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              السجلات غير المرتبطة ({formatNum(unlinkedRecords.length)})
+              السجلات غير المرتبطة ({formatNum(filteredUnlinked.length)})
             </button>
           </div>
 
