@@ -236,6 +236,14 @@ export interface DashboardSummaryResponse {
   aggregations: AggregationMetricRow[];
   timeline: TimelinePoint[];
   sourceComparison: SourceComparisonSummary | null;
+  salesStats?: {
+    recordCount: number;
+    monthCount?: number;
+    grossMean: number | null;
+    grossMedian: number | null;
+    netMean: number | null;
+    netMedian: number | null;
+  };
 }
 
 export interface DepartmentChainRow {

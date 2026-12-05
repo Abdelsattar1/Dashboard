@@ -28,6 +28,7 @@ import type {
 import {
   canonicalCompareCode,
   canonicalizeSectorName,
+  extractMonthKey,
   loadEntityPeriodIndex,
   normalizeArabic,
   normalizeCode,
@@ -50,6 +51,36 @@ export function calculateAchievementPct(sales: number, target: number, tax: numb
     return null;
   }
   return Number(((sales / denominator) * 100).toFixed(2));
+}
+
+export function computeMeanAndMedian(values: readonly number[]): {
+  count: number;
+  mean: number | null;
+  median: number | null;
+} {
+  const clean: number[] = [];
+  for (const v of values) {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      clean.push(v);
+    }
+  }
+  const count = clean.length;
+  if (count === 0) {
+    return { count: 0, mean: null, median: null };
+  }
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    sum += clean[i];
+  }
+  const meanVal = sum / count;
+  clean.sort((a, b) => a - b);
+  const mid = Math.floor(count / 2);
+  const medianVal = count % 2 === 1 ? clean[mid] : (clean[mid - 1] + clean[mid]) / 2;
+  return {
+    count,
+    mean: Number.isFinite(meanVal) ? Number(meanVal.toFixed(2)) : null,
+    median: Number.isFinite(medianVal) ? Number(medianVal.toFixed(2)) : null,
+  };
 }
 
 export interface AnalyticsFilterParams {
@@ -220,6 +251,14 @@ export function getDashboardSummary(
       aggregations: [],
       timeline: [],
       sourceComparison: null,
+      salesStats: {
+        recordCount: 0,
+        monthCount: 0,
+        grossMean: null,
+        grossMedian: null,
+        netMean: null,
+        netMedian: null,
+      },
     };
   }
 
@@ -477,6 +516,51 @@ export function getDashboardSummary(
   const netSalesDiff = Number((vfComp.netSalesTotal - zsComp.netSalesTotal).toFixed(2));
   const taxDiff = Number((vfComp.taxTotal - zsComp.taxTotal).toFixed(2));
 
+  // Aggregate monthly totals (Year-Month extracted from billing_date, excluding invalid/empty dates)
+  // on the exact same filtered sales_records scope as the primary sales card, then compute Mean & Median
+  const primaryStatsPlaceholders = ORIGINAL_SECTORS.map(() => '?').join(', ');
+  const statsSql =
+    sectorFilter.mode === 'UNLINKED'
+      ? `SELECT sr.billing_date AS b_date,
+                COALESCE(SUM(sr.sales_value), 0) AS sales_sum,
+                COALESCE(SUM(sr.net_sales_value), 0) AS net_sales_sum
+         FROM sales_records sr
+         WHERE ${scope.sql}
+         GROUP BY sr.billing_date`
+      : `SELECT sr.billing_date AS b_date,
+                COALESCE(SUM(sr.sales_value), 0) AS sales_sum,
+                COALESCE(SUM(sr.net_sales_value), 0) AS net_sales_sum
+         FROM sales_records sr
+         WHERE ${scope.sql} AND sr.resolved_sector IN (${primaryStatsPlaceholders})
+         GROUP BY sr.billing_date`;
+  const statsArgs =
+    sectorFilter.mode === 'UNLINKED' ? scope.args : [...scope.args, ...ORIGINAL_SECTORS];
+
+  const statsRows = db.prepare(statsSql).all(...statsArgs) as Array<{
+    b_date: string | null;
+    sales_sum: unknown;
+    net_sales_sum: unknown;
+  }>;
+  const monthlyTotals = new Map<string, { gross: number; net: number }>();
+  for (const r of statsRows) {
+    const monthKey = extractMonthKey(r.b_date);
+    if (monthKey === 'UNSPECIFIED') continue;
+    const g = typeof r.sales_sum === 'number' ? r.sales_sum : Number(r.sales_sum);
+    const n = typeof r.net_sales_sum === 'number' ? r.net_sales_sum : Number(r.net_sales_sum);
+    const prev = monthlyTotals.get(monthKey) ?? { gross: 0, net: 0 };
+    if (Number.isFinite(g)) prev.gross += g;
+    if (Number.isFinite(n)) prev.net += n;
+    monthlyTotals.set(monthKey, prev);
+  }
+  const monthlyGrossValues: number[] = [];
+  const monthlyNetValues: number[] = [];
+  for (const m of monthlyTotals.values()) {
+    monthlyGrossValues.push(Number(m.gross.toFixed(2)));
+    monthlyNetValues.push(Number(m.net.toFixed(2)));
+  }
+  const grossStats = computeMeanAndMedian(monthlyGrossValues);
+  const netStats = computeMeanAndMedian(monthlyNetValues);
+
   return {
     hasData: true,
     activeBatch,
@@ -514,6 +598,14 @@ export function getDashboardSummary(
     sectors: sectorRows,
     aggregations,
     timeline,
+    salesStats: {
+      recordCount: grossStats.count,
+      monthCount: grossStats.count,
+      grossMean: grossStats.mean,
+      grossMedian: grossStats.median,
+      netMean: netStats.mean,
+      netMedian: netStats.median,
+    },
     sourceComparison: {
       vf05n: vfComp,
       zsales: zsComp,

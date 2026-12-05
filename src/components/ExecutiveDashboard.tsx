@@ -224,8 +224,8 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   if (loading && !data) {
     return (
       <div className="space-y-5">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-          {Array.from({ length: 5 }).map((_, i) => (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3.5">
+          {Array.from({ length: 6 }).map((_, i) => (
             <div key={i} className="h-28 bg-white border border-slate-200 rounded-lg p-4 animate-pulse">
               <div className="h-3 w-28 bg-slate-200 rounded mb-4 mx-auto" />
               <div className="h-6 w-24 bg-slate-200 rounded mx-auto" />
@@ -282,6 +282,19 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
 
   const salesCard = formatMillionOrFull(primarySalesValue);
   const netSalesCard = formatMillionOrFull(primaryNetSalesValue);
+  const salesStats = data.salesStats ?? {
+    recordCount: 0,
+    monthCount: 0,
+    grossMean: null,
+    grossMedian: null,
+    netMean: null,
+    netMedian: null,
+  };
+  const statsMonthCount = salesStats.monthCount ?? salesStats.recordCount ?? 0;
+  const grossMeanCard = formatMillionOrFull(salesStats.grossMean);
+  const grossMedianCard = formatMillionOrFull(salesStats.grossMedian);
+  const netMeanCard = formatMillionOrFull(salesStats.netMean);
+  const netMedianCard = formatMillionOrFull(salesStats.netMedian);
   const targetCard = formatMillionOrFull(kpis.privateMarketsTarget);
   const varianceCard = formatMillionOrFull(kpis.privateMarketsVariance);
   const directArmyCard = formatMillionOrFull(kpis.directAndArmySales);
@@ -331,6 +344,10 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           summaryPairs: [
             { label: `${primarySalesLabel} — إجمالي قيمة المبيعات`, value: primarySalesValue, type: 'currency' },
             { label: `${primarySalesLabel} — صافي قيمة المبيعات`, value: primaryNetSalesValue, type: 'currency' },
+            { label: 'متوسط إجمالي قيمة المبيعات الشهري (Mean)', value: salesStats.grossMean, type: 'currency' },
+            { label: 'وسيط إجمالي قيمة المبيعات الشهري (Median)', value: salesStats.grossMedian, type: 'currency' },
+            { label: 'متوسط صافي قيمة المبيعات الشهري (Mean)', value: salesStats.netMean, type: 'currency' },
+            { label: 'وسيط صافي قيمة المبيعات الشهري (Median)', value: salesStats.netMedian, type: 'currency' },
             { label: 'إجمالي الهدف (الأسواق الخاصة)', value: kpis.privateMarketsTarget, type: 'currency' },
             { label: 'نسبة التحقيق (الأسواق الخاصة)', value: kpis.privateMarketsAchievementPct, type: 'percent' },
             { label: 'الفرق عن الهدف', value: kpis.privateMarketsVariance, type: 'currency' },
@@ -541,8 +558,8 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
         </div>
       )}
 
-      {/* Top Row: 5 Equal-Height KPI Cards (Right to Left in RTL) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 items-stretch">
+      {/* Top Row: 6 Equal-Height KPI Cards (Right to Left in RTL) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3.5 items-stretch">
         {/* Card 1: Total Private Markets / Filtered Sector Sales (Both Gross & Net) */}
         <div className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]">
           <span className="text-xs font-semibold text-slate-500">{primarySalesLabel}</span>
@@ -563,6 +580,73 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
                   {netSalesCard.numText}
                 </span>
                 <span className="text-xs font-bold text-teal-700">{netSalesCard.unit}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Card 2: Monthly Sales Mean & Median (Both Gross & Net, matching Card 1 split layout) */}
+        <div className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]">
+          <div>
+            <span className="text-xs font-semibold text-slate-500 block">متوسط ووسيط المبيعات</span>
+            <span className="text-[10px] font-medium text-slate-400 font-num">
+              على مستوى الشهر{statsMonthCount > 0 ? ` (${formatNum(statsMonthCount)} شهر)` : ''}
+            </span>
+          </div>
+          <div className="my-auto pt-1.5 space-y-1.5">
+            <div>
+              <div className="text-[11px] font-medium text-slate-500 mb-1">إجمالي قيمة المبيعات</div>
+              <div className="grid grid-cols-2 gap-2">
+                <div title={salesStats.grossMean !== null ? formatEGP(salesStats.grossMean) : undefined}>
+                  <div className="text-[10px] font-medium text-slate-500">المتوسط (Mean)</div>
+                  <div className="text-base font-bold text-slate-900 flex items-baseline justify-center gap-0.5">
+                    <span dir="ltr" className="font-num tabular-nums">
+                      {grossMeanCard.numText}
+                    </span>
+                    {grossMeanCard.unit && (
+                      <span className="text-xs font-bold text-slate-800">{grossMeanCard.unit}</span>
+                    )}
+                  </div>
+                </div>
+                <div title={salesStats.grossMedian !== null ? formatEGP(salesStats.grossMedian) : undefined}>
+                  <div className="text-[10px] font-medium text-slate-500">الوسيط (Median)</div>
+                  <div className="text-base font-bold text-slate-900 flex items-baseline justify-center gap-0.5">
+                    <span dir="ltr" className="font-num tabular-nums">
+                      {grossMedianCard.numText}
+                    </span>
+                    {grossMedianCard.unit && (
+                      <span className="text-xs font-bold text-slate-800">{grossMedianCard.unit}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-1.5 border-t border-slate-100">
+              <div className="text-[11px] font-medium text-teal-700 mb-1">صافي قيمة المبيعات</div>
+              <div className="grid grid-cols-2 gap-2">
+                <div title={salesStats.netMean !== null ? formatEGP(salesStats.netMean) : undefined}>
+                  <div className="text-[10px] font-medium text-teal-700/80">المتوسط (Mean)</div>
+                  <div className="text-sm font-bold text-teal-800 flex items-baseline justify-center gap-0.5">
+                    <span dir="ltr" className="font-num tabular-nums">
+                      {netMeanCard.numText}
+                    </span>
+                    {netMeanCard.unit && (
+                      <span className="text-xs font-bold text-teal-700">{netMeanCard.unit}</span>
+                    )}
+                  </div>
+                </div>
+                <div title={salesStats.netMedian !== null ? formatEGP(salesStats.netMedian) : undefined}>
+                  <div className="text-[10px] font-medium text-teal-700/80">الوسيط (Median)</div>
+                  <div className="text-sm font-bold text-teal-800 flex items-baseline justify-center gap-0.5">
+                    <span dir="ltr" className="font-num tabular-nums">
+                      {netMedianCard.numText}
+                    </span>
+                    {netMedianCard.unit && (
+                      <span className="text-xs font-bold text-teal-700">{netMedianCard.unit}</span>
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
           </div>

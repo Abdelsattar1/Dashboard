@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import * as XLSX from 'xlsx';
 import {
   calculateAchievementPct,
+  computeMeanAndMedian,
   getBranchesAnalytics,
   getCommissionsAnalytics,
   getDashboardSummary,
@@ -6195,7 +6196,110 @@ function runTests() {
     'Sum of 100+200+...+3500 must equal 63,000 EGP'
   );
 
-  console.log('All Sales BI Engine tests PASSED (45/45 assertion groups verified).');
+  // =========================================================================
+  // 46. Main Dashboard Monthly Mean & Median (Gross & Net) + Filters + RBAC + Edge Cases
+  // =========================================================================
+  assert.deepEqual(computeMeanAndMedian([]), { count: 0, mean: null, median: null });
+  assert.deepEqual(computeMeanAndMedian([Number.NaN, Number.POSITIVE_INFINITY]), { count: 0, mean: null, median: null });
+  assert.deepEqual(computeMeanAndMedian([1234.56]), { count: 1, mean: 1234.56, median: 1234.56 });
+  assert.deepEqual(computeMeanAndMedian([100, 500, 200]), { count: 3, mean: 266.67, median: 200 });
+  assert.deepEqual(computeMeanAndMedian([100, 10, 50, 20]), { count: 4, mean: 45, median: 35 });
+
+  // msAnalyticsDb has 2 months in VF05N: 2026-01 (gross 61800, net 56400) and 2026-02 (gross 25000, net 23000)
+  const dashStatsAll = getDashboardSummary(msAnalyticsDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.deepEqual(dashStatsAll.salesStats, {
+    recordCount: 2,
+    monthCount: 2,
+    grossMean: 43400,
+    grossMedian: 43400,
+    netMean: 39700,
+    netMedian: 39700,
+  });
+
+  // Multi-sector (Direct + Top Retail) has only 1 month (2026-01): gross 46800, net 42900
+  const dashStatsMulti = getDashboardSummary(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: 'التوريد المباشر,التوب ريتيل',
+  });
+  assert.deepEqual(dashStatsMulti.salesStats, {
+    recordCount: 1,
+    monthCount: 1,
+    grossMean: 46800,
+    grossMedian: 46800,
+    netMean: 42900,
+    netMedian: 42900,
+  });
+
+  // RBAC restricted user requesting Direct + Central sees only Direct (2026-01: gross 10800, net 9900)
+  const dashStatsRbac = getDashboardSummary(msAnalyticsDb, limitedTwoSectorUser, {
+    source: 'VF05N',
+    sector: 'التوريد المباشر,التوريد المركزي',
+  });
+  assert.deepEqual(dashStatsRbac.salesStats, {
+    recordCount: 1,
+    monthCount: 1,
+    grossMean: 10800,
+    grossMedian: 10800,
+    netMean: 9900,
+    netMedian: 9900,
+  });
+
+  // Empty date filter returns nulls safely with no NaN
+  const dashStatsEmptyDate = getDashboardSummary(msAnalyticsDb, adminUser, {
+    source: 'VF05N',
+    sector: 'ALL',
+    startDate: '2027-01-01',
+    endDate: '2027-01-31',
+  });
+  assert.deepEqual(dashStatsEmptyDate.salesStats, {
+    recordCount: 0,
+    monthCount: 0,
+    grossMean: null,
+    grossMedian: null,
+    netMean: null,
+    netMedian: null,
+  });
+
+  // Odd-month distribution (3 months) + invalid/empty billing_date exclusion
+  const msActiveBatch = msAnalyticsDb
+    .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
+    .get() as { id: number };
+  msAnalyticsDb
+    .prepare(
+      `INSERT INTO sales_records (
+        batch_id, source_type, doc_number, billing_date,
+        payer_code, payer_name, sold_to_code, sold_to_name,
+        item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
+        resolved_sector, resolved_department, resolved_chain_name,
+        resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
+        is_return
+      ) VALUES (?, 'VF05N', ?, ?, '00880001', 'ادارة مباشر 1', '77001', 'فرع انتقال 1', 'ITM-4S-1', 'صنف', '901', 100, ?, ?, 0, 'التوريد المباشر', 'ادارة مباشر 1', 'ادارة مباشر 1', '77001', 'فرع انتقال 1', '901', 'مندوب مباشر', 'صنف', 0)`
+    )
+    .run(msActiveBatch.id, '4S-VF-MAR', '2026-03-10', 100000, 90000);
+  msAnalyticsDb
+    .prepare(
+      `INSERT INTO sales_records (
+        batch_id, source_type, doc_number, billing_date,
+        payer_code, payer_name, sold_to_code, sold_to_name,
+        item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
+        resolved_sector, resolved_department, resolved_chain_name,
+        resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
+        is_return
+      ) VALUES (?, 'VF05N', ?, ?, '00880001', 'ادارة مباشر 1', '77001', 'فرع انتقال 1', 'ITM-4S-1', 'صنف', '901', 100, ?, ?, 0, 'التوريد المباشر', 'ادارة مباشر 1', 'ادارة مباشر 1', '77001', 'فرع انتقال 1', '901', 'مندوب مباشر', 'صنف', 0)`
+    )
+    .run(msActiveBatch.id, '4S-VF-BADDATE', '', 999999, 888888);
+
+  const dashStats3Months = getDashboardSummary(msAnalyticsDb, adminUser, { source: 'VF05N', sector: 'ALL' });
+  assert.deepEqual(dashStats3Months.salesStats, {
+    recordCount: 3,
+    monthCount: 3,
+    grossMean: 62266.67,
+    grossMedian: 61800,
+    netMean: 56466.67,
+    netMedian: 56400,
+  });
+
+  console.log('All Sales BI Engine tests PASSED (46/46 assertion groups verified).');
 }
 
 runTests();
