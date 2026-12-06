@@ -1714,20 +1714,7 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
     }
   }
 
-  for (const r of effRepsMap.values()) {
-    if (!isValidAuditSup(r.supervisorName)) {
-      repBucket.masterAffected++;
-      addIssueExample(
-        repBucket,
-        `M_REP_SUP::${r.repCode}`,
-        `${r.repCode} - ${r.repName}`,
-        'مندوب بدون مشرف محدد',
-        `تعريف مندوبى البيع (${r.sectorName || 'غير محدد'})`,
-        1,
-        0
-      );
-    }
-  }
+  // Note: A sales rep in `تعريف مندوبى البيع` does not have to be tied to a single fixed supervisor
   for (const b of effBranchesMap.values()) {
     const bRep = normalizeCode(b.repCode);
     if (bRep && !lookupRep(bRep)) {

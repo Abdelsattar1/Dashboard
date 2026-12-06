@@ -4319,6 +4319,30 @@ function runTests() {
   assert.equal(cleanRep.comprehensiveAudit!.warningLevelsCount, 0);
   assert.equal(cleanRep.comprehensiveAudit!.hasAnyIssues, false);
 
+  // Sales rep without a fixed supervisor in `تعريف مندوبى البيع` must NOT be treated as an error or audit issue
+  const repNoSupRep = validateExcelBuffer(
+    (() => {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود القطاع', 'القطاع'], ['S3', 'التوب ريتيل']]), 'القطاعات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['القطاع', 'الهدف'], ['التوب ريتيل', 100000]]), 'اهداف القطاعات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'], ['C-1', 'سلسلة 1', 'إدارة 1', 'أحمد زينهم', 'التوب ريتيل']]), 'تعريف الادارات والقطاعات');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['القطاع', 'كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'], ['التوب ريتيل', 'B-1', 'فرع 1', 'C-1', 'سلسلة 1', 'R-1', 'مندوب 1', 'أحمد زينهم', 5000]]), 'تعريف الفروع و الاهداف');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'], ['R-1', 'مندوب 1', 'التوب ريتيل', '', 5000]]), 'تعريف مندوبى البيع');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف التوب ريتيل'], ['I-1', 'صنف 1', 'صناعى', 'بسكويت', 'كيك + حلويات']]), 'تعريف الاصناف');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'], ['B-1', 'C-1', '2026-11-28', 'R-1', 100, 1000]]), 'VF05N (2)');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'], ['2026-11-28', 'C-1', 'I-1', 'R-1', 10, 100, 1000]]), 'Zsales_Price (2)');
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'], ['التوب ريتيل', 'مشرف قطاع', 'SUP-1', 'أحمد زينهم', 'كيك + حلويات', 0]]), 'اهداف الفئات');
+      return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+    })(),
+    'Clean_RepNoSup.xlsx'
+  );
+  assert.equal(repNoSupRep.errors.length, 0);
+  assert.equal(repNoSupRep.canCommit, true);
+  assert.equal(repNoSupRep.comprehensiveAudit!.cleanLevelsCount, 6);
+  assert.equal(repNoSupRep.comprehensiveAudit!.warningLevelsCount, 0);
+  assert.equal(repNoSupRep.comprehensiveAudit!.levels.find((l) => l.key === 'sales_rep')?.hasIssues, false);
+
   // Inject an active competition with a zero-factor item in topCompDb to verify Level 6 checks active competitions via db
   topCompDb
     .prepare(
