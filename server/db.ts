@@ -213,7 +213,10 @@ export function initDatabase(customPath?: string): Database.Database {
       resolved_rep_code TEXT,
       resolved_rep_name TEXT,
       resolved_item_name TEXT,
-      is_return INTEGER NOT NULL DEFAULT 0
+      is_return INTEGER NOT NULL DEFAULT 0,
+      composite_key TEXT NOT NULL DEFAULT '',
+      occurrence_index INTEGER NOT NULL DEFAULT 1,
+      content_hash TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS runtime_error_logs (
@@ -348,11 +351,27 @@ export function initDatabase(customPath?: string): Database.Database {
     db.exec(`ALTER TABLE import_batches ADD COLUMN zsales_net_sales_total REAL NOT NULL DEFAULT 0`);
   }
 
-  // Idempotent migration for net_sales_value on sales_records
+  // Idempotent migration for net_sales_value and Delta Sync columns on sales_records
   const salesCols = db.prepare(`PRAGMA table_info(sales_records)`).all() as Array<{ name: string }>;
   if (!salesCols.some((c) => c.name === 'net_sales_value')) {
     db.exec(`ALTER TABLE sales_records ADD COLUMN net_sales_value REAL NOT NULL DEFAULT 0`);
   }
+  if (!salesCols.some((c) => c.name === 'composite_key')) {
+    db.exec(`ALTER TABLE sales_records ADD COLUMN composite_key TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!salesCols.some((c) => c.name === 'occurrence_index')) {
+    db.exec(`ALTER TABLE sales_records ADD COLUMN occurrence_index INTEGER NOT NULL DEFAULT 1`);
+  }
+  if (!salesCols.some((c) => c.name === 'content_hash')) {
+    db.exec(`ALTER TABLE sales_records ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sales_billing_date ON sales_records(billing_date);
+    CREATE INDEX IF NOT EXISTS idx_sales_identity ON sales_records(batch_id, composite_key, occurrence_index);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_batch_identity
+      ON sales_records(batch_id, composite_key, occurrence_index)
+      WHERE composite_key != '';
+  `);
 
   // Idempotent migration for industrial_target_qty / commercial_target_qty on competition_targets
   const compTargetCols = db.prepare(`PRAGMA table_info(competition_targets)`).all() as Array<{ name: string }>;

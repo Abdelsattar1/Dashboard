@@ -814,3 +814,38 @@ export interface CommissionsAnalyticsResponse {
   rules: CommissionRulesConfig;
   repTargetMode: RepTargetMode;
 }
+
+export interface SupabaseDeltaSyncSummary {
+  totalCompared: number;
+  newCount: number;
+  modifiedCount: number;
+  unchangedCount: number;
+  deletedCount: number;
+  chunksSent: number;
+  retriesCount: number;
+  periodsSynced: string[];
+}
+
+export interface SupabaseSyncProgress {
+  phase:
+    | 'preparing'
+    | 'master_data'
+    | 'fetching_existing'
+    | 'diffing'
+    | 'upserting_sales'
+    | 'cleaning_stale'
+    | 'rehydrating'
+    | 'completed';
+  message: string;
+  percent: number;
+  currentChunk?: number;
+  totalChunks?: number;
+  processedRows?: number;
+  totalRows?: number;
+  newCount?: number;
+  modifiedCount?: number;
+  unchangedCount?: number;
+  deletedCount?: number;
+  retryAttempt?: number;
+}
+

@@ -29,7 +29,9 @@ import type {
   ImportBatchHistoryItem,
   ImportValidationReport,
   SourceMismatchDocSample,
+  SupabaseDeltaSyncSummary,
   SupabaseStatusResponse,
+  SupabaseSyncProgress,
   UserProfile,
   UserRole,
 } from '../types/bi';
@@ -37,6 +39,7 @@ import { apiRequest, downloadProtectedFile } from '../utils/api';
 import { formatDateTime, formatEGP, formatNum } from '../utils/format';
 import { getRoleLabel, getRolePermissionsHint } from '../utils/roles';
 import { SUPABASE_SCHEMA_SQL } from '../utils/supabase-sql';
+import { subscribeSupabaseSyncProgress } from '../utils/supabase-sync';
 import { ComprehensiveAuditPanel } from './ComprehensiveAuditPanel';
 
 const ALL_SECTORS = ['التوريد المباشر', 'التوريد المركزي', 'التوب ريتيل', 'الجيش'] as const;
@@ -71,6 +74,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [validating, setValidating] = useState(false);
   const [committing, setCommitting] = useState(false);
+  const [syncProgress, setSyncProgress] = useState<SupabaseSyncProgress | null>(null);
   const [report, setReport] = useState<ImportValidationReport | null>(null);
   const [importMessage, setImportMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [mismatchPanelOpen, setMismatchPanelOpen] = useState(true);
@@ -200,21 +204,43 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   const handleCommitImport = async () => {
     if (!report || !report.canCommit) return;
     setCommitting(true);
+    setSyncProgress({
+      phase: 'preparing',
+      message: 'جاري اعتماد البيانات والمزامنة التفاضلية...',
+      percent: 3,
+    });
     setImportMessage(null);
 
+    const unsubscribe = subscribeSupabaseSyncProgress((progress) => {
+      setSyncProgress(progress);
+    });
+
     try {
-      const committed = await apiRequest<{ success: boolean; batch?: ImportBatchHistoryItem }>('/api/import/commit', {
+      const committed = await apiRequest<{
+        success: boolean;
+        batch?: ImportBatchHistoryItem;
+        deltaSummary?: SupabaseDeltaSyncSummary;
+      }>('/api/import/commit', {
         method: 'POST',
         body: JSON.stringify({ validationToken: report.validationToken }),
       });
       const periodLabels = (report.periodsDetected ?? [])
         .map((p) => (p.period === 'UNSPECIFIED' ? 'فترة غير محددة' : p.period))
         .join('، ');
+      const deltaPart = committed?.deltaSummary
+        ? ` | مزامنة تفاضلية (Delta Sync): ${formatNum(committed.deltaSummary.newCount)} جديد، ${formatNum(
+            committed.deltaSummary.modifiedCount
+          )} معدّل، وتجاهل ${formatNum(committed.deltaSummary.unchangedCount)} سجل غير متغير${
+            committed.deltaSummary.deletedCount > 0
+              ? `، وحذف ${formatNum(committed.deltaSummary.deletedCount)} سجل محذوف`
+              : ''
+          }`
+        : '';
       setImportMessage({
         type: 'success',
         text: `تم اعتماد وحفظ "${report.filename}" بنجاح (تحديث البيانات التعريفية بدون تكرار${
           periodLabels ? `، ومعالجة أشهر: ${periodLabels}` : ''
-        })${committed?.batch ? ` — إجمالي السجلات التراكمي: ${formatNum(committed.batch.vf05nCount)}` : ''}.`,
+        })${committed?.batch ? ` — إجمالي السجلات التراكمي: ${formatNum(committed.batch.vf05nCount)}` : ''}${deltaPart}.`,
       });
       setReport(null);
       setSelectedFile(null);
@@ -226,7 +252,9 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
         text: err instanceof Error ? err.message : 'تعذر اعتماد البيانات',
       });
     } finally {
+      unsubscribe();
       setCommitting(false);
+      setSyncProgress(null);
     }
   };
 
@@ -525,10 +553,47 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                     disabled={!report.canCommit || committing}
                     className="px-5 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-40 rounded-lg transition-colors cursor-pointer"
                   >
-                    {committing ? 'جاري الحفظ...' : 'اعتماد وحفظ البيانات'}
+                    {committing ? 'جاري الحفظ والمزامنة...' : 'اعتماد وحفظ البيانات'}
                   </button>
                 </div>
               </div>
+
+              {committing && syncProgress && (
+                <div className="px-5 py-3.5 bg-teal-50/70 border-b border-teal-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="font-semibold text-teal-950 flex items-center gap-2">
+                      <RefreshCw className="w-3.5 h-3.5 text-teal-700 animate-spin shrink-0" />
+                      <span>{syncProgress.message}</span>
+                      {syncProgress.retryAttempt && syncProgress.retryAttempt > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[11px] font-bold">
+                          إعادة محاولة #{syncProgress.retryAttempt}
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-num font-bold text-teal-800">{syncProgress.percent}%</span>
+                  </div>
+                  <div className="w-full h-2 bg-teal-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-teal-700 transition-all duration-300"
+                      style={{ width: `${Math.max(3, Math.min(100, syncProgress.percent))}%` }}
+                    />
+                  </div>
+                  {(syncProgress.newCount !== undefined ||
+                    syncProgress.modifiedCount !== undefined ||
+                    syncProgress.unchangedCount !== undefined) && (
+                    <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-700 font-num">
+                      <span>جديد: {formatNum(syncProgress.newCount ?? 0)}</span>
+                      <span>معدّل: {formatNum(syncProgress.modifiedCount ?? 0)}</span>
+                      <span>دون تغيير (تم تجاهله): {formatNum(syncProgress.unchangedCount ?? 0)}</span>
+                      {typeof syncProgress.totalChunks === 'number' && syncProgress.totalChunks > 0 && (
+                        <span>
+                          الدفعة: {syncProgress.currentChunk ?? 0} / {syncProgress.totalChunks}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Errors & Warnings */}
               {((report.errors?.length ?? 0) > 0 || (report.warnings?.length ?? 0) > 0) && (

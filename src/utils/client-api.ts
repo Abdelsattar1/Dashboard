@@ -713,10 +713,10 @@ export async function handleClientApiRequest<T>(
       }
       const batch = commitValidatedImport(db, validationToken, { id: u.id, fullName: u.fullName });
       if (useSupabase) {
-        const remoteBatch = await supabasePushCommittedBatch(db, batch.id);
+        const { batch: remoteBatch, deltaSummary } = await supabasePushCommittedBatch(db, batch.id);
         lastCloudSyncAt = Date.now();
         await persistClientDb();
-        return { success: true, batch: remoteBatch } as T;
+        return { success: true, batch: remoteBatch, deltaSummary } as T;
       }
       await persistClientDb();
       return { success: true, batch } as T;

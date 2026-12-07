@@ -832,6 +832,236 @@ export function loadEntityPeriodIndex(db: Database.Database, batchId: number): P
   }
 }
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const utf8TextEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function encodeUtf8Bytes(input: string): Uint8Array {
+  if (utf8TextEncoder) {
+    return utf8TextEncoder.encode(input);
+  }
+  const encoded = unescape(encodeURIComponent(input));
+  const out = new Uint8Array(encoded.length);
+  for (let i = 0; i < encoded.length; i++) {
+    out[i] = encoded.charCodeAt(i);
+  }
+  return out;
+}
+
+export function sha256Hex(input: string): string {
+  const bytes = encodeUtf8Bytes(input);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const w15 = w[i - 15];
+      const w2 = w[i - 2];
+      const s0 = ((w15 >>> 7) | (w15 << 25)) ^ ((w15 >>> 18) | (w15 << 14)) ^ (w15 >>> 3);
+      const s1 = ((w2 >>> 17) | (w2 << 15)) ^ ((w2 >>> 19) | (w2 << 13)) ^ (w2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map((x) => x.toString(16).padStart(8, '0')).join('');
+}
+
+function cleanCompositeSegment(val: string): string {
+  return val.replace(/\|/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeDeltaNumber(val: number | null | undefined, decimals = 4): string {
+  const num = Number(val ?? 0);
+  if (!Number.isFinite(num) || Math.abs(num) < 1e-9) {
+    return (0).toFixed(decimals);
+  }
+  return num.toFixed(decimals);
+}
+
+export function buildSalesCompositeKey(row: {
+  sourceType: string;
+  billingDate?: string | null;
+  monthKey?: string | null;
+  docNumber?: string | null;
+  payerCode?: string | null;
+  payerName?: string | null;
+  soldToCode?: string | null;
+  soldToName?: string | null;
+  itemCode?: string | null;
+  itemName?: string | null;
+  repCode?: string | null;
+}): string {
+  const source = String(row.sourceType || '').trim().toUpperCase();
+  const cleanDate = String(row.billingDate || '').trim();
+  const cleanMonth = String(row.monthKey || '').trim() || extractMonthKey(cleanDate);
+  const datePart = cleanDate || cleanMonth || 'UNSPECIFIED';
+  const docPart = canonicalCompareCode(row.docNumber || '');
+  const payerPart = canonicalCompareCode(row.payerCode || '') || normalizeArabic(row.payerName || '');
+  const soldToPart = canonicalCompareCode(row.soldToCode || '') || normalizeArabic(row.soldToName || '');
+  const itemPart = canonicalCompareCode(row.itemCode || '') || normalizeArabic(row.itemName || '');
+  const repPart = canonicalCompareCode(row.repCode || '');
+
+  const rawKey = [
+    source,
+    datePart,
+    docPart,
+    payerPart,
+    soldToPart,
+    itemPart,
+    repPart,
+  ]
+    .map(cleanCompositeSegment)
+    .join('|');
+
+  return rawKey.length > 320 ? `K#${sha256Hex(rawKey)}` : rawKey;
+}
+
+export function buildSalesContentHash(row: {
+  quantity?: number | null;
+  salesValue?: number | null;
+  netSalesValue?: number | null;
+  taxValue?: number | null;
+  isReturn?: number | boolean | null;
+  payerName?: string | null;
+  soldToName?: string | null;
+  itemName?: string | null;
+  resolvedSector?: string | null;
+  resolvedDepartment?: string | null;
+  resolvedChainName?: string | null;
+  resolvedBranchCode?: string | null;
+  resolvedBranchName?: string | null;
+  resolvedRepCode?: string | null;
+  resolvedRepName?: string | null;
+  resolvedItemName?: string | null;
+}): string {
+  const payload = [
+    normalizeDeltaNumber(row.quantity, 4),
+    normalizeDeltaNumber(row.salesValue, 4),
+    normalizeDeltaNumber(row.netSalesValue, 4),
+    normalizeDeltaNumber(row.taxValue, 4),
+    row.isReturn ? '1' : '0',
+    normalizeArabic(row.payerName || ''),
+    normalizeArabic(row.soldToName || ''),
+    normalizeArabic(row.itemName || ''),
+    canonicalizeSectorName(row.resolvedSector || ''),
+    normalizeArabic(row.resolvedDepartment || ''),
+    normalizeArabic(row.resolvedChainName || ''),
+    canonicalCompareCode(row.resolvedBranchCode || ''),
+    normalizeArabic(row.resolvedBranchName || ''),
+    canonicalCompareCode(row.resolvedRepCode || ''),
+    normalizeArabic(row.resolvedRepName || ''),
+    normalizeArabic(row.resolvedItemName || ''),
+  ].join('\u0001');
+  return sha256Hex(payload);
+}
+
+export function assignSalesDeltaMetadata<
+  T extends {
+    sourceType: string;
+    billingDate?: string | null;
+    monthKey?: string | null;
+    docNumber?: string | null;
+    payerCode?: string | null;
+    payerName?: string | null;
+    soldToCode?: string | null;
+    soldToName?: string | null;
+    itemCode?: string | null;
+    itemName?: string | null;
+    repCode?: string | null;
+    quantity?: number | null;
+    salesValue?: number | null;
+    netSalesValue?: number | null;
+    taxValue?: number | null;
+    isReturn?: number | boolean | null;
+    resolvedSector?: string | null;
+    resolvedDepartment?: string | null;
+    resolvedChainName?: string | null;
+    resolvedBranchCode?: string | null;
+    resolvedBranchName?: string | null;
+    resolvedRepCode?: string | null;
+    resolvedRepName?: string | null;
+    resolvedItemName?: string | null;
+    compositeKey?: string;
+    occurrenceIndex?: number;
+    contentHash?: string;
+  },
+>(rows: T[]): Array<T & { compositeKey: string; occurrenceIndex: number; contentHash: string }> {
+  const occurrenceCounter = new Map<string, number>();
+  for (const row of rows) {
+    const compositeKey = buildSalesCompositeKey(row);
+    const nextOcc = (occurrenceCounter.get(compositeKey) ?? 0) + 1;
+    occurrenceCounter.set(compositeKey, nextOcc);
+    row.compositeKey = compositeKey;
+    row.occurrenceIndex = nextOcc;
+    row.contentHash = buildSalesContentHash(row);
+  }
+  return rows as Array<T & { compositeKey: string; occurrenceIndex: number; contentHash: string }>;
+}
+
 interface ParsedSalesRow {
   sourceType: 'VF05N' | 'ZSALES';
   docNumber: string;
@@ -858,6 +1088,9 @@ interface ParsedSalesRow {
   resolvedRepName: string | null;
   resolvedItemName: string | null;
   isReturn: number;
+  compositeKey: string;
+  occurrenceIndex: number;
+  contentHash: string;
 }
 
 export interface AuditChainEntry {
@@ -3897,6 +4130,9 @@ export function validateExcelBuffer(
         resolvedRepName: resolvedRepNameVal,
         resolvedItemName: itemMatch ? itemMatch.itemName : itemName || null,
         isReturn: salesNum < 0 ? 1 : 0,
+        compositeKey: '',
+        occurrenceIndex: 1,
+        contentHash: '',
       });
     }
 
@@ -3917,6 +4153,7 @@ export function validateExcelBuffer(
       });
     }
 
+    assignSalesDeltaMetadata(records);
     return records;
   };
 
@@ -5174,7 +5411,10 @@ export function commitValidatedImport(
                     sold_to_code, sold_to_name, item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
                     resolved_sector, resolved_department, resolved_chain_name,
                     resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
-                    is_return
+                    is_return,
+                    COALESCE(composite_key, '') AS composite_key,
+                    COALESCE(occurrence_index, 1) AS occurrence_index,
+                    COALESCE(content_hash, '') AS content_hash
              FROM sales_records WHERE batch_id = ?`
           )
           .all(prevBatch.id) as Array<{
@@ -5201,6 +5441,9 @@ export function commitValidatedImport(
           resolved_rep_name: string | null;
           resolved_item_name: string | null;
           is_return: number;
+          composite_key: string;
+          occurrence_index: number;
+          content_hash: string;
         }>)
       : [];
 
@@ -5428,7 +5671,7 @@ export function commitValidatedImport(
         flatRepMatch?.repName ||
         null;
 
-      retainedSales.push({
+      const retainedRow: ParsedSalesRow = {
         sourceType: r.source_type,
         docNumber: r.doc_number || '',
         billingDate: bDate,
@@ -5453,7 +5696,38 @@ export function commitValidatedImport(
         resolvedRepName: resolvedRepNameVal,
         resolvedItemName: itemMatch ? itemMatch.itemName : r.item_name || r.resolved_item_name,
         isReturn: r.is_return,
-      });
+        compositeKey: r.composite_key && !r.composite_key.startsWith('LEGACY::') ? r.composite_key : '',
+        occurrenceIndex: Number(r.occurrence_index || 1),
+        contentHash: r.content_hash || '',
+      };
+      if (!retainedRow.compositeKey) {
+        retainedRow.compositeKey = buildSalesCompositeKey(retainedRow);
+      }
+      if (!retainedRow.contentHash) {
+        retainedRow.contentHash = buildSalesContentHash(retainedRow);
+      }
+      retainedSales.push(retainedRow);
+    }
+
+    // Ensure unique (compositeKey, occurrenceIndex) across all carried-over retainedSales (handles legacy backfills safely)
+    const retainedSeenOcc = new Map<string, Set<number>>();
+    const retainedNextOcc = new Map<string, number>();
+    for (const r of retainedSales) {
+      let seen = retainedSeenOcc.get(r.compositeKey);
+      if (!seen) {
+        seen = new Set<number>();
+        retainedSeenOcc.set(r.compositeKey, seen);
+      }
+      if (!r.occurrenceIndex || r.occurrenceIndex < 1 || seen.has(r.occurrenceIndex)) {
+        let next = Math.max(retainedNextOcc.get(r.compositeKey) ?? 0, 0) + 1;
+        while (seen.has(next)) next++;
+        r.occurrenceIndex = next;
+        retainedNextOcc.set(r.compositeKey, next);
+      }
+      seen.add(r.occurrenceIndex);
+      if ((retainedNextOcc.get(r.compositeKey) ?? 0) < r.occurrenceIndex) {
+        retainedNextOcc.set(r.compositeKey, r.occurrenceIndex);
+      }
     }
 
     // Build complete entity_period_sectors list for the new batch (retained history + staged history + per-period snapshots)
@@ -5781,8 +6055,8 @@ export function commitValidatedImport(
         item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
         resolved_sector, resolved_department, resolved_chain_name,
         resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
-        is_return
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        is_return, composite_key, occurrence_index, content_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     for (const rec of allSalesRecords) {
@@ -5810,7 +6084,10 @@ export function commitValidatedImport(
         rec.resolvedRepCode,
         rec.resolvedRepName,
         rec.resolvedItemName,
-        rec.isReturn
+        rec.isReturn,
+        rec.compositeKey,
+        rec.occurrenceIndex,
+        rec.contentHash
       );
     }
 

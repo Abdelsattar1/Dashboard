@@ -1,7 +1,15 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type Database from 'better-sqlite3';
 import { ORIGINAL_SECTORS } from '../../server/excel-engine.ts';
-import type { CommissionRulesConfig, ImportBatchHistoryItem, RepTargetMode, UserProfile, UserRole } from '../types/bi.ts';
+import type {
+  CommissionRulesConfig,
+  ImportBatchHistoryItem,
+  RepTargetMode,
+  SupabaseDeltaSyncSummary,
+  SupabaseSyncProgress,
+  UserProfile,
+  UserRole,
+} from '../types/bi.ts';
 import {
   CLIENT_DEFAULT_ADMIN_SEED,
   CLIENT_DEFAULT_ADMIN_USERNAME,
@@ -44,12 +52,202 @@ function formatSupabaseError(err: { code?: string; message?: string } | null | u
       'جداول Supabase غير منشأة أو تحتاج تحديث Schema (قم بتشغيل كود SQL المحدّث مع NOTIFY pgrst, \'reload schema\'; في Supabase SQL Editor).'
     );
   }
-  return new Error(err.message || fallback);
+  const msg = String(err.message || '');
+  if (
+    err.code === '42703' ||
+    err.code === 'PGRST204' ||
+    err.code === '42P10' ||
+    /composite_key|occurrence_index|content_hash|ON CONFLICT/i.test(msg)
+  ) {
+    return new Error(
+      'تحتاج قاعدة بيانات Supabase إلى تشغيل كود SQL المحدّث (لتفعيل أعمدة Delta Sync: composite_key, occurrence_index, content_hash والفهرس الفريد uq_sales_records_identity).'
+    );
+  }
+  return new Error(msg || fallback);
 }
 
 function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
   return err.code === '42P01' || err.code === 'PGRST205';
+}
+
+function isRetryableSupabaseError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  const msg = String(err.message || '').toLowerCase();
+  if (code === '57014' || code === '57P01' || code === '08003' || code === '08006') {
+    return true;
+  }
+  return (
+    msg.includes('statement timeout') ||
+    msg.includes('canceling statement') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('504') ||
+    msg.includes('502') ||
+    msg.includes('503') ||
+    msg.includes('522') ||
+    msg.includes('524') ||
+    msg.includes('fetch failed') ||
+    msg.includes('network') ||
+    msg.includes('econnreset')
+  );
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function executeWithTimeoutRetry<T>(
+  operation: () => Promise<{ data?: T; error: { code?: string; message?: string } | null }>,
+  opts: {
+    maxRetries?: number;
+    baseDelayMs?: number;
+    onRetry?: (attempt: number, err: { code?: string; message?: string }) => void;
+  } = {}
+): Promise<T> {
+  const maxRetries = opts.maxRetries ?? 3;
+  const baseDelayMs = opts.baseDelayMs ?? 700;
+  let lastErr: { code?: string; message?: string } | null = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await operation();
+      if (!res.error) {
+        return res.data as T;
+      }
+      lastErr = res.error;
+      if (!isRetryableSupabaseError(res.error) || attempt >= maxRetries) {
+        throw formatSupabaseError(res.error, 'تعذر تنفيذ العملية في Supabase');
+      }
+      const nextAttempt = attempt + 1;
+      opts.onRetry?.(nextAttempt, res.error);
+      await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
+    } catch (err) {
+      const errObj =
+        err && typeof err === 'object'
+          ? (err as { code?: string; message?: string })
+          : { message: String(err) };
+      if (!isRetryableSupabaseError(errObj) || attempt >= maxRetries) {
+        if (err instanceof Error) throw err;
+        throw formatSupabaseError(errObj, 'تعذر تنفيذ العملية في Supabase');
+      }
+      lastErr = errObj;
+      const nextAttempt = attempt + 1;
+      opts.onRetry?.(nextAttempt, errObj);
+      await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
+    }
+  }
+  throw formatSupabaseError(lastErr, 'تعذر تنفيذ العملية في Supabase بعد عدة محاولات');
+}
+
+type SyncProgressListener = (progress: SupabaseSyncProgress) => void;
+const syncProgressListeners = new Set<SyncProgressListener>();
+
+export function subscribeSupabaseSyncProgress(listener: SyncProgressListener): () => void {
+  syncProgressListeners.add(listener);
+  return () => {
+    syncProgressListeners.delete(listener);
+  };
+}
+
+function emitSyncProgress(progress: SupabaseSyncProgress, localListener?: SyncProgressListener): void {
+  localListener?.(progress);
+  for (const listener of syncProgressListeners) {
+    try {
+      listener(progress);
+    } catch {
+      // Ignore UI listener errors
+    }
+  }
+}
+
+export interface SalesDeltaIncomingRow {
+  composite_key: string;
+  occurrence_index: number;
+  content_hash: string;
+  [key: string]: unknown;
+}
+
+export interface SalesDeltaRemoteRow {
+  id: number;
+  composite_key: string | null;
+  occurrence_index: number | null;
+  content_hash: string | null;
+}
+
+export interface SalesDeltaPlan<T extends SalesDeltaIncomingRow> {
+  toUpsert: T[];
+  newCount: number;
+  modifiedCount: number;
+  unchangedCount: number;
+  staleIds: number[];
+}
+
+export function computeSalesDeltaPlan<T extends SalesDeltaIncomingRow>(
+  incomingRows: T[],
+  existingRemoteRows: SalesDeltaRemoteRow[]
+): SalesDeltaPlan<T> {
+  const dedupedIncoming = new Map<string, T>();
+  for (const row of incomingRows) {
+    const ck = String(row.composite_key || '').trim();
+    const occ = Number(row.occurrence_index || 1);
+    if (!ck) continue;
+    dedupedIncoming.set(`${ck}\u0000${occ}`, row);
+  }
+
+  const existingByKey = new Map<string, { id: number; content_hash: string }>();
+  const staleIds: number[] = [];
+
+  for (const rem of existingRemoteRows) {
+    const ck = String(rem.composite_key || '').trim();
+    const occ = Number(rem.occurrence_index || 1);
+    if (!ck || ck.startsWith('LEGACY::')) {
+      staleIds.push(Number(rem.id));
+      continue;
+    }
+    const key = `${ck}\u0000${occ}`;
+    if (existingByKey.has(key)) {
+      staleIds.push(Number(rem.id));
+      continue;
+    }
+    existingByKey.set(key, {
+      id: Number(rem.id),
+      content_hash: String(rem.content_hash || ''),
+    });
+  }
+
+  const toUpsert: T[] = [];
+  let newCount = 0;
+  let modifiedCount = 0;
+  let unchangedCount = 0;
+
+  for (const [key, inc] of dedupedIncoming.entries()) {
+    const existing = existingByKey.get(key);
+    if (!existing) {
+      newCount++;
+      toUpsert.push(inc);
+    } else {
+      existingByKey.delete(key);
+      if (existing.content_hash !== String(inc.content_hash || '')) {
+        modifiedCount++;
+        toUpsert.push(inc);
+      } else {
+        unchangedCount++;
+      }
+    }
+  }
+
+  for (const leftover of existingByKey.values()) {
+    staleIds.push(leftover.id);
+  }
+
+  return {
+    toUpsert,
+    newCount,
+    modifiedCount,
+    unchangedCount,
+    staleIds,
+  };
 }
 
 export interface SupabaseAppUserRow {
@@ -245,33 +443,41 @@ export async function supabaseDeleteUser(id: number): Promise<void> {
   if (error) throw formatSupabaseError(error, 'تعذر حذف المستخدم من Supabase');
 }
 
-async function fetchAllPaged<T>(table: string, batchId?: number): Promise<T[]> {
+async function fetchAllPaged<T extends { id: number }>(table: string, batchId?: number): Promise<T[]> {
   const sb = getSupabaseClient();
   const pageSize = 1000;
-  let from = 0;
+  let lastId = 0;
   const out: T[] = [];
   while (true) {
-    let query = sb.from(table).select('*').order('id', { ascending: true }).range(from, from + pageSize - 1);
-    if (typeof batchId === 'number') {
-      query = query.eq('batch_id', batchId);
-    }
-    const { data, error } = await query;
-    if (error) throw formatSupabaseError(error, `تعذر جلب بيانات ${table}`);
-    const chunk = (data || []) as T[];
+    const chunk = await executeWithTimeoutRetry(async () => {
+      let query = sb
+        .from(table)
+        .select('*')
+        .gt('id', lastId)
+        .order('id', { ascending: true })
+        .limit(pageSize);
+      if (typeof batchId === 'number') {
+        query = query.eq('batch_id', batchId);
+      }
+      const { data, error } = await query;
+      return { data: (data || []) as T[], error };
+    });
     out.push(...chunk);
     if (chunk.length < pageSize) break;
-    from += pageSize;
+    lastId = Number(chunk[chunk.length - 1].id);
   }
   return out;
 }
 
-async function insertInChunks(table: string, rows: Record<string, unknown>[], chunkSize = 400): Promise<void> {
+async function insertInChunks(table: string, rows: Record<string, unknown>[], chunkSize = 200): Promise<void> {
   if (rows.length === 0) return;
   const sb = getSupabaseClient();
   for (let i = 0; i < rows.length; i += chunkSize) {
     const slice = rows.slice(i, i + chunkSize);
-    const { error } = await sb.from(table).insert(slice);
-    if (error) throw formatSupabaseError(error, `تعذر حفظ بيانات ${table} في Supabase`);
+    await executeWithTimeoutRetry(async () => {
+      const { error } = await sb.from(table).insert(slice);
+      return { data: null, error };
+    });
   }
 }
 
@@ -279,14 +485,16 @@ async function upsertInChunks(
   table: string,
   rows: Record<string, unknown>[],
   onConflict: string,
-  chunkSize = 400
+  chunkSize = 200
 ): Promise<void> {
   if (rows.length === 0) return;
   const sb = getSupabaseClient();
   for (let i = 0; i < rows.length; i += chunkSize) {
     const slice = rows.slice(i, i + chunkSize);
-    const { error } = await sb.from(table).upsert(slice, { onConflict });
-    if (error) throw formatSupabaseError(error, `تعذر تحديث بيانات ${table} في Supabase`);
+    await executeWithTimeoutRetry(async () => {
+      const { error } = await sb.from(table).upsert(slice, { onConflict });
+      return { data: null, error };
+    });
   }
 }
 
@@ -316,7 +524,7 @@ function extractMonthKey(billingDate: string | null | undefined): string {
 export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forceBatch?: boolean }): Promise<void> {
   const sb = getSupabaseClient();
 
-  const fetchOptionalPaged = async <T>(table: string): Promise<{ ok: boolean; rows: T[] }> => {
+  const fetchOptionalPaged = async <T extends { id: number }>(table: string): Promise<{ ok: boolean; rows: T[] }> => {
     try {
       const rows = await fetchAllPaged<T>(table);
       return { ok: true, rows };
@@ -504,6 +712,9 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     resolved_rep_name: string | null;
     resolved_item_name: string | null;
     is_return: boolean;
+    composite_key?: string | null;
+    occurrence_index?: number | null;
+    content_hash?: string | null;
   }> = [];
 
   if (shouldHydrateBatch && remoteBatch) {
@@ -554,17 +765,42 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
         )
       : [];
 
-    // Accumulate distinct months across batches, preferring the latest batch_id per month (or active remoteBatch.id)
+    // Delta-synced sales rows carry a real composite_key and stay globally unique across (composite_key, occurrence_index),
+    // so Unchanged rows keep their prior batch_id while New/Modified rows receive remoteBatch.id.
+    // Legacy rows (empty or LEGACY:: composite_key) fall back to latest batch_id per month.
+    const deltaSalesMap = new Map<string, (typeof batchSales)[number]>();
+    const deltaMonths = new Set<string>();
+    const legacySales: typeof batchSales = [];
+
+    for (const sr of byBatchAsc(rawSales)) {
+      const ck = String(sr.composite_key || '').trim();
+      if (ck && !ck.startsWith('LEGACY::')) {
+        const occ = Number(sr.occurrence_index || 1);
+        deltaSalesMap.set(`${ck}\u0000${occ}`, sr);
+        deltaMonths.add(extractMonthKey(sr.billing_date));
+      } else {
+        legacySales.push(sr);
+      }
+    }
+
     const monthOwnerBatch = new Map<string, number>();
-    for (const sr of rawSales) {
+    for (const sr of legacySales) {
       const m = extractMonthKey(sr.billing_date);
+      if (deltaMonths.has(m)) continue;
       const prevOwner = monthOwnerBatch.get(m);
       if (prevOwner === remoteBatch.id) continue;
       if (sr.batch_id === remoteBatch.id || prevOwner === undefined || sr.batch_id > prevOwner) {
         monthOwnerBatch.set(m, sr.batch_id);
       }
     }
-    batchSales = rawSales.filter((sr) => sr.batch_id === monthOwnerBatch.get(extractMonthKey(sr.billing_date)));
+
+    batchSales = [
+      ...Array.from(deltaSalesMap.values()),
+      ...legacySales.filter((sr) => {
+        const m = extractMonthKey(sr.billing_date);
+        return !deltaMonths.has(m) && sr.batch_id === monthOwnerBatch.get(m);
+      }),
+    ];
   }
 
   db.pragma('foreign_keys = OFF');
@@ -878,8 +1114,8 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
             item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value,
             resolved_sector, resolved_department, resolved_chain_name,
             resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name,
-            is_return
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            is_return, composite_key, occurrence_index, content_hash
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const sr of batchSales) {
           insSale.run(
@@ -907,7 +1143,10 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
             sr.resolved_rep_code,
             sr.resolved_rep_name,
             sr.resolved_item_name,
-            sr.is_return ? 1 : 0
+            sr.is_return ? 1 : 0,
+            String(sr.composite_key || ''),
+            Number(sr.occurrence_index || 1),
+            String(sr.content_hash || '')
           );
         }
       }
@@ -918,8 +1157,84 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   }
 }
 
-export async function supabasePushCommittedBatch(db: Database.Database, localBatchId: number): Promise<ImportBatchHistoryItem> {
+async function fetchSalesComparisonRowsForPeriods(
+  validMonthPrefixes: string[],
+  hasUnspecified: boolean,
+  onRetry: (attempt: number) => void
+): Promise<SalesDeltaRemoteRow[]> {
   const sb = getSupabaseClient();
+  const pageSize = 1000;
+  const out: SalesDeltaRemoteRow[] = [];
+
+  for (const period of validMonthPrefixes) {
+    let lastId = 0;
+    while (true) {
+      const chunk = await executeWithTimeoutRetry<SalesDeltaRemoteRow[]>(
+        async () => {
+          const { data, error } = await sb
+            .from('sales_records')
+            .select('id, composite_key, occurrence_index, content_hash')
+            .gte('billing_date', period)
+            .lte('billing_date', `${period}-99`)
+            .gt('id', lastId)
+            .order('id', { ascending: true })
+            .limit(pageSize);
+          return { data: (data || []) as SalesDeltaRemoteRow[], error };
+        },
+        {
+          onRetry: (attempt) => onRetry(attempt),
+        }
+      );
+      out.push(...chunk);
+      if (chunk.length < pageSize) break;
+      lastId = Number(chunk[chunk.length - 1].id);
+    }
+  }
+
+  if (hasUnspecified) {
+    let lastId = 0;
+    while (true) {
+      const chunk = await executeWithTimeoutRetry<SalesDeltaRemoteRow[]>(
+        async () => {
+          const { data, error } = await sb
+            .from('sales_records')
+            .select('id, composite_key, occurrence_index, content_hash')
+            .or('billing_date.is.null,billing_date.eq.,billing_date.eq.UNSPECIFIED')
+            .gt('id', lastId)
+            .order('id', { ascending: true })
+            .limit(pageSize);
+          return { data: (data || []) as SalesDeltaRemoteRow[], error };
+        },
+        {
+          onRetry: (attempt) => onRetry(attempt),
+        }
+      );
+      out.push(...chunk);
+      if (chunk.length < pageSize) break;
+      lastId = Number(chunk[chunk.length - 1].id);
+    }
+  }
+
+  return out;
+}
+
+export async function supabasePushCommittedBatch(
+  db: Database.Database,
+  localBatchId: number,
+  onProgress?: SyncProgressListener
+): Promise<{ batch: ImportBatchHistoryItem; deltaSummary: SupabaseDeltaSyncSummary }> {
+  const sb = getSupabaseClient();
+  let retriesCount = 0;
+
+  emitSyncProgress(
+    {
+      phase: 'preparing',
+      message: 'جاري تجهيز حزمة البيانات للمزامنة السحابية...',
+      percent: 5,
+    },
+    onProgress
+  );
+
   const batchRow = db.prepare(`SELECT * FROM import_batches WHERE id = ?`).get(localBatchId) as {
     id: number;
     batch_uuid: string;
@@ -970,14 +1285,16 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
     .all(localBatchId) as Array<Record<string, unknown>>;
   const sales = db
     .prepare(
-      `SELECT source_type, doc_number, billing_date, payer_code, payer_name, sold_to_code, sold_to_name, item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value, resolved_sector, resolved_department, resolved_chain_name, resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name, is_return
+      `SELECT source_type, doc_number, billing_date, payer_code, payer_name, sold_to_code, sold_to_name, item_code, item_name, rep_code, quantity, sales_value, net_sales_value, tax_value, resolved_sector, resolved_department, resolved_chain_name, resolved_branch_code, resolved_branch_name, resolved_rep_code, resolved_rep_name, resolved_item_name, is_return, composite_key, occurrence_index, content_hash
        FROM sales_records WHERE batch_id = ?`
     )
     .all(localBatchId) as Array<Record<string, unknown>>;
 
   // Archive existing active batches in Supabase
-  const { error: archErr } = await sb.from('import_batches').update({ status: 'archived' }).eq('status', 'active');
-  if (archErr) throw formatSupabaseError(archErr, 'تعذر أرشفة النسخ السابقة في Supabase');
+  await executeWithTimeoutRetry(async () => {
+    const { error } = await sb.from('import_batches').update({ status: 'archived' }).eq('status', 'active');
+    return { data: null, error };
+  });
 
   let parsedValidation: Record<string, unknown> = {};
   try {
@@ -986,35 +1303,46 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
     parsedValidation = {};
   }
 
-  const { data: insertedBatch, error: batchErr } = await sb
-    .from('import_batches')
-    .insert({
-      batch_uuid: batchRow.batch_uuid,
-      filename: batchRow.filename,
-      imported_by_id: batchRow.imported_by_id,
-      imported_by_name: batchRow.imported_by_name,
-      status: 'active',
-      vf05n_count: batchRow.vf05n_count,
-      vf05n_sales_total: batchRow.vf05n_sales_total,
-      vf05n_net_sales_total: batchRow.vf05n_net_sales_total ?? 0,
-      vf05n_tax_total: batchRow.vf05n_tax_total,
-      zsales_count: batchRow.zsales_count,
-      zsales_sales_total: batchRow.zsales_sales_total,
-      zsales_net_sales_total: batchRow.zsales_net_sales_total ?? 0,
-      zsales_tax_total: batchRow.zsales_tax_total,
-      unlinked_branch_count: batchRow.unlinked_branch_count,
-      unlinked_sector_count: batchRow.unlinked_sector_count,
-      has_category_targets_sheet: batchRow.has_category_targets_sheet === 1,
-      validation_report: parsedValidation,
-      created_at: batchRow.created_at,
-    })
-    .select('*')
-    .single();
+  const insertedBatch = await executeWithTimeoutRetry<Record<string, unknown>>(async () => {
+    const { data, error } = await sb
+      .from('import_batches')
+      .insert({
+        batch_uuid: batchRow.batch_uuid,
+        filename: batchRow.filename,
+        imported_by_id: batchRow.imported_by_id,
+        imported_by_name: batchRow.imported_by_name,
+        status: 'active',
+        vf05n_count: batchRow.vf05n_count,
+        vf05n_sales_total: batchRow.vf05n_sales_total,
+        vf05n_net_sales_total: batchRow.vf05n_net_sales_total ?? 0,
+        vf05n_tax_total: batchRow.vf05n_tax_total,
+        zsales_count: batchRow.zsales_count,
+        zsales_sales_total: batchRow.zsales_sales_total,
+        zsales_net_sales_total: batchRow.zsales_net_sales_total ?? 0,
+        zsales_tax_total: batchRow.zsales_tax_total,
+        unlinked_branch_count: batchRow.unlinked_branch_count,
+        unlinked_sector_count: batchRow.unlinked_sector_count,
+        has_category_targets_sheet: batchRow.has_category_targets_sheet === 1,
+        validation_report: parsedValidation,
+        created_at: batchRow.created_at,
+      })
+      .select('*')
+      .single();
+    return { data: data as Record<string, unknown>, error };
+  });
 
-  if (batchErr) throw formatSupabaseError(batchErr, 'تعذر حفظ سجل الاستيراد في Supabase');
   const remoteBatchId = Number((insertedBatch as { id: number }).id);
 
   // 1. Upsert Master Reference Data without duplicating existing entities
+  emitSyncProgress(
+    {
+      phase: 'master_data',
+      message: 'جاري تحديث البيانات التعريفية (القطاعات، السلاسل، الفروع، المناديب، الأصناف)...',
+      percent: 15,
+    },
+    onProgress
+  );
+
   const upsertSectors = dedupeByKey(
     sectors.map((s) => ({
       batch_id: remoteBatchId,
@@ -1076,8 +1404,10 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
   );
   await upsertInChunks('category_targets', upsertCatTargets, 'sector_name,job_title,employee_name,category_name');
   if (batchRow.has_category_targets_sheet === 1 || upsertCatTargets.length > 0) {
-    const { error: delCatErr } = await sb.from('category_targets').delete().neq('batch_id', remoteBatchId);
-    if (delCatErr) throw formatSupabaseError(delCatErr, 'تعذر تنظيف أهداف الفئات السابقة في Supabase');
+    await executeWithTimeoutRetry(async () => {
+      const { error } = await sb.from('category_targets').delete().neq('batch_id', remoteBatchId);
+      return { data: null, error };
+    });
   }
 
   if (entityPeriods.length > 0) {
@@ -1095,9 +1425,7 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
     }
   }
 
-  // 2. Partitioned Monthly Sales Sync using billing_date (YYYY-MM):
-  //    Delete ONLY overlapping months from Supabase, leaving all other months untouched,
-  //    then insert only the newly uploaded month records.
+  // 2. True Delta Sync on sales_records for overlapping months only (no full-month DELETE)
   const incSummary = parsedValidation.incrementalSummary as
     | { replacedPeriods?: unknown; addedPeriods?: unknown }
     | undefined;
@@ -1114,46 +1442,237 @@ export async function supabasePushCommittedBatch(db: Database.Database, localBat
   }
 
   const validMonthPrefixes = incomingPeriods.filter((p) => /^\d{4}-\d{2}$/.test(p));
-  for (const period of validMonthPrefixes) {
-    const { error: delErr } = await sb.from('sales_records').delete().like('billing_date', `${period}%`);
-    if (delErr) throw formatSupabaseError(delErr, `تعذر تحديث مبيعات شهر ${period} في Supabase`);
-  }
-  if (incomingPeriods.includes('UNSPECIFIED')) {
-    const { error: delErr } = await sb.from('sales_records').delete().or('billing_date.is.null,billing_date.eq.');
-    if (delErr) throw formatSupabaseError(delErr, 'تعذر تحديث السجلات غير المؤرخة في Supabase');
-  }
-
+  const hasUnspecified = incomingPeriods.includes('UNSPECIFIED');
   const incomingSet = new Set(incomingPeriods);
-  const salesToPush = sales.filter((sr) => incomingSet.has(extractMonthKey(sr.billing_date as string | null | undefined)));
-
-  await insertInChunks(
-    'sales_records',
-    salesToPush.map((sr) => ({
+  const incomingPeriodSales = sales
+    .filter((sr) => incomingSet.has(extractMonthKey(sr.billing_date as string | null | undefined)))
+    .map((sr) => ({
       ...sr,
       batch_id: remoteBatchId,
       is_return: Boolean(sr.is_return),
-    }))
+      composite_key: String(sr.composite_key || ''),
+      occurrence_index: Number(sr.occurrence_index || 1),
+      content_hash: String(sr.content_hash || ''),
+    }));
+
+  emitSyncProgress(
+    {
+      phase: 'fetching_existing',
+      message: `جاري جلب بصمات السجلات السحابية للأشهر (${incomingPeriods.join('، ')}) للمقارنة التفاضلية...`,
+      percent: 30,
+      totalRows: incomingPeriodSales.length,
+    },
+    onProgress
+  );
+
+  const existingRemoteRows = await fetchSalesComparisonRowsForPeriods(validMonthPrefixes, hasUnspecified, (attempt) => {
+    retriesCount++;
+    emitSyncProgress(
+      {
+        phase: 'fetching_existing',
+        message: `إعادة محاولة قراءة بصمات السجلات بسبب بطء الشبكة/مهلة الاستعلام (محاولة ${attempt})...`,
+        percent: 35,
+        retryAttempt: attempt,
+      },
+      onProgress
+    );
+  });
+
+  emitSyncProgress(
+    {
+      phase: 'diffing',
+      message: 'جاري مطابقة المفاتيح المركّبة وبصمة المحتوى (تحديد الجديد والمعدّل)...',
+      percent: 45,
+      totalRows: incomingPeriodSales.length,
+    },
+    onProgress
+  );
+
+  const deltaPlan = computeSalesDeltaPlan(incomingPeriodSales, existingRemoteRows);
+
+  emitSyncProgress(
+    {
+      phase: 'upserting_sales',
+      message:
+        deltaPlan.toUpsert.length > 0
+          ? `جاري رفع ${deltaPlan.toUpsert.length} سجل (${deltaPlan.newCount} جديد، ${deltaPlan.modifiedCount} معدّل) وتجاهل ${deltaPlan.unchangedCount} سجل غير متغير...`
+          : `كافة السجلات (${deltaPlan.unchangedCount}) مطابقة تماماً دون تغيير.`,
+      percent: 50,
+      currentChunk: 0,
+      totalChunks: Math.ceil(deltaPlan.toUpsert.length / 200),
+      processedRows: 0,
+      totalRows: deltaPlan.toUpsert.length,
+      newCount: deltaPlan.newCount,
+      modifiedCount: deltaPlan.modifiedCount,
+      unchangedCount: deltaPlan.unchangedCount,
+      deletedCount: deltaPlan.staleIds.length,
+    },
+    onProgress
+  );
+
+  // Sequential chunked upsert (200 rows/chunk) with retry & adaptive sub-chunking on statement timeout
+  const DELTA_CHUNK_SIZE = 200;
+  let chunksSent = 0;
+  let processedRows = 0;
+  const totalChunks = Math.ceil(deltaPlan.toUpsert.length / DELTA_CHUNK_SIZE);
+
+  const upsertSliceAdaptive = async (
+    slice: Record<string, unknown>[],
+    chunkIdxLabel: number
+  ): Promise<void> => {
+    try {
+      await executeWithTimeoutRetry(
+        async () => {
+          const { error } = await sb
+            .from('sales_records')
+            .upsert(slice, { onConflict: 'composite_key,occurrence_index' });
+          return { data: null, error };
+        },
+        {
+          maxRetries: 3,
+          baseDelayMs: 800,
+          onRetry: (attempt) => {
+            retriesCount++;
+            emitSyncProgress(
+              {
+                phase: 'upserting_sales',
+                message: `إعادة محاولة رفع الدفعة ${chunkIdxLabel} من ${totalChunks} بسبب مهلة الاستعلام (محاولة ${attempt})...`,
+                percent: Math.min(84, 50 + Math.round((processedRows / Math.max(1, deltaPlan.toUpsert.length)) * 34)),
+                currentChunk: chunkIdxLabel,
+                totalChunks,
+                processedRows,
+                totalRows: deltaPlan.toUpsert.length,
+                newCount: deltaPlan.newCount,
+                modifiedCount: deltaPlan.modifiedCount,
+                unchangedCount: deltaPlan.unchangedCount,
+                deletedCount: deltaPlan.staleIds.length,
+                retryAttempt: attempt,
+              },
+              onProgress
+            );
+          },
+        }
+      );
+      chunksSent++;
+      processedRows += slice.length;
+    } catch (err) {
+      const errObj =
+        err && typeof err === 'object'
+          ? (err as { code?: string; message?: string })
+          : { message: String(err) };
+      if (slice.length > 50 && isRetryableSupabaseError(errObj)) {
+        const mid = Math.ceil(slice.length / 2);
+        await upsertSliceAdaptive(slice.slice(0, mid), chunkIdxLabel);
+        await upsertSliceAdaptive(slice.slice(mid), chunkIdxLabel);
+        return;
+      }
+      throw err;
+    }
+  };
+
+  for (let i = 0; i < deltaPlan.toUpsert.length; i += DELTA_CHUNK_SIZE) {
+    const chunkIndex = Math.floor(i / DELTA_CHUNK_SIZE) + 1;
+    const slice = deltaPlan.toUpsert.slice(i, i + DELTA_CHUNK_SIZE);
+    await upsertSliceAdaptive(slice, chunkIndex);
+    emitSyncProgress(
+      {
+        phase: 'upserting_sales',
+        message: `تمت مزامنة الدفعة ${chunkIndex} من ${totalChunks} (${processedRows} / ${deltaPlan.toUpsert.length} سجل متغير)...`,
+        percent: Math.min(85, 50 + Math.round((processedRows / Math.max(1, deltaPlan.toUpsert.length)) * 35)),
+        currentChunk: chunkIndex,
+        totalChunks,
+        processedRows,
+        totalRows: deltaPlan.toUpsert.length,
+        newCount: deltaPlan.newCount,
+        modifiedCount: deltaPlan.modifiedCount,
+        unchangedCount: deltaPlan.unchangedCount,
+        deletedCount: deltaPlan.staleIds.length,
+      },
+      onProgress
+    );
+  }
+
+  // Delete only obsolete/removed rows for the uploaded periods by PK ID in small chunks of 200
+  if (deltaPlan.staleIds.length > 0) {
+    const totalDelChunks = Math.ceil(deltaPlan.staleIds.length / DELTA_CHUNK_SIZE);
+    for (let i = 0; i < deltaPlan.staleIds.length; i += DELTA_CHUNK_SIZE) {
+      const delIdx = Math.floor(i / DELTA_CHUNK_SIZE) + 1;
+      const idSlice = deltaPlan.staleIds.slice(i, i + DELTA_CHUNK_SIZE);
+      emitSyncProgress(
+        {
+          phase: 'cleaning_stale',
+          message: `تنظيف السجلات المحذوفة أو القديمة (دفعة ${delIdx} من ${totalDelChunks})...`,
+          percent: 88,
+          deletedCount: deltaPlan.staleIds.length,
+        },
+        onProgress
+      );
+      await executeWithTimeoutRetry(async () => {
+        const { error } = await sb.from('sales_records').delete().in('id', idSlice);
+        return { data: null, error };
+      });
+    }
+  }
+
+  emitSyncProgress(
+    {
+      phase: 'rehydrating',
+      message: 'جاري تحديث النسخة المحلية من السحابة...',
+      percent: 93,
+      newCount: deltaPlan.newCount,
+      modifiedCount: deltaPlan.modifiedCount,
+      unchangedCount: deltaPlan.unchangedCount,
+      deletedCount: deltaPlan.staleIds.length,
+    },
+    onProgress
   );
 
   await syncSupabaseToLocalDb(db, { forceBatch: true });
 
+  const deltaSummary: SupabaseDeltaSyncSummary = {
+    totalCompared: incomingPeriodSales.length,
+    newCount: deltaPlan.newCount,
+    modifiedCount: deltaPlan.modifiedCount,
+    unchangedCount: deltaPlan.unchangedCount,
+    deletedCount: deltaPlan.staleIds.length,
+    chunksSent,
+    retriesCount,
+    periodsSynced: incomingPeriods,
+  };
+
+  emitSyncProgress(
+    {
+      phase: 'completed',
+      message: `اكتملت المزامنة التفاضلية: ${deltaPlan.newCount} جديد، ${deltaPlan.modifiedCount} معدّل، ${deltaPlan.unchangedCount} غير متغير.`,
+      percent: 100,
+      newCount: deltaPlan.newCount,
+      modifiedCount: deltaPlan.modifiedCount,
+      unchangedCount: deltaPlan.unchangedCount,
+      deletedCount: deltaPlan.staleIds.length,
+    },
+    onProgress
+  );
+
   return {
-    id: remoteBatchId,
-    batchUuid: batchRow.batch_uuid,
-    filename: batchRow.filename,
-    importedByName: batchRow.imported_by_name,
-    status: 'active',
-    vf05nCount: batchRow.vf05n_count,
-    vf05nSalesTotal: batchRow.vf05n_sales_total,
-    vf05nNetSalesTotal: batchRow.vf05n_net_sales_total ?? 0,
-    vf05nTaxTotal: batchRow.vf05n_tax_total,
-    zsalesCount: batchRow.zsales_count,
-    zsalesSalesTotal: batchRow.zsales_sales_total,
-    zsalesNetSalesTotal: batchRow.zsales_net_sales_total ?? 0,
-    zsalesTaxTotal: batchRow.zsales_tax_total,
-    unlinkedBranchCount: batchRow.unlinked_branch_count,
-    unlinkedSectorCount: batchRow.unlinked_sector_count,
-    createdAt: batchRow.created_at,
+    batch: {
+      id: remoteBatchId,
+      batchUuid: batchRow.batch_uuid,
+      filename: batchRow.filename,
+      importedByName: batchRow.imported_by_name,
+      status: 'active',
+      vf05nCount: batchRow.vf05n_count,
+      vf05nSalesTotal: batchRow.vf05n_sales_total,
+      vf05nNetSalesTotal: batchRow.vf05n_net_sales_total ?? 0,
+      vf05nTaxTotal: batchRow.vf05n_tax_total,
+      zsalesCount: batchRow.zsales_count,
+      zsalesSalesTotal: batchRow.zsales_sales_total,
+      zsalesNetSalesTotal: batchRow.zsales_net_sales_total ?? 0,
+      zsalesTaxTotal: batchRow.zsales_tax_total,
+      unlinkedBranchCount: batchRow.unlinked_branch_count,
+      unlinkedSectorCount: batchRow.unlinked_sector_count,
+      createdAt: batchRow.created_at,
+    },
+    deltaSummary,
   };
 }
 

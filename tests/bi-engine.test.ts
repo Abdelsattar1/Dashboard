@@ -44,6 +44,9 @@ import {
 } from '../server/competitions-engine.ts';
 import { initDatabase } from '../server/db.ts';
 import {
+  assignSalesDeltaMetadata,
+  buildSalesCompositeKey,
+  buildSalesContentHash,
   canonicalCompareCode,
   canonicalizeSectorName,
   commitValidatedImport,
@@ -51,6 +54,7 @@ import {
   getActiveSalesPeriods,
   normalizeCode,
   rollbackToBatch,
+  sha256Hex,
   stripLeadingZeros,
   validateExcelBuffer,
 } from '../server/excel-engine.ts';
@@ -66,6 +70,7 @@ import {
   reconcileCascadingFilterValue,
 } from '../src/utils/sector-filter.ts';
 import { SUPABASE_SCHEMA_SQL } from '../src/utils/supabase-sql.ts';
+import { computeSalesDeltaPlan } from '../src/utils/supabase-sync.ts';
 
 function buildReferenceTestWorkbook(): Buffer {
   const wb = XLSX.utils.book_new();
@@ -6323,7 +6328,354 @@ function runTests() {
     netMedian: 56400,
   });
 
-  console.log('All Sales BI Engine tests PASSED (46/46 assertion groups verified).');
+  // 47. Delta Sync: Composite Key, Occurrence Index, Content Hash, SQLite Carry-over, Schema & Delta Plan
+  assert.equal(sha256Hex('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+
+  const keyA = buildSalesCompositeKey({
+    sourceType: 'VF05N',
+    billingDate: '2026-04-12',
+    docNumber: '00901234.0',
+    payerCode: '004500',
+    soldToCode: '0007701',
+    itemCode: '00ITM-1',
+    repCode: '٠٩٠١',
+  });
+  const keyB = buildSalesCompositeKey({
+    sourceType: 'vf05n',
+    billingDate: '2026-04-12',
+    docNumber: '901234',
+    payerCode: '4500',
+    soldToCode: '7701',
+    itemCode: 'itm-1',
+    repCode: '901',
+  });
+  const keyZs = buildSalesCompositeKey({
+    sourceType: 'ZSALES',
+    billingDate: '2026-04-12',
+    docNumber: '901234',
+    payerCode: '4500',
+    soldToCode: '7701',
+    itemCode: 'ITM-1',
+    repCode: '901',
+  });
+  assert.equal(keyA, keyB, 'Canonical normalization should produce identical composite keys across formatting variants');
+  assert.equal(keyA, 'VF05N|2026-04-12|901234|4500|7701|ITM-1|901');
+  assert.notEqual(keyA, keyZs, 'Distinct source types must generate distinct composite keys');
+
+  const longKey = buildSalesCompositeKey({
+    sourceType: 'VF05N',
+    billingDate: '2026-04-12',
+    docNumber: 'D'.repeat(120),
+    payerName: 'س'.repeat(120),
+    soldToName: 'ف'.repeat(120),
+    itemName: 'ص'.repeat(120),
+    repCode: '901',
+  });
+  assert.equal(longKey.startsWith('K#'), true);
+  assert.equal(longKey.length, 66);
+
+  const baseHashRow = {
+    quantity: 10,
+    salesValue: 2500.5,
+    netSalesValue: 2193.42,
+    taxValue: 307.08,
+    isReturn: 0,
+    payerName: 'سلسلة   الاختبار',
+    soldToName: 'فرع رقم ١',
+    itemName: 'صنف  أ',
+    resolvedSector: 'التوريد المباشر',
+    resolvedDepartment: 'ادارة مباشر',
+    resolvedChainName: 'سلسلة الاختبار',
+    resolvedBranchCode: '007701',
+    resolvedBranchName: 'فرع رقم 1',
+    resolvedRepCode: '0901',
+    resolvedRepName: 'أحمد علي',
+    resolvedItemName: 'صنف أ',
+  };
+  const h1 = buildSalesContentHash(baseHashRow);
+  const h2 = buildSalesContentHash({
+    ...baseHashRow,
+    payerName: 'سلسلة الاختبار',
+    resolvedBranchCode: '7701',
+    resolvedRepCode: '901',
+    resolvedRepName: 'احمد علي',
+  });
+  assert.equal(h1, h2, 'Insignificant whitespace/hamza/zero-padding must preserve content_hash');
+
+  const hQtyChanged = buildSalesContentHash({ ...baseHashRow, quantity: 11 });
+  const hSectorChanged = buildSalesContentHash({ ...baseHashRow, resolvedSector: 'التوريد المركزي' });
+  assert.notEqual(hQtyChanged, h1, 'Quantity edit must invalidate content_hash');
+  assert.notEqual(hSectorChanged, h1, 'Resolved sector change must invalidate content_hash');
+
+  const metaRows = assignSalesDeltaMetadata([
+    {
+      sourceType: 'VF05N',
+      billingDate: '2026-05-03',
+      docNumber: '55001',
+      payerCode: '100',
+      soldToCode: '200',
+      itemCode: 'ITM-A',
+      repCode: '10',
+      quantity: 2,
+      salesValue: 500,
+      netSalesValue: 450,
+      taxValue: 50,
+      isReturn: 0,
+    },
+    {
+      sourceType: 'VF05N',
+      billingDate: '2026-05-03',
+      docNumber: '0055001',
+      payerCode: '100',
+      soldToCode: '200',
+      itemCode: 'ITM-A',
+      repCode: '010',
+      quantity: 3,
+      salesValue: 750,
+      netSalesValue: 675,
+      taxValue: 75,
+      isReturn: 0,
+    },
+    {
+      sourceType: 'VF05N',
+      billingDate: '2026-05-03',
+      docNumber: '55001',
+      payerCode: '100',
+      soldToCode: '200',
+      itemCode: 'ITM-A',
+      repCode: '10',
+      quantity: 1,
+      salesValue: 250,
+      netSalesValue: 225,
+      taxValue: 25,
+      isReturn: 0,
+    },
+  ]);
+  assert.deepEqual(
+    metaRows.map((r) => r.occurrenceIndex),
+    [1, 2, 3],
+    'Duplicate composite keys in the same sheet must receive sequential occurrence_index 1, 2, 3'
+  );
+  assert.equal(metaRows[0].compositeKey, metaRows[1].compositeKey);
+
+  // Verify SQLite persistence of composite_key, occurrence_index, content_hash across commits & carry-over
+  const deltaDb = createSeededTestDb();
+  const buildDeltaWorkbook = (mode: 'may' | 'june'): Buffer => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الموظف', 'الاسم', 'كود المجموعه', 'اسم المجموعه', 'النوع', 'كود القطاع', 'القطاع'],
+        ['41', 'يوسف عصام', '91', 'مجموعة مباشر', 'مدير قطاع', 'S1', 'التوريد المباشر'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف الشهري'],
+        ['التوريد المباشر', 100000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم المستخدم', 'الاسم الكامل', 'البريد الإلكتروني', 'الصلاحية', 'القطاعات'],
+        ['admin', 'مدير النظام', 'admin@company.com', 'مدير', 'الكل'],
+      ]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+        ['3001', 'ادارة مباشر', 'ادارة مباشر', 'التوريد المباشر', 'مشرف ١'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف الشهري'],
+        ['101', 'مندوب ١', 'التوريد المباشر', 'مشرف ١', 50000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الفترة', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+        ['التوريد المباشر', '2026-05', '7001', 'فرع ١', '3001', 'ادارة مباشر', '101', 'مندوب ١', 'مشرف ١', 50000],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'اسم الصنف', 'تصنيف السلاسل', 'تصنيف التجزئة المميزة', 'تصنيف الجيش', 'تصنيف A'],
+        ['ITM1', 'صنف ١', 'فئة أ', 'فئة أ', 'فئة أ', 'صناعى'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet(
+        mode === 'may'
+          ? [
+              ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+              ['INV-1', '3001', '7001', '2026-05-01', '101', 'ITM1', 5, 100, 1000, 900],
+              ['INV-1', '3001', '7001', '2026-05-01', '101', 'ITM1', 2, 40, 400, 360],
+            ]
+          : [
+              ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+              ['INV-JUN-1', '3001', '7001', '2026-06-05', '101', 'ITM1', 6, 120, 1200, 1080],
+            ]
+      ),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet(
+        mode === 'may'
+          ? [
+              ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+              ['INV-Z1', '2026-05-02', '3001', 'ITM1', '101', 4, 80, 800, 720],
+            ]
+          : [
+              ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+              ['INV-JUN-Z1', '2026-06-06', '3001', 'ITM1', '101', 1, 20, 200, 180],
+            ]
+      ),
+      'Zsales_Price (2)'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const mayBuf = buildDeltaWorkbook('may');
+  const mayParsed = validateExcelBuffer(mayBuf, 'may-2026.xlsx', [], deltaDb);
+  assert.equal(mayParsed.canCommit, true, `May errors: ${JSON.stringify(mayParsed.errors)}`);
+
+  const batchMay = commitValidatedImport(deltaDb, mayParsed.validationToken, { id: 1, fullName: 'admin' });
+  const storedMayRows = deltaDb
+    .prepare(
+      `SELECT source_type, composite_key, occurrence_index, content_hash
+       FROM sales_records WHERE batch_id = ? ORDER BY id ASC`
+    )
+    .all(batchMay.id) as Array<{ source_type: string; composite_key: string; occurrence_index: number; content_hash: string }>;
+  assert.equal(storedMayRows.length, 3);
+  assert.deepEqual(
+    storedMayRows.map((r) => r.occurrence_index),
+    [1, 2, 1]
+  );
+  assert.equal(storedMayRows[0].composite_key, storedMayRows[1].composite_key);
+  assert.equal(storedMayRows[0].content_hash.length, 64);
+
+  // Commit June workbook and ensure May rows carry over with preserved composite_key/occurrence_index/content_hash
+  const juneBuf = buildDeltaWorkbook('june');
+  const juneParsed = validateExcelBuffer(juneBuf, 'june-2026.xlsx', ['2026-05'], deltaDb);
+  assert.equal(juneParsed.canCommit, true, `June errors: ${JSON.stringify(juneParsed.errors)}`);
+  const batchJune = commitValidatedImport(deltaDb, juneParsed.validationToken, { id: 1, fullName: 'admin' });
+  const storedJuneRows = deltaDb
+    .prepare(`SELECT composite_key, occurrence_index, content_hash FROM sales_records WHERE batch_id = ?`)
+    .all(batchJune.id) as Array<{ composite_key: string; occurrence_index: number; content_hash: string }>;
+  assert.equal(storedJuneRows.length, 5);
+  assert.equal(storedJuneRows.every((r) => Boolean(r.composite_key) && r.occurrence_index >= 1 && r.content_hash.length === 64), true);
+
+  // Delta Plan classification: New, Modified, Unchanged, Stale (removed + LEGACY:: + duplicate)
+  const deltaPlan = computeSalesDeltaPlan(
+    [
+      { composite_key: 'K1', occurrence_index: 1, content_hash: 'H_UNCHANGED', sales_value: 100 },
+      { composite_key: 'K1', occurrence_index: 2, content_hash: 'H_MODIFIED_NEW', sales_value: 250 },
+      { composite_key: 'K2', occurrence_index: 1, content_hash: 'H_NEW', sales_value: 300 },
+      { composite_key: 'K2', occurrence_index: 1, content_hash: 'H_NEW', sales_value: 300 }, // defensive dedupe
+    ],
+    [
+      { id: 10, composite_key: 'K1', occurrence_index: 1, content_hash: 'H_UNCHANGED' },
+      { id: 11, composite_key: 'K1', occurrence_index: 2, content_hash: 'H_MODIFIED_OLD' },
+      { id: 12, composite_key: 'K_REMOVED', occurrence_index: 1, content_hash: 'H_OLD' },
+      { id: 13, composite_key: 'LEGACY::13', occurrence_index: 1, content_hash: '' },
+    ]
+  );
+  assert.equal(deltaPlan.unchangedCount, 1);
+  assert.equal(deltaPlan.modifiedCount, 1);
+  assert.equal(deltaPlan.newCount, 1);
+  assert.equal(deltaPlan.toUpsert.length, 2);
+  assert.deepEqual(
+    deltaPlan.staleIds.sort((a, b) => a - b),
+    [12, 13]
+  );
+
+  // Supabase SQL schema contains Delta Sync columns, unique index, billing_date index & PostgREST reload
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("composite_key TEXT NOT NULL DEFAULT ''"), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('occurrence_index INTEGER NOT NULL DEFAULT 1'), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("content_hash TEXT NOT NULL DEFAULT ''"), true);
+  assert.equal(
+    SUPABASE_SCHEMA_SQL.includes(
+      'CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_records_identity ON public.sales_records (composite_key, occurrence_index);'
+    ),
+    true
+  );
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('idx_sales_billing_date'), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("NOTIFY pgrst, 'reload schema';"), true);
+
+  // Legacy SQLite DB upgrade regression test (pre-Delta-Sync sales_records without composite_key/occurrence_index/content_hash)
+  const legacyTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sales-bi-legacy-'));
+  const legacyDbFile = path.join(legacyTmpDir, 'legacy.db');
+  const legacyRaw = new Database(legacyDbFile);
+  legacyRaw.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      email TEXT,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'sector_manager', 'standard_user')),
+      allowed_sectors TEXT NOT NULL DEFAULT '[]',
+      password_hash TEXT NOT NULL,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE import_batches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_uuid TEXT UNIQUE NOT NULL,
+      filename TEXT NOT NULL,
+      imported_by_id INTEGER REFERENCES users(id),
+      imported_by_name TEXT NOT NULL,
+      status TEXT NOT NULL CHECK(status IN ('active', 'archived')),
+      vf05n_count INTEGER NOT NULL DEFAULT 0,
+      vf05n_sales_total REAL NOT NULL DEFAULT 0,
+      vf05n_tax_total REAL NOT NULL DEFAULT 0,
+      zsales_count INTEGER NOT NULL DEFAULT 0,
+      zsales_sales_total REAL NOT NULL DEFAULT 0,
+      zsales_tax_total REAL NOT NULL DEFAULT 0,
+      unlinked_branch_count INTEGER NOT NULL DEFAULT 0,
+      unlinked_sector_count INTEGER NOT NULL DEFAULT 0,
+      validation_report TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE sales_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+      source_type TEXT NOT NULL CHECK(source_type IN ('VF05N', 'ZSALES')),
+      doc_number TEXT,
+      billing_date TEXT,
+      resolved_sector TEXT,
+      resolved_branch_code TEXT
+    );
+  `);
+  legacyRaw.close();
+  const upgradedDb = initDatabase(legacyDbFile);
+  const upgradedCols = (upgradedDb.prepare(`PRAGMA table_info(sales_records)`).all() as Array<{ name: string }>).map(
+    (c) => c.name
+  );
+  assert.equal(upgradedCols.includes('composite_key'), true);
+  assert.equal(upgradedCols.includes('occurrence_index'), true);
+  assert.equal(upgradedCols.includes('content_hash'), true);
+  upgradedDb.close();
+  fs.rmSync(legacyTmpDir, { recursive: true, force: true });
+
+  console.log('All Sales BI Engine tests PASSED (47/47 assertion groups verified).');
 }
 
 runTests();

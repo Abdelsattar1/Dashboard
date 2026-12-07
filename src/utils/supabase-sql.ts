@@ -1,7 +1,7 @@
 export const SUPABASE_SCHEMA_SQL = `-- =========================================================================
 -- Supabase PostgreSQL Schema for FMCG Sales Performance BI Platform
 -- Paste and Run this script once in Supabase Dashboard -> SQL Editor
--- Supports Master Data Upsert (No Duplicates) + Monthly Sales Partitioning
+-- Supports Master Data Upsert (No Duplicates) + Delta Sync on sales_records
 -- =========================================================================
 
 CREATE TABLE IF NOT EXISTS public.app_users (
@@ -151,7 +151,10 @@ CREATE TABLE IF NOT EXISTS public.sales_records (
   resolved_rep_code TEXT,
   resolved_rep_name TEXT,
   resolved_item_name TEXT,
-  is_return BOOLEAN NOT NULL DEFAULT FALSE
+  is_return BOOLEAN NOT NULL DEFAULT FALSE,
+  composite_key TEXT NOT NULL DEFAULT '',
+  occurrence_index INTEGER NOT NULL DEFAULT 1,
+  content_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS public.item_category_targets (
@@ -259,7 +262,10 @@ ALTER TABLE public.import_batches
   ADD COLUMN IF NOT EXISTS zsales_net_sales_total DOUBLE PRECISION NOT NULL DEFAULT 0;
 
 ALTER TABLE public.sales_records
-  ADD COLUMN IF NOT EXISTS net_sales_value DOUBLE PRECISION NOT NULL DEFAULT 0;
+  ADD COLUMN IF NOT EXISTS net_sales_value DOUBLE PRECISION NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS composite_key TEXT NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS occurrence_index INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT '';
 
 ALTER TABLE public.branches
   ADD COLUMN IF NOT EXISTS period_key TEXT NOT NULL DEFAULT '';
@@ -330,7 +336,24 @@ USING (
 ) d
 WHERE ct.id = d.id AND d.rn > 1;
 
--- Unique constraints enabling idempotent Upsert on Master Data tables
+-- Backfill legacy sales rows without composite_key and deduplicate before creating unique Delta Sync index
+UPDATE public.sales_records
+SET
+  composite_key = 'LEGACY::' || id::TEXT,
+  occurrence_index = 1
+WHERE COALESCE(composite_key, '') = '';
+
+DELETE FROM public.sales_records sr
+USING (
+  SELECT id, ROW_NUMBER() OVER (
+    PARTITION BY composite_key, occurrence_index
+    ORDER BY batch_id DESC, id DESC
+  ) AS rn
+  FROM public.sales_records
+) d
+WHERE sr.id = d.id AND d.rn > 1;
+
+-- Unique constraints enabling idempotent Upsert on Master Data tables & Delta Sync on sales_records
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sectors_name ON public.sectors (sector_name);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_departments_chains_code ON public.departments_chains (chain_code);
 DROP INDEX IF EXISTS public.uq_branches_code;
@@ -338,13 +361,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_branches_code ON public.branches (branch_co
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_reps_code ON public.sales_reps (rep_code);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_items_code ON public.items (item_code);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_category_targets_key ON public.category_targets (sector_name, job_title, employee_name, category_name);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_records_identity ON public.sales_records (composite_key, occurrence_index);
 
--- Indexes for fast analytical filtering & monthly replacement
+-- Indexes for fast analytical filtering & Delta Sync queries
 CREATE INDEX IF NOT EXISTS idx_sales_batch_source ON public.sales_records (batch_id, source_type);
 CREATE INDEX IF NOT EXISTS idx_sales_sector ON public.sales_records (batch_id, source_type, resolved_sector);
 CREATE INDEX IF NOT EXISTS idx_sales_branch ON public.sales_records (batch_id, source_type, resolved_branch_code);
 CREATE INDEX IF NOT EXISTS idx_sales_date ON public.sales_records (batch_id, source_type, billing_date);
 CREATE INDEX IF NOT EXISTS idx_sales_billing_date ON public.sales_records (billing_date);
+CREATE INDEX IF NOT EXISTS idx_sales_composite_hash ON public.sales_records (composite_key, occurrence_index, content_hash);
 CREATE INDEX IF NOT EXISTS idx_branches_batch ON public.branches (batch_id, branch_code);
 CREATE INDEX IF NOT EXISTS idx_chains_batch ON public.departments_chains (batch_id, chain_code);
 CREATE INDEX IF NOT EXISTS idx_cat_targets_batch ON public.category_targets (batch_id, sector_name, job_title);

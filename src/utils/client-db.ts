@@ -192,7 +192,10 @@ const SCHEMA_SQL = `
     resolved_rep_code TEXT,
     resolved_rep_name TEXT,
     resolved_item_name TEXT,
-    is_return INTEGER NOT NULL DEFAULT 0
+    is_return INTEGER NOT NULL DEFAULT 0,
+    composite_key TEXT NOT NULL DEFAULT '',
+    occurrence_index INTEGER NOT NULL DEFAULT 1,
+    content_hash TEXT NOT NULL DEFAULT ''
   );
 
   CREATE TABLE IF NOT EXISTS runtime_error_logs (
@@ -475,6 +478,22 @@ export async function getClientDb(): Promise<Database.Database> {
     if (!salesCols.some((c) => c.name === 'net_sales_value')) {
       raw.exec(`ALTER TABLE sales_records ADD COLUMN net_sales_value REAL NOT NULL DEFAULT 0;`);
     }
+    if (!salesCols.some((c) => c.name === 'composite_key')) {
+      raw.exec(`ALTER TABLE sales_records ADD COLUMN composite_key TEXT NOT NULL DEFAULT '';`);
+    }
+    if (!salesCols.some((c) => c.name === 'occurrence_index')) {
+      raw.exec(`ALTER TABLE sales_records ADD COLUMN occurrence_index INTEGER NOT NULL DEFAULT 1;`);
+    }
+    if (!salesCols.some((c) => c.name === 'content_hash')) {
+      raw.exec(`ALTER TABLE sales_records ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';`);
+    }
+    raw.exec(`
+      CREATE INDEX IF NOT EXISTS idx_sales_billing_date ON sales_records(billing_date);
+      CREATE INDEX IF NOT EXISTS idx_sales_identity ON sales_records(batch_id, composite_key, occurrence_index);
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_sales_batch_identity
+        ON sales_records(batch_id, composite_key, occurrence_index)
+        WHERE composite_key != '';
+    `);
     const brCols = clientDbAdapter.prepare(`PRAGMA table_info(branches)`).all() as Array<{ name: string }>;
     if (!brCols.some((c) => c.name === 'period_key')) {
       raw.exec(`ALTER TABLE branches ADD COLUMN period_key TEXT NOT NULL DEFAULT '';`);
