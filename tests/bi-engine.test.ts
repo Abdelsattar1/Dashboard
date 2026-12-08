@@ -7597,10 +7597,60 @@ function runTests() {
   assert.equal(dynUnified.groupDefinitions?.extraGroups.length, 0);
   assert.equal(dynUnified.summary.extraGroups, undefined);
 
+  // ------------------------------------------------------------------
+  // 54. Phrasing & Normalization Unification ("الكبوس 200 جم انواع" + "الكبوس شاى 200 جم انواع")
+  //     When Direct / Top Retail share the exact same items with slight phrasing/spacing/ي-vs-ى diffs,
+  //     the engine unifies them into ONE canonical column ("الكبوس شاى 200 جم انواع") with merged sales/targets,
+  //     while preserving Army's distinct Group 2 ("بسكويت بالتمر انواع 5ج") as Group 3.
+  // ------------------------------------------------------------------
+  const teaVarComp = createCompetition(
+    dmArmyDb,
+    { id: 1 },
+    {
+      name: 'مسابقة توحيد مسمى الشاي',
+      group1Label: 'كرواسون انواع طعوم',
+      group2Label: 'الكبوس 200 جم انواع',
+      sectorGroupLabels: {
+        'التوريد المباشر': { group1Label: '', group2Label: 'الكبوس شاى 200 جم انواع' },
+        'التوب ريتيل': { group1Label: '', group2Label: 'الكبوس شاي 200جم انواع' },
+        الجيش: { group1Label: '', group2Label: 'بسكويت بالتمر انواع 5ج' },
+      },
+      items: [
+        { sector: 'التوريد المباشر', itemCode: 'DA-1', itemName: 'كرواسون', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'التوريد المباشر', itemCode: 'DA-TOP-1', itemName: 'الكبوس شاى', equivalentFactor: 3, itemGroup: 2 },
+        { sector: 'التوب ريتيل', itemCode: 'DA-TOP-1', itemName: 'الكبوس شاى', equivalentFactor: 3, itemGroup: 2 },
+        { sector: 'الجيش', itemCode: 'DA-1', itemName: 'كرواسون', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'الجيش', itemCode: 'DA-ARMY-G2', itemName: 'بسكويت بالتمر انواع 5ج', equivalentFactor: 3, itemGroup: 2 },
+      ],
+    }
+  );
+
+  saveCompetitionTargets(dmArmyDb, teaVarComp.id, [
+    { participantKey: repDirectKey, industrialTargetQty: 40, commercialTargetQty: 16 },
+    { participantKey: repTopKey, industrialTargetQty: 0, commercialTargetQty: 24 },
+    { participantKey: secMgrArmyKey, industrialTargetQty: 20, commercialTargetQty: 0 },
+    { participantKey: repArmyKey, industrialTargetQty: 15, commercialTargetQty: 48 },
+  ]);
+
+  const teaVarAll = getCompetitionAnalytics(dmArmyDb, daAdmin, teaVarComp.id, { sector: 'ALL' });
+  assert.equal(teaVarAll.groupDefinitions?.group1Label, 'كرواسون انواع طعوم');
+  assert.equal(teaVarAll.groupDefinitions?.group2Label, 'الكبوس شاى 200 جم انواع');
+  // Must have ONLY 1 extra group (بسكويت بالتمر) — NO duplicate "الكبوس 200 جم انواع" column!
+  assert.equal(teaVarAll.groupDefinitions?.extraGroups.length, 1);
+  assert.equal(teaVarAll.groupDefinitions?.extraGroups[0].label, 'بسكويت بالتمر انواع 5ج');
+
+  const teaVarDm = teaVarAll.participants.find((p) => p.roleKind === 'department_manager')!;
+  assert.equal(teaVarDm.commercialSoldQty, 12);
+  assert.equal(teaVarDm.commercialTargetQty, 40); // Direct(16) + TopRetail(24) merged into single column!
+  assert.equal(teaVarDm.commercialAchievementPct, 30); // 12 / 40 = 30%
+  assert.equal(teaVarDm.extraGroups?.length, 1);
+  assert.equal(teaVarDm.extraGroups![0].soldQty, 24);
+  assert.equal(teaVarDm.extraGroups![0].targetQty, 48);
+
   dmArmyDb.close();
   fs.rmSync(dmArmyTmpDir, { recursive: true, force: true });
 
-  console.log('All Sales BI Engine tests PASSED (53/53 assertion groups verified).');
+  console.log('All Sales BI Engine tests PASSED (54/54 assertion groups verified).');
 }
 
 runTests();

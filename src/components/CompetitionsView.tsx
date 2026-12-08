@@ -333,12 +333,12 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     }
   }, [competition?.id, competition?.updatedAt, isAdmin]);
 
-  // Sync local dual target drafts when participants load/refresh (preserving slot 1/2 even when mapped to Group 3+)
+  // Sync local dual target drafts when participants load/refresh (preserving slot 1/2 even when mapped to Group 3+ or cross-slot)
   useEffect(() => {
     const next: Record<string, TargetSplitDraft> = {};
     for (const p of participants) {
       if (!p.isAutoTarget) {
-        const rawSlots = getRowRawSlotTargets(p);
+        const rawSlots = getRowRawSlotTargets(p, data?.groupDefinitions);
         next[p.participantKey] = {
           ind: String(rawSlots.slot1),
           com: String(rawSlots.slot2),
@@ -357,7 +357,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       return next;
     });
     setTargetsDirty((prev) => (prev ? false : prev));
-  }, [competition?.id, participants]);
+  }, [competition?.id, participants, data?.groupDefinitions]);
 
   // Catalog lookup map
   const catalogByCode = useMemo(() => {
@@ -751,14 +751,19 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   };
 
   const buildLabelsPayload = () => {
+    const baseG1 = resolveGroupLabelText(compGroup1Draft, DEFAULT_GROUP1_LABEL);
+    const baseG2 = resolveGroupLabelText(compGroup2Draft, DEFAULT_GROUP2_LABEL);
     const sanitizedSectorLabels: CompetitionSectorGroupLabels = {};
     for (const [sec, pair] of Object.entries(sectorGroupLabelsDraft)) {
       if (!sec || !pair) continue;
       const g1 = (pair.group1Label || '').trim();
       const g2 = (pair.group2Label || '').trim();
+      const storedG1 = g1 === DEFAULT_GROUP1_LABEL || g1 === baseG1 ? '' : g1;
+      const storedG2 = g2 === DEFAULT_GROUP2_LABEL || g2 === baseG2 ? '' : g2;
+      if (!storedG1 && !storedG2) continue;
       sanitizedSectorLabels[sec] = {
-        group1Label: g1 === DEFAULT_GROUP1_LABEL ? '' : g1,
-        group2Label: g2 === DEFAULT_GROUP2_LABEL ? '' : g2,
+        group1Label: storedG1,
+        group2Label: storedG2,
       };
     }
     return {
@@ -2321,6 +2326,46 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {Object.keys(sectorGroupLabelsDraft).length > 0 && (
+                    <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600">
+                      <span className="font-semibold text-slate-700">مسميات مخصصة حالياً:</span>
+                      {Object.entries(sectorGroupLabelsDraft).map(([sec, pair]) => {
+                        const secG1 = resolveGroupLabelText(pair?.group1Label, baseCompGroup1Label);
+                        const secG2 = resolveGroupLabelText(pair?.group2Label, baseCompGroup2Label);
+                        return (
+                          <span key={sec} className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setActiveConfigSector(sec)}
+                              className="font-semibold text-teal-800 hover:underline cursor-pointer"
+                            >
+                              {sec}:
+                            </button>
+                            <span className="text-slate-600">
+                              {secG1} / {secG2}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFeedback(null);
+                                setLabelsDirty(true);
+                                setSectorGroupLabelsDraft((prev) => {
+                                  const next = { ...prev };
+                                  delete next[sec];
+                                  return next;
+                                });
+                              }}
+                              title={`إرجاع قطاع ${sec} إلى المسمى العام`}
+                              className="text-rose-700 hover:underline cursor-pointer"
+                            >
+                              (توحيد مع العام)
+                            </button>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
 

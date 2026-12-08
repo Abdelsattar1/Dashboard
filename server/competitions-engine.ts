@@ -1945,27 +1945,45 @@ export function getCompetitionAnalytics(
 
   // ==================== DYNAMIC LABEL-DRIVEN GROUP PARTITIONING ====================
   // Dynamically groups all active (sector, slot) pairs across visible sectors by their normalized group label:
-  // - Matching labels across sectors (e.g. shared Group 1 or Direct+TopRetail Group 2) aggregate together.
+  // - Normalizes Arabic spelling variants (ي/ى, أ/إ/آ, ة/ه), punctuation, digit-unit spacing (200جم vs 200 جم),
+  //   and accidental metric prefixes ("مبيعات "/"هدف ").
+  // - Reconciles phrasing variants of the same group (e.g. omitted word like "الكبوس 200 جم انواع" vs
+  //   "الكبوس شاى 200 جم انواع") when item sets match and numeric identifiers agree, preferring the fuller label.
   // - Distinct active sector group labels (e.g. الجيش Group 2) automatically promote into extraGroups (Group 3+)
   //   with completely independent sales, target rollup, and achievement % calculation.
   // - Inactive sectors without overrides/items/sales/targets never spawn phantom extra groups.
-  const normGroupLabelKey = (label: string): string =>
-    normalizeArabic(label).replace(/\s+/g, ' ').trim();
+  const normGroupLabelKey = (label: string): string => {
+    let clean = normalizeArabic(label)
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/(\d)([\u0600-\u06FFa-z])/gi, '$1 $2')
+      .replace(/([\u0600-\u06FFa-z])(\d)/gi, '$1 $2')
+      .replace(/[-–—_/\\|+،,.:;()[\]{}«»"']+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    for (const prefix of ['نسبه تحقيق ', 'مبيعات ', 'هدف ']) {
+      if (clean.startsWith(prefix) && clean.length > prefix.length) {
+        clean = clean.slice(prefix.length).trim();
+        break;
+      }
+    }
+    return clean;
+  };
 
-  const baseCompGroup1Label = resolveCompetitionGroupLabel(
+  const baseCompGroup1LabelRaw = resolveCompetitionGroupLabel(
     selectedComp.group1Label,
     DEFAULT_COMP_GROUP1_LABEL
   );
-  const baseCompGroup2Label = resolveCompetitionGroupLabel(
+  const baseCompGroup2LabelRaw = resolveCompetitionGroupLabel(
     selectedComp.group2Label,
     DEFAULT_COMP_GROUP2_LABEL
   );
 
-  const resolveVisibleSectorLabels = (sec: string): { g1: string; g2: string } => {
+  const resolveRawSectorLabels = (sec: string): { g1: string; g2: string } => {
     const ov = selectedComp.sectorGroupLabels?.[sec];
     return {
-      g1: resolveCompetitionGroupLabel(ov?.group1Label, baseCompGroup1Label),
-      g2: resolveCompetitionGroupLabel(ov?.group2Label, baseCompGroup2Label),
+      g1: resolveCompetitionGroupLabel(ov?.group1Label, baseCompGroup1LabelRaw),
+      g2: resolveCompetitionGroupLabel(ov?.group2Label, baseCompGroup2LabelRaw),
     };
   };
 
@@ -1976,6 +1994,35 @@ export function getCompetitionAnalytics(
     return Boolean((raw || '').trim());
   };
 
+  const itemMatchesSlot = (ci: CompetitionItemConfig, slot: 1 | 2): boolean => {
+    const exact = normalizeCode(ci.itemCode);
+    const trimmed = stripLeadingZeros(exact);
+    const meta = exact ? itemByExact.get(exact) ?? (trimmed ? itemByTrimmed.get(trimmed) : undefined) : undefined;
+    const classAType = meta?.classAType ?? ci.classAType ?? 'other';
+    const g =
+      ci.itemGroup === 1 || ci.itemGroup === 2
+        ? ci.itemGroup
+        : classAType === 'industrial'
+          ? 1
+          : classAType === 'commercial'
+            ? 2
+            : 0;
+    return g === slot;
+  };
+
+  const getSlotItemCodeSet = (sec: string, slot: 1 | 2): Set<string> => {
+    const codes = new Set<string>();
+    const useExplicit = sectorsWithExplicitItems.has(sec);
+    for (const ci of selectedComp.items) {
+      const ciSec = normalizeCompetitionItemSector(ci.sector);
+      if (useExplicit ? ciSec !== sec : Boolean(ciSec)) continue;
+      if (!itemMatchesSlot(ci, slot)) continue;
+      const code = stripLeadingZeros(normalizeCode(ci.itemCode)) || normalizeCode(ci.itemCode);
+      if (code) codes.add(code);
+    }
+    return codes;
+  };
+
   const secHasSlotActivity = (sec: string, slot: 1 | 2): boolean => {
     const ss = sectorSplitMap.get(sec);
     const rt = sectorRollupTarget(sec);
@@ -1984,20 +2031,164 @@ export function getCompetitionAnalytics(
     } else {
       if ((ss?.com ?? 0) !== 0 || rt.com > 0) return true;
     }
-    const itemMatchesSlot = (ci: CompetitionItemConfig): boolean => {
-      const exact = normalizeCode(ci.itemCode);
-      const trimmed = stripLeadingZeros(exact);
-      const meta = exact ? itemByExact.get(exact) ?? (trimmed ? itemByTrimmed.get(trimmed) : undefined) : undefined;
-      const classAType = meta?.classAType ?? ci.classAType ?? 'other';
-      const g = ci.itemGroup === 1 || ci.itemGroup === 2 ? ci.itemGroup : classAType === 'industrial' ? 1 : classAType === 'commercial' ? 2 : 0;
-      return g === slot;
-    };
     if (sectorsWithExplicitItems.has(sec)) {
       return selectedComp.items.some(
-        (ci) => normalizeCompetitionItemSector(ci.sector) === sec && itemMatchesSlot(ci)
+        (ci) => normalizeCompetitionItemSector(ci.sector) === sec && itemMatchesSlot(ci, slot)
       );
     }
-    return selectedComp.items.some((ci) => !normalizeCompetitionItemSector(ci.sector) && itemMatchesSlot(ci));
+    return selectedComp.items.some((ci) => !normalizeCompetitionItemSector(ci.sector) && itemMatchesSlot(ci, slot));
+  };
+
+  // Reconcile minor phrasing differences (e.g. omitted word like "الكبوس 200 جم انواع" vs "الكبوس شاى 200 جم انواع")
+  // when numeric qualifiers match, labels never co-occur on the same sector, and configured item sets agree.
+  const defaultG1Norm = normGroupLabelKey(DEFAULT_COMP_GROUP1_LABEL);
+  const defaultG2Norm = normGroupLabelKey(DEFAULT_COMP_GROUP2_LABEL);
+
+  interface LabelClusterMeta {
+    key: string;
+    display: string;
+    tokens: string[];
+    numSig: string;
+    isDefault: boolean;
+    sectors: Set<string>;
+    coOccur: Set<string>;
+    itemCodes: Set<string>;
+  }
+
+  const labelClusters = new Map<string, LabelClusterMeta>();
+  const sectorPoolForCanon = Array.from(new Set<string>([...ORIGINAL_SECTORS, ...visibleSectors]));
+  for (const sec of sectorPoolForCanon) {
+    const s1Active = secHasSlotActivity(sec, 1) || secHasExplicitOverride(sec, 1);
+    const s2Active = secHasSlotActivity(sec, 2) || secHasExplicitOverride(sec, 2);
+    const { g1, g2 } = resolveRawSectorLabels(sec);
+    const k1 = normGroupLabelKey(g1);
+    const k2 = normGroupLabelKey(g2);
+
+    const registerSlotMeta = (slot: 1 | 2, rawDisplay: string, k: string) => {
+      if (!k) return;
+      const cleanDisplay = rawDisplay.trim().replace(/^(?:نسبة تحقيق|مبيعات|هدف)\s+/u, '').trim() || rawDisplay.trim();
+      const toks = k.split(' ').filter(Boolean);
+      const numSig = toks.filter((t) => /^\d+$/.test(t)).join(',');
+      let entry = labelClusters.get(k);
+      if (!entry) {
+        entry = {
+          key: k,
+          display: cleanDisplay,
+          tokens: toks,
+          numSig,
+          isDefault: k === defaultG1Norm || k === defaultG2Norm,
+          sectors: new Set<string>(),
+          coOccur: new Set<string>(),
+          itemCodes: new Set<string>(),
+        };
+        labelClusters.set(k, entry);
+      } else if (cleanDisplay.length > entry.display.length && !rawDisplay.trim().startsWith('مبيعات ')) {
+        entry.display = cleanDisplay;
+      }
+      entry.sectors.add(sec);
+      for (const code of getSlotItemCodeSet(sec, slot)) {
+        entry.itemCodes.add(code);
+      }
+    };
+
+    if (s1Active) registerSlotMeta(1, g1, k1);
+    if (s2Active) registerSlotMeta(2, g2, k2);
+    if (s1Active && s2Active && k1 && k2 && k1 !== k2) {
+      labelClusters.get(k1)?.coOccur.add(k2);
+      labelClusters.get(k2)?.coOccur.add(k1);
+    }
+  }
+
+  const canonicalKeyAlias = new Map<string, string>();
+  const canonicalDisplayByKey = new Map<string, string>();
+  for (const [k, meta] of labelClusters.entries()) {
+    canonicalDisplayByKey.set(k, meta.display);
+  }
+
+  const resolveRootKey = (k: string): string => {
+    let cur = k;
+    const seen = new Set<string>();
+    while (canonicalKeyAlias.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = canonicalKeyAlias.get(cur)!;
+    }
+    return cur;
+  };
+
+  const nonDefaultClusters = Array.from(labelClusters.values())
+    .filter((c) => !c.isDefault && c.tokens.length >= 2)
+    .sort((a, b) => b.tokens.length - a.tokens.length || b.sectors.size - a.sectors.size);
+
+  for (let i = 0; i < nonDefaultClusters.length; i++) {
+    for (let j = i + 1; j < nonDefaultClusters.length; j++) {
+      const aRootKey = resolveRootKey(nonDefaultClusters[i].key);
+      const bRootKey = resolveRootKey(nonDefaultClusters[j].key);
+      if (aRootKey === bRootKey) continue;
+      const aMeta = labelClusters.get(aRootKey)!;
+      const bMeta = labelClusters.get(bRootKey)!;
+      if (aMeta.coOccur.has(bRootKey) || bMeta.coOccur.has(aRootKey)) continue;
+      if (aMeta.numSig !== bMeta.numSig) continue;
+
+      const setA = new Set(aMeta.tokens);
+      const setB = new Set(bMeta.tokens);
+      let inter = 0;
+      for (const t of setA) {
+        if (setB.has(t)) inter++;
+      }
+      const minLen = Math.min(setA.size, setB.size);
+      const maxLen = Math.max(setA.size, setB.size);
+      if (minLen < 2 || maxLen === 0) continue;
+
+      const isSubset = inter === minLen && inter / maxLen >= 0.65;
+      const tokenJaccard = inter / (setA.size + setB.size - inter);
+      const isCloseReorder = minLen >= 3 && tokenJaccard >= 0.75;
+      if (!isSubset && !isCloseReorder) continue;
+
+      // Verify item-set agreement when both groups have configured items
+      if (aMeta.itemCodes.size > 0 && bMeta.itemCodes.size > 0) {
+        let itemInter = 0;
+        for (const c of aMeta.itemCodes) {
+          if (bMeta.itemCodes.has(c)) itemInter++;
+        }
+        const itemUnion = aMeta.itemCodes.size + bMeta.itemCodes.size - itemInter;
+        const itemJaccard = itemUnion > 0 ? itemInter / itemUnion : 0;
+        if (itemJaccard < 0.65) continue;
+      } else if (!(minLen >= 3 && inter / maxLen >= 0.75)) {
+        continue;
+      }
+
+      // Winner = richer/fuller token set (e.g. "الكبوس شاى 200 جم انواع" beats truncated "الكبوس 200 جم انواع")
+      const aWins =
+        aMeta.tokens.length !== bMeta.tokens.length
+          ? aMeta.tokens.length > bMeta.tokens.length
+          : aMeta.sectors.size >= bMeta.sectors.size;
+      const winnerKey = aWins ? aRootKey : bRootKey;
+      const loserKey = aWins ? bRootKey : aRootKey;
+      canonicalKeyAlias.set(loserKey, winnerKey);
+      const winnerMeta = labelClusters.get(winnerKey)!;
+      const loserMeta = labelClusters.get(loserKey)!;
+      for (const s of loserMeta.sectors) winnerMeta.sectors.add(s);
+      for (const c of loserMeta.itemCodes) winnerMeta.itemCodes.add(c);
+      for (const co of loserMeta.coOccur) winnerMeta.coOccur.add(co);
+    }
+  }
+
+  const canonicalizeLabel = (rawLabel: string): string => {
+    const k = normGroupLabelKey(rawLabel);
+    if (!k) return rawLabel;
+    const rootK = resolveRootKey(k);
+    return canonicalDisplayByKey.get(rootK) ?? rawLabel;
+  };
+
+  const baseCompGroup1Label = canonicalizeLabel(baseCompGroup1LabelRaw);
+  const baseCompGroup2Label = canonicalizeLabel(baseCompGroup2LabelRaw);
+
+  const resolveVisibleSectorLabels = (sec: string): { g1: string; g2: string } => {
+    const raw = resolveRawSectorLabels(sec);
+    return {
+      g1: canonicalizeLabel(raw.g1),
+      g2: canonicalizeLabel(raw.g2),
+    };
   };
 
   const pickMajorityActiveLabel = (secs: string[], slot: 1 | 2, fallbackLabel: string): string => {
@@ -2058,16 +2249,26 @@ export function getCompetitionAnalytics(
     const activeUsingBaseG1 = activeCompSectors.some(
       (s) => normGroupLabelKey(resolveVisibleSectorLabels(s).g1) === baseG1Key
     );
-    if (!activeUsingBaseG1 && baseCompGroup1Label === DEFAULT_COMP_GROUP1_LABEL && activeCompSectors.length > 0) {
-      primaryGroup1Label = pickMajorityActiveLabel(activeCompSectors, 1, baseCompGroup1Label);
+    if (!activeUsingBaseG1 && activeCompSectors.length > 0) {
+      const slot1Pool = activeCompSectors.filter((s) => secHasSlotActivity(s, 1) || secHasExplicitOverride(s, 1));
+      primaryGroup1Label = pickMajorityActiveLabel(
+        slot1Pool.length > 0 ? slot1Pool : activeCompSectors,
+        1,
+        baseCompGroup1Label
+      );
     }
 
     const baseG2Key = normGroupLabelKey(baseCompGroup2Label);
     const activeUsingBaseG2 = activeCompSectors.some(
       (s) => normGroupLabelKey(resolveVisibleSectorLabels(s).g2) === baseG2Key
     );
-    if (!activeUsingBaseG2 && baseCompGroup2Label === DEFAULT_COMP_GROUP2_LABEL && activeCompSectors.length > 0) {
-      primaryGroup2Label = pickMajorityActiveLabel(activeCompSectors, 2, baseCompGroup2Label);
+    if (!activeUsingBaseG2 && activeCompSectors.length > 0) {
+      const slot2Pool = activeCompSectors.filter((s) => secHasSlotActivity(s, 2) || secHasExplicitOverride(s, 2));
+      primaryGroup2Label = pickMajorityActiveLabel(
+        slot2Pool.length > 0 ? slot2Pool : activeCompSectors,
+        2,
+        baseCompGroup2Label
+      );
     }
 
     const primaryG1Key = normGroupLabelKey(primaryGroup1Label);
