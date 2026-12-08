@@ -470,12 +470,19 @@ async function startServer() {
   });
 
   app.post('/api/competitions', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
-    const { name, items } = req.body as {
+    const { name, items, group1Label, group2Label, sectorGroupLabels } = req.body as {
       name?: string;
       items?: CompetitionItemInput[];
+      group1Label?: string;
+      group2Label?: string;
+      sectorGroupLabels?: Record<string, { group1Label: string; group2Label: string }>;
     };
     try {
-      const created = createCompetition(db, { id: req.user!.id }, { name: String(name || ''), items });
+      const created = createCompetition(
+        db,
+        { id: req.user!.id },
+        { name: String(name || ''), items, group1Label, group2Label, sectorGroupLabels }
+      );
       res.status(201).json({ competition: created });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر إنشاء المسابقة' });
@@ -488,13 +495,25 @@ async function startServer() {
       res.status(400).json({ error: 'معرف المسابقة غير صالح' });
       return;
     }
-    const { name, isActive, items } = req.body as {
+    const { name, isActive, items, sectorScope, group1Label, group2Label, sectorGroupLabels } = req.body as {
       name?: string;
       isActive?: boolean;
       items?: CompetitionItemInput[];
+      sectorScope?: string;
+      group1Label?: string;
+      group2Label?: string;
+      sectorGroupLabels?: Record<string, { group1Label: string; group2Label: string }>;
     };
     try {
-      const updated = updateCompetition(db, compId, { name, isActive, items });
+      const updated = updateCompetition(db, compId, {
+        name,
+        isActive,
+        items,
+        sectorScope,
+        group1Label,
+        group2Label,
+        sectorGroupLabels,
+      });
       res.json({ competition: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر تحديث المسابقة' });

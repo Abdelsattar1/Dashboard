@@ -20,11 +20,14 @@ import {
 } from '../../server/analytics-engine.ts';
 import {
   createCompetition,
+  DEFAULT_COMP_GROUP1_LABEL,
+  DEFAULT_COMP_GROUP2_LABEL,
   deleteCompetition,
   getAvailableCatalogItems,
   getCompetitionAnalytics,
   listCompetitions,
   saveCompetitionTargets,
+  toStoredCompetitionGroupLabel,
   updateCompetition,
   type CompetitionItemInput,
   type CompetitionTargetInput,
@@ -47,6 +50,7 @@ import {
 import { normalizeSectorQueryInput } from './sector-filter.ts';
 import type {
   AutoFixActionType,
+  CompetitionSectorGroupLabels,
   ImportBatchHistoryItem,
   SalesSource,
   UserProfile,
@@ -597,11 +601,25 @@ export async function handleClientApiRequest<T>(
 
   if (pathname === '/api/competitions' && method === 'POST') {
     const u = requireAdminUser(currentUser);
-    const { name, items } = parseJsonBody<{ name?: string; items?: CompetitionItemInput[] }>(options.body);
+    const { name, items, group1Label, group2Label, sectorGroupLabels } = parseJsonBody<{
+      name?: string;
+      items?: CompetitionItemInput[];
+      group1Label?: string;
+      group2Label?: string;
+      sectorGroupLabels?: CompetitionSectorGroupLabels;
+    }>(options.body);
     try {
-      const created = createCompetition(db, { id: u.id }, { name: String(name || ''), items });
+      const created = createCompetition(
+        db,
+        { id: u.id },
+        { name: String(name || ''), items, group1Label, group2Label, sectorGroupLabels }
+      );
       if (useSupabase) {
-        const remoteCompId = await supabaseCreateCompetition(db, u.id, created.name, created.items);
+        const remoteCompId = await supabaseCreateCompetition(db, u.id, created.name, created.items, {
+          group1Label: toStoredCompetitionGroupLabel(created.group1Label, DEFAULT_COMP_GROUP1_LABEL),
+          group2Label: toStoredCompetitionGroupLabel(created.group2Label, DEFAULT_COMP_GROUP2_LABEL),
+          sectorGroupLabels: created.sectorGroupLabels ?? {},
+        });
         lastCloudSyncAt = Date.now();
         await persistClientDb();
         const syncedList = listCompetitions(db);
@@ -619,15 +637,32 @@ export async function handleClientApiRequest<T>(
   if (compItemMatch && method === 'PUT') {
     requireAdminUser(currentUser);
     const compId = Number(compItemMatch[1]);
-    const { name, isActive, items } = parseJsonBody<{ name?: string; isActive?: boolean; items?: CompetitionItemInput[] }>(
-      options.body
-    );
+    const { name, isActive, items, sectorScope, group1Label, group2Label, sectorGroupLabels } = parseJsonBody<{
+      name?: string;
+      isActive?: boolean;
+      items?: CompetitionItemInput[];
+      sectorScope?: string;
+      group1Label?: string;
+      group2Label?: string;
+      sectorGroupLabels?: CompetitionSectorGroupLabels;
+    }>(options.body);
     try {
-      const updated = updateCompetition(db, compId, { name, isActive, items });
+      const updated = updateCompetition(db, compId, {
+        name,
+        isActive,
+        items,
+        sectorScope,
+        group1Label,
+        group2Label,
+        sectorGroupLabels,
+      });
       if (useSupabase) {
         await supabaseUpdateCompetition(db, compId, {
           name: updated.name,
           isActive: updated.isActive,
+          group1Label: toStoredCompetitionGroupLabel(updated.group1Label, DEFAULT_COMP_GROUP1_LABEL),
+          group2Label: toStoredCompetitionGroupLabel(updated.group2Label, DEFAULT_COMP_GROUP2_LABEL),
+          sectorGroupLabels: updated.sectorGroupLabels ?? {},
           items: updated.items,
         });
         lastCloudSyncAt = Date.now();

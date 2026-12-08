@@ -35,6 +35,8 @@ import {
   calculateQtyAchievementPct,
   classifyClassA,
   createCompetition,
+  DEFAULT_COMP_GROUP1_LABEL,
+  DEFAULT_COMP_GROUP2_LABEL,
   deleteCompetition,
   getAvailableCatalogItems,
   getCompetitionAnalytics,
@@ -6675,7 +6677,560 @@ function runTests() {
   upgradedDb.close();
   fs.rmSync(legacyTmpDir, { recursive: true, force: true });
 
-  console.log('All Sales BI Engine tests PASSED (47/47 assertion groups verified).');
+  // =========================================================================
+  // 48. Per-Sector Competition Items: SQLite Migration, sectorScope Update, Analytics Isolation & Supabase SQL
+  // =========================================================================
+  // 48A. Legacy SQLite competition_items migration from UNIQUE(competition_id, item_code) -> UNIQUE(competition_id, sector, item_code)
+  const legacyCompDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sales-bi-comp-legacy-'));
+  const legacyCompFile = path.join(legacyCompDir, 'legacy-comp.db');
+  const legacyCompRaw = new Database(legacyCompFile);
+  legacyCompRaw.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      email TEXT,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'sector_manager', 'standard_user')),
+      allowed_sectors TEXT NOT NULL DEFAULT '[]',
+      password_hash TEXT NOT NULL,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
+    VALUES ('admin', 'admin', NULL, 'admin', '[]', 'x', 0, 1, '2026-01-01T00:00:00Z');
+    CREATE TABLE competitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by_id INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO competitions (id, name, is_active, created_by_id, created_at, updated_at)
+    VALUES (1, 'Legacy Comp', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    CREATE TABLE competition_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE,
+      item_code TEXT NOT NULL,
+      item_name TEXT NOT NULL DEFAULT '',
+      equivalent_factor REAL NOT NULL DEFAULT 1,
+      UNIQUE(competition_id, item_code)
+    );
+    INSERT INTO competition_items (competition_id, item_code, item_name, equivalent_factor)
+    VALUES (1, 'LEGACY-01', 'صنف قديم', 1.5);
+  `);
+  legacyCompRaw.close();
+
+  const upgradedCompDb = initDatabase(legacyCompFile);
+  const upgradedCompCols = (
+    upgradedCompDb.prepare(`PRAGMA table_info(competition_items)`).all() as Array<{ name: string }>
+  ).map((c) => c.name);
+  assert.equal(upgradedCompCols.includes('sector'), true);
+  const legacyItemRow = upgradedCompDb
+    .prepare(`SELECT sector, item_code, equivalent_factor FROM competition_items WHERE competition_id = 1`)
+    .get() as { sector: string; item_code: string; equivalent_factor: number };
+  assert.equal(legacyItemRow.sector, '');
+  assert.equal(legacyItemRow.item_code, 'LEGACY-01');
+  assert.equal(legacyItemRow.equivalent_factor, 1.5);
+
+  // Inserting identical item_code for two different sectors in the same competition must now succeed
+  upgradedCompDb
+    .prepare(
+      `INSERT INTO competition_items (competition_id, sector, item_code, item_name, equivalent_factor)
+       VALUES (1, 'التوريد المباشر', 'SAME-CODE', 'صنف مشترك', 2),
+              (1, 'الجيش', 'SAME-CODE', 'صنف مشترك', 5)`
+    )
+    .run();
+  const sameCodeRows = upgradedCompDb
+    .prepare(`SELECT sector, equivalent_factor FROM competition_items WHERE competition_id = 1 AND item_code = 'SAME-CODE' ORDER BY sector`)
+    .all() as Array<{ sector: string; equivalent_factor: number }>;
+  assert.equal(sameCodeRows.length, 2);
+  upgradedCompDb.close();
+  fs.rmSync(legacyCompDir, { recursive: true, force: true });
+
+  // 48B. Per-sector competition calculations, sectorScope saving & achievedItems breakdown
+  const secCompDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sales-bi-comp-sec-'));
+  const secCompDb = initDatabase(path.join(secCompDir, 'sec-comp.db'));
+  secCompDb
+    .prepare(
+      `INSERT INTO users (id, username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
+       VALUES (1, 'admin', 'admin', NULL, 'admin', '["التوريد المباشر","الجيش","التوب ريتيل"]', 'x', 0, 1, '2026-01-01T00:00:00Z')`
+    )
+    .run();
+
+  const secWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S2', 'الجيش'],
+      ['S3', 'التوب ريتيل'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 100000],
+      ['الجيش', 100000],
+      ['التوب ريتيل', 100000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+      ['CD1', 'سلسلة مباشر', 'إدارة مباشر', 'مشرف مباشر', 'التوريد المباشر'],
+      ['CA1', 'سلسلة جيش', 'إدارة جيش', 'مشرف جيش', 'الجيش'],
+      ['CT1', 'سلسلة توب', 'إدارة توب', 'مشرف توب', 'التوب ريتيل'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      ['التوريد المباشر', 'BD1', 'فرع مباشر 1', 'CD1', 'سلسلة مباشر', 'RD1', 'مندوب مباشر', 'مشرف مباشر', 1000],
+      ['الجيش', 'BA1', 'فرع جيش 1', 'CA1', 'سلسلة جيش', 'RA1', 'مندوب جيش', 'مشرف جيش', 1000],
+      ['التوب ريتيل', 'BT1', 'فرع توب 1', 'CT1', 'سلسلة توب', 'RT1', 'مندوب توب', 'مشرف توب', 1000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+      ['RD1', 'مندوب مباشر', 'التوريد المباشر', 'مشرف مباشر', 1000],
+      ['RA1', 'مندوب جيش', 'الجيش', 'مشرف جيش', 1000],
+      ['RT1', 'مندوب توب', 'التوب ريتيل', 'مشرف توب', 1000],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'تصنيف التوب ريتيل'],
+      ['IT-DIRECT', 'صنف مباشر فقط', 'صناعى', 'بسكويت', 'بسكويت', 'بسكويت'],
+      ['IT-ARMY', 'صنف جيش فقط', 'تجارى', 'ويفر', 'ويفر', 'ويفر'],
+      ['IT-SHARED', 'صنف مشترك بمعاملين', 'صناعى', 'بسكويت', 'بسكويت', 'بسكويت'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+      ['BD1', 'CD1', '2026-11-10', 'RD1', 10, 100],
+      ['BA1', 'CA1', '2026-11-10', 'RA1', 10, 100],
+      ['BT1', 'CT1', '2026-11-10', 'RT1', 10, 100],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    secWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+      // Direct rep sells Direct item (10), Army-only item (50 -> MUST BE IGNORED), and Shared item (4)
+      ['2026-11-10', 'CD1', 'IT-DIRECT', 'RD1', 10, 10, 100],
+      ['2026-11-10', 'CD1', 'IT-ARMY', 'RD1', 50, 10, 100],
+      ['2026-11-10', 'CD1', 'IT-SHARED', 'RD1', 4, 10, 100],
+      // Army rep sells Army item (5), Direct-only item (80 -> MUST BE IGNORED), and Shared item (3)
+      ['2026-11-10', 'CA1', 'IT-ARMY', 'RA1', 5, 10, 100],
+      ['2026-11-10', 'CA1', 'IT-DIRECT', 'RA1', 80, 10, 100],
+      ['2026-11-10', 'CA1', 'IT-SHARED', 'RA1', 3, 10, 100],
+      // Top Retail rep sells all three items, but Top Retail has 0 configured competition items -> MUST BE 0
+      ['2026-11-10', 'CT1', 'IT-DIRECT', 'RT1', 12, 10, 100],
+      ['2026-11-10', 'CT1', 'IT-ARMY', 'RT1', 12, 10, 100],
+      ['2026-11-10', 'CT1', 'IT-SHARED', 'RT1', 12, 10, 100],
+    ]),
+    'Zsales_Price (2)'
+  );
+  const secWbBuf = XLSX.write(secWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const secVal = validateExcelBuffer(secWbBuf, 'Sector_Comp.xlsx', [], secCompDb);
+  assert.equal(secVal.canCommit, true);
+  commitValidatedImport(secCompDb, secVal.validationToken, { id: 1, fullName: 'admin' });
+
+  const perSecComp = createCompetition(
+    secCompDb,
+    { id: 1 },
+    {
+      name: 'مسابقة حسب القطاع',
+      items: [
+        { sector: 'التوريد المباشر', itemCode: 'IT-DIRECT', itemName: 'صنف مباشر فقط', equivalentFactor: 2 },
+        { sector: 'التوريد المباشر', itemCode: 'IT-SHARED', itemName: 'صنف مشترك بمعاملين', equivalentFactor: 3 },
+        { sector: 'الجيش', itemCode: 'IT-ARMY', itemName: 'صنف جيش فقط', equivalentFactor: 1 },
+        { sector: 'الجيش', itemCode: 'IT-SHARED', itemName: 'صنف مشترك بمعاملين', equivalentFactor: 1 },
+      ],
+    }
+  );
+  // Scoped update to Army only must preserve Direct items and apply Army's new factors
+  const updatedPerSec = updateCompetition(secCompDb, perSecComp.id, {
+    sectorScope: 'الجيش',
+    items: [
+      { sector: 'الجيش', itemCode: 'IT-ARMY', itemName: 'صنف جيش فقط', equivalentFactor: 4 },
+      { sector: 'الجيش', itemCode: 'IT-SHARED', itemName: 'صنف مشترك بمعاملين', equivalentFactor: 5 },
+    ],
+  });
+  assert.equal(updatedPerSec.items.filter((i) => i.sector === 'التوريد المباشر').length, 2);
+  assert.equal(updatedPerSec.items.filter((i) => i.sector === 'الجيش').length, 2);
+
+  const secAdminUser: UserProfile = {
+    id: 1,
+    username: 'admin',
+    fullName: 'admin',
+    email: null,
+    role: 'admin',
+    allowedSectors: ['التوريد المباشر', 'الجيش', 'التوب ريتيل'],
+    mustChangePassword: false,
+    isActive: true,
+    createdAt: '',
+  };
+  const secRes = getCompetitionAnalytics(secCompDb, secAdminUser, perSecComp.id, { sector: 'ALL' });
+  assert.ok((secRes.availableSectors ?? []).includes('التوريد المباشر'));
+  assert.ok((secRes.availableSectors ?? []).includes('الجيش'));
+
+  const repDirect = secRes.participants.find((p) => p.participantKey === 'REP::التوريد المباشر::RD1')!;
+  const repArmy = secRes.participants.find((p) => p.participantKey === 'REP::الجيش::RA1')!;
+  const repTop = secRes.participants.find((p) => p.participantKey === 'REP::التوب ريتيل::RT1')!;
+  const deptMgr = secRes.participants.find((p) => p.roleKind === 'department_manager')!;
+
+  // Direct: IT-DIRECT (10 * 2 = 20) + IT-SHARED (4 * 3 = 12) = 32 industrial, 0 commercial
+  assert.equal(repDirect.industrialSoldQty, 32);
+  assert.equal(repDirect.commercialSoldQty, 0);
+  assert.equal(repDirect.soldStandardQty, 32);
+  assert.equal((repDirect.achievedItems ?? []).length, 2);
+  assert.equal(repDirect.achievedItems!.some((a) => a.itemCode === 'IT-ARMY'), false);
+
+  // Army: IT-SHARED (3 * 5 = 15 industrial) + IT-ARMY (5 * 4 = 20 commercial) = 35 total
+  assert.equal(repArmy.industrialSoldQty, 15);
+  assert.equal(repArmy.commercialSoldQty, 20);
+  assert.equal(repArmy.soldStandardQty, 35);
+  assert.equal((repArmy.achievedItems ?? []).length, 2);
+  assert.equal(repArmy.achievedItems!.some((a) => a.itemCode === 'IT-DIRECT'), false);
+
+  // Top Retail has 0 configured competition items -> must NOT fall back to Direct/Army items
+  assert.equal(repTop.soldStandardQty, 0);
+  assert.equal((repTop.achievedItems ?? []).length, 0);
+
+  // Department Manager rolls up Direct + Army with each sector's own items/factors (32 + 15 = 47 ind, 20 com)
+  assert.equal(deptMgr.industrialSoldQty, 47);
+  assert.equal(deptMgr.commercialSoldQty, 20);
+  assert.equal(deptMgr.soldStandardQty, 67);
+  assert.equal((deptMgr.achievedItems ?? []).length, 4);
+
+  // Filtering to Direct only returns 2 selected items
+  const directFiltered = getCompetitionAnalytics(secCompDb, secAdminUser, perSecComp.id, { sector: 'التوريد المباشر' });
+  assert.equal(directFiltered.summary.totalSelectedItems, 2);
+  assert.equal(directFiltered.summary.totalStandardSoldQty, 32);
+
+  secCompDb.close();
+  fs.rmSync(secCompDir, { recursive: true, force: true });
+
+  // Supabase SQL schema contains per-sector competition_items column & unique constraint
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("sector TEXT NOT NULL DEFAULT ''"), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('UNIQUE (competition_id, sector, item_code)'), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('uq_competition_items_sector_code'), true);
+
+  // 49. Customizable Competition Group Labels + Legacy Migration + Calculation Stability
+  const labelTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmcg-comp-labels-'));
+  const legacyLabelsDbPath = path.join(labelTmpDir, 'legacy.db');
+  const rawLegacyDb = new Database(legacyLabelsDbPath);
+  rawLegacyDb.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      email TEXT,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'sector_manager', 'standard_user')),
+      allowed_sectors TEXT NOT NULL DEFAULT '[]',
+      password_hash TEXT NOT NULL,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO users (id, username, full_name, role, password_hash, created_at)
+    VALUES (1, 'admin', 'Admin', 'admin', 'x', '2026-11-01T00:00:00Z');
+    CREATE TABLE competitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by_id INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    INSERT INTO competitions (id, name, is_active, created_by_id, created_at, updated_at)
+    VALUES (1, 'مسابقة قديمة بدون مسميات', 1, 1, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+  `);
+  rawLegacyDb.close();
+
+  const migratedLabelsDb = initDatabase(legacyLabelsDbPath);
+  const legacyList = listCompetitions(migratedLabelsDb);
+  assert.equal(legacyList.length, 1);
+  assert.equal(legacyList[0].group1Label, DEFAULT_COMP_GROUP1_LABEL);
+  assert.equal(legacyList[0].group2Label, DEFAULT_COMP_GROUP2_LABEL);
+  assert.equal(legacyList[0].sectorGroupLabels, undefined);
+
+  const customComp = createCompetition(
+    migratedLabelsDb,
+    { id: 1 },
+    {
+      name: 'مسابقة الكرواسون',
+      group1Label: '  كرواسون طعوم انواع  ',
+      group2Label: 'مجموعة أصناف ثانية',
+      sectorGroupLabels: {
+        الجيش: { group1Label: 'كرواسون الجيش', group2Label: 'تجارى الجيش' },
+      },
+      items: [
+        { sector: 'التوريد المباشر', itemCode: 'IT-1', itemName: 'صنف ١', equivalentFactor: 2 },
+      ],
+    }
+  );
+  assert.equal(customComp.group1Label, 'كرواسون طعوم انواع');
+  assert.equal(customComp.group2Label, 'مجموعة أصناف ثانية');
+  assert.deepEqual(customComp.sectorGroupLabels, {
+    الجيش: { group1Label: 'كرواسون الجيش', group2Label: 'تجارى الجيش' },
+  });
+
+  // Updating labels only preserves existing items; clearing labels falls back to defaults
+  const clearedComp = updateCompetition(migratedLabelsDb, customComp.id, {
+    group1Label: '',
+    group2Label: '   ',
+    sectorGroupLabels: {},
+  });
+  assert.equal(clearedComp.group1Label, DEFAULT_COMP_GROUP1_LABEL);
+  assert.equal(clearedComp.group2Label, DEFAULT_COMP_GROUP2_LABEL);
+  assert.equal(clearedComp.sectorGroupLabels, undefined);
+  assert.equal(clearedComp.items.length, 1);
+  assert.equal(clearedComp.items[0].itemCode, 'IT-1');
+
+  // Verify analytics response preserves custom labels and underlying calculation fields
+  const analyticsCustom = updateCompetition(migratedLabelsDb, customComp.id, {
+    group1Label: 'مجموعة أصناف أولى',
+    group2Label: 'مجموعة أصناف ثانية',
+  });
+  assert.equal(analyticsCustom.group1Label, 'مجموعة أصناف أولى');
+  const compAnalytics = getCompetitionAnalytics(
+    migratedLabelsDb,
+    {
+      id: 1,
+      username: 'admin',
+      fullName: 'Admin',
+      email: null,
+      role: 'admin',
+      allowedSectors: ['التوريد المباشر'],
+      mustChangePassword: false,
+      isActive: true,
+      createdAt: '',
+    },
+    customComp.id,
+    { sector: 'ALL' }
+  );
+  assert.equal(compAnalytics.competition?.group1Label, 'مجموعة أصناف أولى');
+  assert.equal(compAnalytics.competition?.group2Label, 'مجموعة أصناف ثانية');
+
+  migratedLabelsDb.close();
+  fs.rmSync(labelTmpDir, { recursive: true, force: true });
+
+  // Supabase SQL schema contains custom competition group label columns & upgrade statement
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("group1_label TEXT NOT NULL DEFAULT ''"), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("group2_label TEXT NOT NULL DEFAULT ''"), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes("sector_group_labels JSONB NOT NULL DEFAULT '{}'::jsonb"), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('ALTER TABLE public.competitions'), true);
+
+  // 50. Manual Competition Item Group Override (Breaking Class A Restriction) + SQLite Migration
+  const manualGrpTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmcg-comp-manual-grp-'));
+  const manualGrpDbPath = path.join(manualGrpTmpDir, 'manual-group.db');
+  // Seed legacy competition_items schema (with sector, without item_group) to verify auto-migration
+  const rawOldItemsDb = new Database(manualGrpDbPath);
+  rawOldItemsDb.exec(`
+    CREATE TABLE users (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT UNIQUE NOT NULL,
+      full_name TEXT NOT NULL,
+      email TEXT,
+      role TEXT NOT NULL CHECK(role IN ('admin', 'sector_manager', 'standard_user')),
+      allowed_sectors TEXT NOT NULL DEFAULT '[]',
+      password_hash TEXT NOT NULL,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+    INSERT INTO users (id, username, full_name, role, password_hash, created_at)
+    VALUES (1, 'admin', 'Admin', 'admin', 'x', '2026-11-01T00:00:00Z');
+    CREATE TABLE competitions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      group1_label TEXT NOT NULL DEFAULT '',
+      group2_label TEXT NOT NULL DEFAULT '',
+      sector_group_labels TEXT NOT NULL DEFAULT '{}',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_by_id INTEGER REFERENCES users(id),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE competition_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE,
+      sector TEXT NOT NULL DEFAULT '',
+      item_code TEXT NOT NULL,
+      item_name TEXT NOT NULL,
+      equivalent_factor REAL NOT NULL DEFAULT 1,
+      UNIQUE(competition_id, sector, item_code)
+    );
+    INSERT INTO competitions (id, name, is_active, created_by_id, created_at, updated_at)
+    VALUES (1, 'مسابقة قديمة بدون عمود مجموعة', 1, 1, '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
+    INSERT INTO competition_items (competition_id, sector, item_code, item_name, equivalent_factor)
+    VALUES (1, 'التوريد المباشر', 'IND-1', 'صنف صناعي أول', 2);
+  `);
+  rawOldItemsDb.close();
+
+  const manualGrpDb = initDatabase(manualGrpDbPath);
+  const compItemsCols = manualGrpDb.prepare(`PRAGMA table_info(competition_items)`).all() as Array<{ name: string }>;
+  assert.equal(compItemsCols.some((c) => c.name === 'item_group'), true);
+  const migratedOldComp = listCompetitions(manualGrpDb).find((c) => c.id === 1)!;
+  assert.equal(migratedOldComp.items[0].itemGroup, 0);
+
+  // Import workbook with 2 Class-A Industrial items + 1 Class-A Commercial item
+  const mgWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([['كود القطاع', 'القطاع'], ['SEC-1', 'التوريد المباشر']]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([['القطاع', 'الهدف'], ['التوريد المباشر', 100000]]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'], ['C1', 'سلسلة مباشر', 'إدارة مباشر', 'مشرف 1', 'التوريد المباشر']]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      ['التوريد المباشر', 'B1', 'فرع مباشر', 'C1', 'سلسلة مباشر', 'RM1', 'مندوب 1', 'مشرف 1', 1000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'], ['RM1', 'مندوب 1', 'التوريد المباشر', 'مشرف 1', 1000]]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'تصنيف التوب ريتيل'],
+      ['IND-1', 'كرواسون شيكولاتة', 'صناعى', 'كرواسون', 'كرواسون', 'كرواسون'],
+      ['IND-2', 'كرواسون جبنة', 'صناعى', 'كرواسون', 'كرواسون', 'كرواسون'],
+      ['COM-1', 'صنف تجاري قديم', 'تجارى', 'تجاري', 'تجاري', 'تجاري'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'], ['B1', 'C1', '2026-11-12', 'RM1', 10, 100]]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    mgWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+      // IND-1 (Class A: صناعي): Qty 10
+      ['2026-11-12', 'C1', 'IND-1', 'RM1', 10, 10, 100],
+      // IND-2 (Class A: صناعي): Qty 7 -> manually placed in Group 2!
+      ['2026-11-12', 'C1', 'IND-2', 'RM1', 7, 10, 100],
+      // COM-1 (Class A: تجاري): Qty 5 -> manually placed in Group 1!
+      ['2026-11-12', 'C1', 'COM-1', 'RM1', 5, 10, 100],
+    ]),
+    'Zsales_Price (2)'
+  );
+  const mgBuf = XLSX.write(mgWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const mgVal = validateExcelBuffer(mgBuf, 'Manual_Group_Comp.xlsx', [], manualGrpDb);
+  assert.equal(mgVal.canCommit, true);
+  commitValidatedImport(manualGrpDb, mgVal.validationToken, { id: 1, fullName: 'admin' });
+
+  const manualComp = createCompetition(
+    manualGrpDb,
+    { id: 1 },
+    {
+      name: 'مسابقة توزيع حر',
+      group1Label: 'مجموعة أصناف أولى',
+      group2Label: 'مجموعة أصناف ثانية',
+      items: [
+        // Two Class A industrial items split across Group 1 and Group 2 + 1 Commercial item placed in Group 1
+        { sector: 'التوريد المباشر', itemCode: 'IND-1', itemName: 'كرواسون شيكولاتة', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'التوريد المباشر', itemCode: 'IND-2', itemName: 'كرواسون جبنة', equivalentFactor: 3, itemGroup: 2 },
+        { sector: 'التوريد المباشر', itemCode: 'COM-1', itemName: 'صنف تجاري قديم', equivalentFactor: 4, itemGroup: 1 },
+      ],
+    }
+  );
+  assert.equal(manualComp.items.find((i) => i.itemCode === 'IND-1')?.itemGroup, 1);
+  assert.equal(manualComp.items.find((i) => i.itemCode === 'IND-2')?.itemGroup, 2);
+  assert.equal(manualComp.items.find((i) => i.itemCode === 'COM-1')?.itemGroup, 1);
+
+  const mgAdmin: UserProfile = {
+    id: 1,
+    username: 'admin',
+    fullName: 'Admin',
+    email: null,
+    role: 'admin',
+    allowedSectors: ['التوريد المباشر'],
+    mustChangePassword: false,
+    isActive: true,
+    createdAt: '',
+  };
+  const mgAnalytics = getCompetitionAnalytics(manualGrpDb, mgAdmin, manualComp.id, { sector: 'التوريد المباشر' });
+  const mgRep = mgAnalytics.participants.find((p) => p.participantKey === 'REP::التوريد المباشر::RM1')!;
+
+  // Group 1 = IND-1 (10 * 2 = 20) + COM-1 (5 * 4 = 20) = 40
+  assert.equal(mgRep.industrialSoldQty, 40);
+  // Group 2 = IND-2 (7 * 3 = 21) -> even though IND-2 is Class A 'صناعى'!
+  assert.equal(mgRep.commercialSoldQty, 21);
+  assert.equal(mgRep.soldStandardQty, 61);
+  assert.equal(mgRep.achievedItems?.find((i) => i.itemCode === 'IND-1')?.itemGroup, 1);
+  assert.equal(mgRep.achievedItems?.find((i) => i.itemCode === 'IND-2')?.itemGroup, 2);
+  assert.equal(mgRep.achievedItems?.find((i) => i.itemCode === 'COM-1')?.itemGroup, 1);
+
+  // Verify legacy itemGroup = 0 falls back to Class A classification cleanly
+  updateCompetition(manualGrpDb, manualComp.id, {
+    sectorScope: 'التوريد المباشر',
+    items: [
+      { sector: 'التوريد المباشر', itemCode: 'IND-1', itemName: 'كرواسون شيكولاتة', equivalentFactor: 2, itemGroup: 0 },
+      { sector: 'التوريد المباشر', itemCode: 'COM-1', itemName: 'صنف تجاري قديم', equivalentFactor: 4, itemGroup: 0 },
+    ],
+  });
+  const legacyFallbackAnalytics = getCompetitionAnalytics(manualGrpDb, mgAdmin, manualComp.id, { sector: 'التوريد المباشر' });
+  const legacyFallbackRep = legacyFallbackAnalytics.participants.find((p) => p.participantKey === 'REP::التوريد المباشر::RM1')!;
+  assert.equal(legacyFallbackRep.industrialSoldQty, 20);
+  assert.equal(legacyFallbackRep.commercialSoldQty, 20);
+  assert.equal(legacyFallbackRep.achievedItems?.find((i) => i.itemCode === 'IND-1')?.itemGroup, 1);
+  assert.equal(legacyFallbackRep.achievedItems?.find((i) => i.itemCode === 'COM-1')?.itemGroup, 2);
+
+  manualGrpDb.close();
+  fs.rmSync(manualGrpTmpDir, { recursive: true, force: true });
+
+  // Supabase SQL schema contains item_group column & upgrade statement
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('item_group SMALLINT NOT NULL DEFAULT 0'), true);
+
+  console.log('All Sales BI Engine tests PASSED (50/50 assertion groups verified).');
 }
 
 runTests();

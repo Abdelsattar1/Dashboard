@@ -570,9 +570,15 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     }>('rep_manual_targets'),
     sb.from('app_settings').select('*'),
     sb.from('competitions').select('*').order('id', { ascending: true }),
-    fetchAllPaged<{ id: number; competition_id: number; item_code: string; item_name: string; equivalent_factor: number }>(
-      'competition_items'
-    ),
+    fetchAllPaged<{
+      id: number;
+      competition_id: number;
+      sector?: string | null;
+      item_code: string;
+      item_name: string;
+      equivalent_factor: number;
+      item_group?: number | null;
+    }>('competition_items'),
     fetchAllPaged<{
       id: number;
       competition_id: number;
@@ -870,23 +876,37 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       db.prepare(`DELETE FROM competition_items`).run();
       db.prepare(`DELETE FROM competitions`).run();
       const insComp = db.prepare(
-        `INSERT INTO competitions (id, name, is_active, created_by_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`
+        `INSERT INTO competitions (id, name, is_active, group1_label, group2_label, sector_group_labels, created_by_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const c of (compsRes.data || []) as Array<{
         id: number;
         name: string;
         is_active: boolean;
+        group1_label?: string | null;
+        group2_label?: string | null;
+        sector_group_labels?: Record<string, unknown> | string | null;
         created_by_id: number | null;
         created_at: string;
         updated_at: string;
       }>) {
-        insComp.run(c.id, c.name, c.is_active ? 1 : 0, c.created_by_id ?? null, c.created_at, c.updated_at);
+        const g1 = String(c.group1_label || '').trim();
+        const g2 = String(c.group2_label || '').trim();
+        let sglJson = '{}';
+        if (typeof c.sector_group_labels === 'string') {
+          sglJson = c.sector_group_labels.trim() || '{}';
+        } else if (c.sector_group_labels && typeof c.sector_group_labels === 'object') {
+          sglJson = JSON.stringify(c.sector_group_labels);
+        }
+        insComp.run(c.id, c.name, c.is_active ? 1 : 0, g1, g2, sglJson, c.created_by_id ?? null, c.created_at, c.updated_at);
       }
       const insCompItem = db.prepare(
-        `INSERT INTO competition_items (id, competition_id, item_code, item_name, equivalent_factor) VALUES (?, ?, ?, ?, ?)`
+        `INSERT INTO competition_items (id, competition_id, sector, item_code, item_name, equivalent_factor, item_group)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
       );
       for (const ci of compItemsRes) {
-        insCompItem.run(ci.id, ci.competition_id, ci.item_code, ci.item_name, ci.equivalent_factor);
+        const g = ci.item_group === 1 || ci.item_group === 2 ? ci.item_group : 0;
+        insCompItem.run(ci.id, ci.competition_id, String(ci.sector || '').trim(), ci.item_code, ci.item_name, ci.equivalent_factor, g);
       }
       const insCompTarget = db.prepare(
         `INSERT INTO competition_targets (id, competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty)
@@ -1843,13 +1863,27 @@ export async function supabaseCreateCompetition(
   db: Database.Database,
   createdById: number,
   name: string,
-  items: Array<{ itemCode: string; itemName: string; equivalentFactor: number }>
+  items: Array<{ sector?: string; itemCode: string; itemName: string; equivalentFactor: number; itemGroup?: 0 | 1 | 2 }>,
+  labels?: {
+    group1Label?: string;
+    group2Label?: string;
+    sectorGroupLabels?: Record<string, { group1Label?: string; group2Label?: string }>;
+  }
 ): Promise<number> {
   const sb = getSupabaseClient();
   const now = new Date().toISOString();
   const { data: comp, error } = await sb
     .from('competitions')
-    .insert({ name, is_active: true, created_by_id: createdById, created_at: now, updated_at: now })
+    .insert({
+      name,
+      is_active: true,
+      group1_label: String(labels?.group1Label || '').trim(),
+      group2_label: String(labels?.group2Label || '').trim(),
+      sector_group_labels: labels?.sectorGroupLabels ?? {},
+      created_by_id: createdById,
+      created_at: now,
+      updated_at: now,
+    })
     .select('id')
     .single();
   if (error) throw formatSupabaseError(error, 'تعذر إنشاء المسابقة في Supabase');
@@ -1858,9 +1892,11 @@ export async function supabaseCreateCompetition(
     const { error: itemErr } = await sb.from('competition_items').insert(
       items.map((it) => ({
         competition_id: compId,
+        sector: String(it.sector || '').trim(),
         item_code: it.itemCode,
         item_name: it.itemName,
         equivalent_factor: it.equivalentFactor,
+        item_group: it.itemGroup === 1 || it.itemGroup === 2 ? it.itemGroup : 0,
       }))
     );
     if (itemErr) throw formatSupabaseError(itemErr, 'تعذر حفظ أصناف المسابقة في Supabase');
@@ -1872,12 +1908,22 @@ export async function supabaseCreateCompetition(
 export async function supabaseUpdateCompetition(
   db: Database.Database,
   compId: number,
-  patch: { name?: string; isActive?: boolean; items?: Array<{ itemCode: string; itemName: string; equivalentFactor: number }> }
+  patch: {
+    name?: string;
+    isActive?: boolean;
+    group1Label?: string;
+    group2Label?: string;
+    sectorGroupLabels?: Record<string, { group1Label?: string; group2Label?: string }>;
+    items?: Array<{ sector?: string; itemCode: string; itemName: string; equivalentFactor: number; itemGroup?: 0 | 1 | 2 }>;
+  }
 ): Promise<void> {
   const sb = getSupabaseClient();
   const updateObj: Record<string, unknown> = { updated_at: new Date().toISOString() };
   if (patch.name !== undefined) updateObj.name = patch.name;
   if (patch.isActive !== undefined) updateObj.is_active = patch.isActive;
+  if (patch.group1Label !== undefined) updateObj.group1_label = String(patch.group1Label || '').trim();
+  if (patch.group2Label !== undefined) updateObj.group2_label = String(patch.group2Label || '').trim();
+  if (patch.sectorGroupLabels !== undefined) updateObj.sector_group_labels = patch.sectorGroupLabels ?? {};
   const { error } = await sb.from('competitions').update(updateObj).eq('id', compId);
   if (error) throw formatSupabaseError(error, 'تعذر تحديث المسابقة في Supabase');
 
@@ -1888,9 +1934,11 @@ export async function supabaseUpdateCompetition(
       const { error: insErr } = await sb.from('competition_items').insert(
         patch.items.map((it) => ({
           competition_id: compId,
+          sector: String(it.sector || '').trim(),
           item_code: it.itemCode,
           item_name: it.itemName,
           equivalent_factor: it.equivalentFactor,
+          item_group: it.itemGroup === 1 || it.itemGroup === 2 ? it.itemGroup : 0,
         }))
       );
       if (insErr) throw formatSupabaseError(insErr, 'تعذر حفظ أصناف المسابقة الجديدة');

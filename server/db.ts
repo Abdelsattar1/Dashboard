@@ -137,6 +137,9 @@ export function initDatabase(customPath?: string): Database.Database {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
       is_active INTEGER NOT NULL DEFAULT 1,
+      group1_label TEXT NOT NULL DEFAULT '',
+      group2_label TEXT NOT NULL DEFAULT '',
+      sector_group_labels TEXT NOT NULL DEFAULT '{}',
       created_by_id INTEGER REFERENCES users(id),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
@@ -145,10 +148,12 @@ export function initDatabase(customPath?: string): Database.Database {
     CREATE TABLE IF NOT EXISTS competition_items (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE,
+      sector TEXT NOT NULL DEFAULT '',
       item_code TEXT NOT NULL,
       item_name TEXT NOT NULL DEFAULT '',
       equivalent_factor REAL NOT NULL DEFAULT 1,
-      UNIQUE(competition_id, item_code)
+      item_group INTEGER NOT NULL DEFAULT 0,
+      UNIQUE(competition_id, sector, item_code)
     );
 
     CREATE TABLE IF NOT EXISTS competition_targets (
@@ -373,6 +378,18 @@ export function initDatabase(customPath?: string): Database.Database {
       WHERE composite_key != '';
   `);
 
+  // Idempotent migration for group1_label / group2_label / sector_group_labels on competitions
+  const compCols = db.prepare(`PRAGMA table_info(competitions)`).all() as Array<{ name: string }>;
+  if (!compCols.some((c) => c.name === 'group1_label')) {
+    db.exec(`ALTER TABLE competitions ADD COLUMN group1_label TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!compCols.some((c) => c.name === 'group2_label')) {
+    db.exec(`ALTER TABLE competitions ADD COLUMN group2_label TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!compCols.some((c) => c.name === 'sector_group_labels')) {
+    db.exec(`ALTER TABLE competitions ADD COLUMN sector_group_labels TEXT NOT NULL DEFAULT '{}'`);
+  }
+
   // Idempotent migration for industrial_target_qty / commercial_target_qty on competition_targets
   const compTargetCols = db.prepare(`PRAGMA table_info(competition_targets)`).all() as Array<{ name: string }>;
   if (!compTargetCols.some((c) => c.name === 'industrial_target_qty')) {
@@ -381,6 +398,59 @@ export function initDatabase(customPath?: string): Database.Database {
   if (!compTargetCols.some((c) => c.name === 'commercial_target_qty')) {
     db.exec(`ALTER TABLE competition_targets ADD COLUMN commercial_target_qty REAL NOT NULL DEFAULT 0`);
   }
+
+  // Idempotent migration: upgrade competition_items to include sector, item_group, and UNIQUE(competition_id, sector, item_code)
+  const compItemCols = db.prepare(`PRAGMA table_info(competition_items)`).all() as Array<{ name: string }>;
+  const hasCompItemSector = compItemCols.some((c) => c.name === 'sector');
+  const hasCompItemGroup = compItemCols.some((c) => c.name === 'item_group');
+  const compItemsSchemaRow = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'competition_items'`)
+    .get() as { sql?: string } | undefined;
+  const compItemsSchemaSql = compItemsSchemaRow?.sql ?? '';
+  const hasPerSectorUnique = /UNIQUE\s*\(\s*competition_id\s*,\s*sector\s*,\s*item_code\s*\)/i.test(compItemsSchemaSql);
+  if (compItemsSchemaSql && (!hasCompItemSector || !hasPerSectorUnique)) {
+    db.pragma('foreign_keys = OFF');
+    try {
+      const migrateCompItems = db.transaction(() => {
+        const sectorExpr = hasCompItemSector ? `COALESCE(trim(sector), '')` : `''`;
+        const groupExpr = hasCompItemGroup ? `COALESCE(item_group, 0)` : `0`;
+        db.exec(`
+          CREATE TABLE competition_items_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            competition_id INTEGER NOT NULL REFERENCES competitions(id) ON DELETE CASCADE,
+            sector TEXT NOT NULL DEFAULT '',
+            item_code TEXT NOT NULL,
+            item_name TEXT NOT NULL DEFAULT '',
+            equivalent_factor REAL NOT NULL DEFAULT 1,
+            item_group INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(competition_id, sector, item_code)
+          );
+          INSERT OR IGNORE INTO competition_items_migrated (
+            id, competition_id, sector, item_code, item_name, equivalent_factor, item_group
+          )
+          SELECT
+            id,
+            competition_id,
+            ${sectorExpr},
+            item_code,
+            COALESCE(item_name, ''),
+            COALESCE(equivalent_factor, 1),
+            ${groupExpr}
+          FROM competition_items
+          ORDER BY id DESC;
+          DROP TABLE competition_items;
+          ALTER TABLE competition_items_migrated RENAME TO competition_items;
+          CREATE INDEX IF NOT EXISTS idx_comp_items_comp ON competition_items(competition_id);
+        `);
+      });
+      migrateCompItems();
+    } finally {
+      db.pragma('foreign_keys = ON');
+    }
+  } else if (compItemsSchemaSql && !hasCompItemGroup) {
+    db.exec(`ALTER TABLE competition_items ADD COLUMN item_group INTEGER NOT NULL DEFAULT 0`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_comp_items_comp_sector ON competition_items(competition_id, sector);`);
 
   // Idempotent migration: upgrade users table CHECK constraint to ('admin', 'sector_manager', 'standard_user')
   const usersSchemaRow = db

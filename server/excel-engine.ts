@@ -1145,6 +1145,7 @@ export interface AuditCategoryTarget {
 
 export interface AuditCompItem {
   compName: string;
+  sector: string;
   itemCode: string;
   itemName: string;
   equivalentFactor: number;
@@ -2064,14 +2065,16 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
   }
   for (const ci of activeCompItems) {
     const matchedItem = lookupItem(ci.itemCode);
+    const secScope = ci.sector || 'ALL';
+    const secSuffix = ci.sector ? ` — القطاع: ${ci.sector}` : '';
     if (!matchedItem) {
       itemBucket.masterAffected++;
       addIssueExample(
         itemBucket,
-        `COMP_UNK_ITEM::${ci.itemCode}`,
+        `COMP_UNK_ITEM::${secScope}::${ci.itemCode}`,
         `${ci.itemCode} - ${ci.itemName}`,
         'صنف بالمسابقة غير معرف في تعريف الاصناف',
-        `المسابقة: ${ci.compName}`,
+        `المسابقة: ${ci.compName}${secSuffix}`,
         1,
         0
       );
@@ -2080,10 +2083,10 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
         itemBucket.masterAffected++;
         addIssueExample(
           itemBucket,
-          `COMP_BAD_FACTOR::${ci.itemCode}`,
+          `COMP_BAD_FACTOR::${secScope}::${ci.itemCode}`,
           `${ci.itemCode} - ${matchedItem.itemName}`,
           'معامل الشدة المعيارية مفقود أو غير صالح',
-          `المسابقة: ${ci.compName} — القيمة الحالية: ${ci.equivalentFactor}`,
+          `المسابقة: ${ci.compName}${secSuffix} — القيمة الحالية: ${ci.equivalentFactor}`,
           1,
           0
         );
@@ -2092,10 +2095,10 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
         itemBucket.masterAffected++;
         addIssueExample(
           itemBucket,
-          `COMP_NO_CLASS_A::${ci.itemCode}`,
+          `COMP_NO_CLASS_A::${secScope}::${ci.itemCode}`,
           `${ci.itemCode} - ${matchedItem.itemName}`,
           'صنف بالمسابقة بدون تصنيف A (صناعي / تجاري)',
-          `المسابقة: ${ci.compName}`,
+          `المسابقة: ${ci.compName}${secSuffix}`,
           1,
           0
         );
@@ -2408,19 +2411,21 @@ export function buildActiveBatchComprehensiveAudit(
   try {
     const compRows = db
       .prepare(
-        `SELECT c.name AS comp_name, ci.item_code, ci.item_name, ci.equivalent_factor
+        `SELECT c.name AS comp_name, COALESCE(ci.sector, '') AS sector, ci.item_code, ci.item_name, ci.equivalent_factor
          FROM competition_items ci
          JOIN competitions c ON c.id = ci.competition_id
          WHERE c.is_active = 1`
       )
       .all() as Array<{
       comp_name: string;
+      sector: string;
       item_code: string;
       item_name: string;
       equivalent_factor: number;
     }>;
     activeCompItems = compRows.map((row) => ({
       compName: row.comp_name,
+      sector: canonicalizeSectorName(row.sector) || String(row.sector || '').trim(),
       itemCode: normalizeCode(row.item_code),
       itemName: row.item_name || row.item_code,
       equivalentFactor: Number(row.equivalent_factor),
@@ -4994,19 +4999,21 @@ export function validateExcelBuffer(
 
         const compRows = db
           .prepare(
-            `SELECT c.name AS comp_name, ci.item_code, ci.item_name, ci.equivalent_factor
+            `SELECT c.name AS comp_name, COALESCE(ci.sector, '') AS sector, ci.item_code, ci.item_name, ci.equivalent_factor
              FROM competition_items ci
              JOIN competitions c ON c.id = ci.competition_id
              WHERE c.is_active = 1`
           )
           .all() as Array<{
           comp_name: string;
+          sector: string;
           item_code: string;
           item_name: string;
           equivalent_factor: number;
         }>;
         activeCompItems = compRows.map((row) => ({
           compName: row.comp_name,
+          sector: canonicalizeSectorName(row.sector) || String(row.sector || '').trim(),
           itemCode: normalizeCode(row.item_code),
           itemName: row.item_name || row.item_code,
           equivalentFactor: Number(row.equivalent_factor),

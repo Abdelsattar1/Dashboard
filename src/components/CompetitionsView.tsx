@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Info,
   Plus,
   Save,
@@ -18,6 +19,7 @@ import type {
   CompetitionCatalogItem,
   CompetitionItemConfig,
   CompetitionParticipantRow,
+  CompetitionSectorGroupLabels,
   SalesSource,
 } from '../types/bi';
 import { apiRequest } from '../utils/api';
@@ -61,9 +63,33 @@ interface TargetSplitDraft {
   com: string;
 }
 
+interface ItemDraft {
+  sector: string;
+  itemCode: string;
+  itemName: string;
+  factorStr: string;
+  itemGroup: 1 | 2;
+}
+
+const DEFAULT_SECTORS = ['التوريد المباشر', 'التوريد المركزي', 'التوب ريتيل', 'الجيش'];
+const DEFAULT_GROUP1_LABEL = 'أصناف الصناعى';
+const DEFAULT_GROUP2_LABEL = 'الأصناف التجارى';
 const EMPTY_COMPETITIONS: CompetitionAnalyticsResponse['competitions'] = [];
 const EMPTY_CATALOG_ITEMS: CompetitionCatalogItem[] = [];
 const EMPTY_PARTICIPANTS: CompetitionParticipantRow[] = [];
+
+function resolveGroupLabelText(raw: string | undefined, fallback: string): string {
+  const clean = (raw || '').trim();
+  return clean || fallback;
+}
+
+function prefixMetricLabel(prefix: string, groupLabel: string): string {
+  const clean = groupLabel.trim();
+  if (!clean) return prefix.trim();
+  const trimmedPrefix = prefix.trim();
+  if (clean.startsWith(trimmedPrefix)) return clean;
+  return `${prefix}${clean}`;
+}
 
 function formatQty(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
@@ -93,9 +119,32 @@ function safeAchievementPct(sold: number, target: number): number | null {
   return Number(pct.toFixed(2));
 }
 
-function formatClassALabel(classAType?: ClassAType, raw?: string): string {
+function resolveEffectiveItemGroup(
+  itemGroup: 0 | 1 | 2 | undefined,
+  classAType: ClassAType | undefined
+): 0 | 1 | 2 {
+  if (itemGroup === 1 || itemGroup === 2) return itemGroup;
+  if (classAType === 'industrial') return 1;
+  if (classAType === 'commercial') return 2;
+  return 0;
+}
+
+function formatOriginClassALabel(classAType: ClassAType | undefined, raw?: string): string {
   if (classAType === 'industrial') return 'صناعى';
   if (classAType === 'commercial') return 'تجارى';
+  return raw?.trim() || '';
+}
+
+function formatAssignedGroupLabel(
+  itemGroup: 0 | 1 | 2 | undefined,
+  classAType: ClassAType | undefined,
+  group1Label: string = DEFAULT_GROUP1_LABEL,
+  group2Label: string = DEFAULT_GROUP2_LABEL,
+  raw?: string
+): string {
+  const effectiveGroup = resolveEffectiveItemGroup(itemGroup, classAType);
+  if (effectiveGroup === 1) return group1Label;
+  if (effectiveGroup === 2) return group2Label;
   return raw?.trim() || '—';
 }
 
@@ -169,6 +218,10 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   const competitions = data?.competitions ?? EMPTY_COMPETITIONS;
   const catalogItems = data?.catalogItems ?? EMPTY_CATALOG_ITEMS;
   const participants = data?.participants ?? EMPTY_PARTICIPANTS;
+  const availableSectors = useMemo(
+    () => (data?.availableSectors && data.availableSectors.length > 0 ? data.availableSectors : DEFAULT_SECTORS),
+    [data?.availableSectors]
+  );
 
   // Competition create/rename/delete UI state
   const [creatingNew, setCreatingNew] = useState(false);
@@ -179,41 +232,74 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   const [busyAction, setBusyAction] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Item selection + standard strength factor drafts
+  // Per-sector item selection + standard strength factor drafts + custom group label drafts
   const [showItemsPanel, setShowItemsPanel] = useState(false);
+  const [activeConfigSector, setActiveConfigSector] = useState<string>(DEFAULT_SECTORS[0]);
+  const [copySourceSector, setCopySourceSector] = useState<string>('');
   const [itemSearch, setItemSearch] = useState('');
-  const [selectedItemDrafts, setSelectedItemDrafts] = useState<
-    Array<{ itemCode: string; itemName: string; factorStr: string }>
-  >([]);
-  const [itemsDirty, setItemsDirty] = useState(false);
+  const [defaultAddGroup, setDefaultAddGroup] = useState<1 | 2>(1);
+  const [selectedItemDrafts, setSelectedItemDrafts] = useState<ItemDraft[]>([]);
+  const [dirtySectors, setDirtySectors] = useState<string[]>([]);
+  const [compGroup1Draft, setCompGroup1Draft] = useState<string>(DEFAULT_GROUP1_LABEL);
+  const [compGroup2Draft, setCompGroup2Draft] = useState<string>(DEFAULT_GROUP2_LABEL);
+  const [sectorGroupLabelsDraft, setSectorGroupLabelsDraft] = useState<CompetitionSectorGroupLabels>({});
+  const [labelsDirty, setLabelsDirty] = useState(false);
 
   // Dual target qty drafts per participantKey (`صناعى` & `تجارى`)
   const [targetDrafts, setTargetDrafts] = useState<Record<string, TargetSplitDraft>>({});
   const [targetsDirty, setTargetsDirty] = useState(false);
 
-  // Table filter & sort
+  // Table filter, sort & expandable participant item breakdown
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('ALL');
   const [searchText, setSearchText] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('default');
   const [sortAsc, setSortAsc] = useState(false);
+  const [expandedParticipants, setExpandedParticipants] = useState<Record<string, boolean>>({});
 
-  // Sync local item drafts whenever competition changes
+  // Keep activeConfigSector aligned with availableSectors & single global sector filter
+  useEffect(() => {
+    const parsed = parseSectorFilter(selectedSector);
+    if (parsed.mode === 'MULTI' && parsed.sectors.length === 1 && availableSectors.includes(parsed.sectors[0])) {
+      setActiveConfigSector(parsed.sectors[0]);
+      return;
+    }
+    if (!availableSectors.includes(activeConfigSector) && availableSectors.length > 0) {
+      setActiveConfigSector(availableSectors[0]);
+    }
+  }, [selectedSector, availableSectors, activeConfigSector]);
+
+  // Sync local item drafts & custom group labels whenever competition changes
   useEffect(() => {
     if (!competition) {
       setSelectedItemDrafts((prev) => (prev.length === 0 ? prev : []));
-      setItemsDirty((prev) => (prev ? false : prev));
+      setDirtySectors((prev) => (prev.length === 0 ? prev : []));
+      setCompGroup1Draft(DEFAULT_GROUP1_LABEL);
+      setCompGroup2Draft(DEFAULT_GROUP2_LABEL);
+      setSectorGroupLabelsDraft({});
+      setLabelsDirty(false);
       setRenamingComp((prev) => (prev ? false : prev));
       setConfirmDeleteId((prev) => (prev !== null ? null : prev));
       return;
     }
     setSelectedItemDrafts(
       competition.items.map((it) => ({
+        sector: it.sector || '',
         itemCode: it.itemCode,
         itemName: it.itemName,
         factorStr: String(it.equivalentFactor),
+        itemGroup:
+          it.itemGroup === 1 || it.itemGroup === 2
+            ? it.itemGroup
+            : it.classAType === 'commercial'
+              ? 2
+              : 1,
       }))
     );
-    setItemsDirty(false);
+    setDirtySectors([]);
+    setCompGroup1Draft(resolveGroupLabelText(competition.group1Label, DEFAULT_GROUP1_LABEL));
+    setCompGroup2Draft(resolveGroupLabelText(competition.group2Label, DEFAULT_GROUP2_LABEL));
+    setSectorGroupLabelsDraft(competition.sectorGroupLabels ?? {});
+    setLabelsDirty(false);
     setRenameDraft(competition.name);
     setRenamingComp(false);
     setConfirmDeleteId(null);
@@ -256,21 +342,135 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     return map;
   }, [catalogItems]);
 
-  const selectedCodesSet = useMemo(
-    () => new Set(selectedItemDrafts.map((i) => i.itemCode)),
+  const countsBySector = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const sec of availableSectors) {
+      map.set(sec, 0);
+    }
+    for (const it of selectedItemDrafts) {
+      map.set(it.sector, (map.get(it.sector) ?? 0) + 1);
+    }
+    return map;
+  }, [availableSectors, selectedItemDrafts]);
+
+  const activeSectorDrafts = useMemo(
+    () => selectedItemDrafts.filter((it) => it.sector === activeConfigSector),
+    [selectedItemDrafts, activeConfigSector]
+  );
+
+  const legacyUntaggedDrafts = useMemo(
+    () => selectedItemDrafts.filter((it) => !it.sector),
     [selectedItemDrafts]
   );
 
-  const selectedClassACounts = useMemo(() => {
-    let industrial = 0;
-    let commercial = 0;
-    for (const it of selectedItemDrafts) {
-      const cat = catalogByCode.get(it.itemCode);
-      if (cat?.classAType === 'industrial') industrial++;
-      else if (cat?.classAType === 'commercial') commercial++;
+  const copySourceOptions = useMemo(() => {
+    const opts = availableSectors
+      .filter((sec) => sec !== activeConfigSector)
+      .map((sec) => ({
+        sector: sec,
+        label: `${sec} (${formatNum(countsBySector.get(sec) ?? 0)} صنف)`,
+        count: countsBySector.get(sec) ?? 0,
+      }));
+    if (legacyUntaggedDrafts.length > 0) {
+      opts.push({
+        sector: '__LEGACY__',
+        label: `الأصناف العامة السابقة (${formatNum(legacyUntaggedDrafts.length)} صنف)`,
+        count: legacyUntaggedDrafts.length,
+      });
     }
-    return { industrial, commercial };
-  }, [selectedItemDrafts, catalogByCode]);
+    return opts;
+  }, [availableSectors, activeConfigSector, countsBySector, legacyUntaggedDrafts.length]);
+
+  useEffect(() => {
+    if (copySourceOptions.some((o) => o.sector === copySourceSector && o.count > 0)) {
+      return;
+    }
+    const firstWithItems = copySourceOptions.find((o) => o.count > 0);
+    setCopySourceSector(firstWithItems?.sector ?? copySourceOptions[0]?.sector ?? '');
+  }, [copySourceOptions, copySourceSector]);
+
+  const selectedDraftByCode = useMemo(() => {
+    const map = new Map<string, ItemDraft>();
+    for (const it of activeSectorDrafts) {
+      map.set(it.itemCode, it);
+    }
+    return map;
+  }, [activeSectorDrafts]);
+
+  // Respect top-level selectedSector filter for KPI cards and exports
+  const visibleSelectedDrafts = useMemo(() => {
+    const parsed = parseSectorFilter(selectedSector);
+    if (parsed.mode === 'ALL') return selectedItemDrafts;
+    if (parsed.mode === 'UNLINKED') return [];
+    const targetSet = new Set(parsed.sectors);
+    const explicitSectors = new Set(selectedItemDrafts.map((d) => d.sector).filter(Boolean));
+    const hasUnconfiguredVisibleSector = parsed.sectors.some((sec) => !explicitSectors.has(sec));
+    return selectedItemDrafts.filter((d) => {
+      if (!d.sector) return hasUnconfiguredVisibleSector;
+      return targetSet.has(d.sector);
+    });
+  }, [selectedItemDrafts, selectedSector]);
+
+  const selectedGroupCounts = useMemo(() => {
+    let group1 = 0;
+    let group2 = 0;
+    for (const it of visibleSelectedDrafts) {
+      const cat = catalogByCode.get(it.itemCode);
+      const effGroup = resolveEffectiveItemGroup(it.itemGroup, cat?.classAType);
+      if (effGroup === 1) group1++;
+      else if (effGroup === 2) group2++;
+    }
+    return { group1, group2 };
+  }, [visibleSelectedDrafts, catalogByCode]);
+
+  const baseCompGroup1Label = useMemo(
+    () => resolveGroupLabelText(compGroup1Draft, DEFAULT_GROUP1_LABEL),
+    [compGroup1Draft]
+  );
+  const baseCompGroup2Label = useMemo(
+    () => resolveGroupLabelText(compGroup2Draft, DEFAULT_GROUP2_LABEL),
+    [compGroup2Draft]
+  );
+
+  const resolveLabelsForSector = (sec?: string): { g1: string; g2: string } => {
+    const key = (sec || '').trim();
+    if (key && Object.prototype.hasOwnProperty.call(sectorGroupLabelsDraft, key)) {
+      const ov = sectorGroupLabelsDraft[key];
+      return {
+        g1: resolveGroupLabelText(ov?.group1Label, baseCompGroup1Label),
+        g2: resolveGroupLabelText(ov?.group2Label, baseCompGroup2Label),
+      };
+    }
+    return { g1: baseCompGroup1Label, g2: baseCompGroup2Label };
+  };
+
+  const { displayGroup1Label, displayGroup2Label } = useMemo(() => {
+    const parsed = parseSectorFilter(selectedSector);
+    if (parsed.mode === 'MULTI' && parsed.sectors.length === 1) {
+      const ov = sectorGroupLabelsDraft[parsed.sectors[0]];
+      if (ov) {
+        return {
+          displayGroup1Label: resolveGroupLabelText(ov.group1Label, baseCompGroup1Label),
+          displayGroup2Label: resolveGroupLabelText(ov.group2Label, baseCompGroup2Label),
+        };
+      }
+    }
+    return {
+      displayGroup1Label: baseCompGroup1Label,
+      displayGroup2Label: baseCompGroup2Label,
+    };
+  }, [selectedSector, sectorGroupLabelsDraft, baseCompGroup1Label, baseCompGroup2Label]);
+
+  const activeSectorHasCustomLabels = Object.prototype.hasOwnProperty.call(
+    sectorGroupLabelsDraft,
+    activeConfigSector
+  );
+  const activeSectorGroup1Label = activeSectorHasCustomLabels
+    ? resolveGroupLabelText(sectorGroupLabelsDraft[activeConfigSector]?.group1Label, baseCompGroup1Label)
+    : baseCompGroup1Label;
+  const activeSectorGroup2Label = activeSectorHasCustomLabels
+    ? resolveGroupLabelText(sectorGroupLabelsDraft[activeConfigSector]?.group2Label, baseCompGroup2Label)
+    : baseCompGroup2Label;
 
   const filteredCatalog = useMemo(() => {
     const q = itemSearch.trim().toLowerCase();
@@ -280,24 +480,32 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         it.itemName.toLowerCase().includes(q) ||
         it.itemCode.toLowerCase().includes(q) ||
         it.categoryName.toLowerCase().includes(q) ||
-        it.chainsCategory.toLowerCase().includes(q)
+        it.chainsCategory.toLowerCase().includes(q) ||
+        it.armyCategory.toLowerCase().includes(q) ||
+        it.topRetailCategory.toLowerCase().includes(q)
     );
   }, [catalogItems, itemSearch]);
+
+  const markActiveSectorDirty = () => {
+    setDirtySectors((prev) => (prev.includes(activeConfigSector) ? prev : [...prev, activeConfigSector]));
+  };
 
   const toggleCatalogItem = (item: CompetitionCatalogItem) => {
     if (!isAdmin) return;
     setFeedback(null);
-    setItemsDirty(true);
+    markActiveSectorDirty();
     setSelectedItemDrafts((prev) => {
-      if (prev.some((x) => x.itemCode === item.itemCode)) {
-        return prev.filter((x) => x.itemCode !== item.itemCode);
+      if (prev.some((x) => x.sector === activeConfigSector && x.itemCode === item.itemCode)) {
+        return prev.filter((x) => !(x.sector === activeConfigSector && x.itemCode === item.itemCode));
       }
       return [
         ...prev,
         {
+          sector: activeConfigSector,
           itemCode: item.itemCode,
           itemName: item.itemName,
           factorStr: '1',
+          itemGroup: defaultAddGroup,
         },
       ];
     });
@@ -306,12 +514,20 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   const selectAllFilteredCatalog = () => {
     if (!isAdmin) return;
     setFeedback(null);
-    setItemsDirty(true);
+    markActiveSectorDirty();
     setSelectedItemDrafts((prev) => {
-      const existing = new Set(prev.map((x) => x.itemCode));
-      const additions = filteredCatalog
+      const existing = new Set(
+        prev.filter((x) => x.sector === activeConfigSector).map((x) => x.itemCode)
+      );
+      const additions: ItemDraft[] = filteredCatalog
         .filter((it) => !existing.has(it.itemCode))
-        .map((it) => ({ itemCode: it.itemCode, itemName: it.itemName, factorStr: '1' }));
+        .map((it) => ({
+          sector: activeConfigSector,
+          itemCode: it.itemCode,
+          itemName: it.itemName,
+          factorStr: '1',
+          itemGroup: defaultAddGroup,
+        }));
       return [...prev, ...additions];
     });
   };
@@ -319,16 +535,61 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   const clearSelectedItems = () => {
     if (!isAdmin) return;
     setFeedback(null);
-    setItemsDirty(true);
-    setSelectedItemDrafts([]);
+    markActiveSectorDirty();
+    setSelectedItemDrafts((prev) => prev.filter((x) => x.sector !== activeConfigSector));
   };
 
   const updateFactorStr = (itemCode: string, val: string) => {
     setFeedback(null);
-    setItemsDirty(true);
+    markActiveSectorDirty();
     setSelectedItemDrafts((prev) =>
-      prev.map((it) => (it.itemCode === itemCode ? { ...it, factorStr: val } : it))
+      prev.map((it) =>
+        it.sector === activeConfigSector && it.itemCode === itemCode ? { ...it, factorStr: val } : it
+      )
     );
+  };
+
+  const updateItemGroup = (itemCode: string, group: 1 | 2) => {
+    if (!isAdmin) return;
+    setFeedback(null);
+    markActiveSectorDirty();
+    setSelectedItemDrafts((prev) =>
+      prev.map((it) =>
+        it.sector === activeConfigSector && it.itemCode === itemCode ? { ...it, itemGroup: group } : it
+      )
+    );
+  };
+
+  const handleCopyItemsFromSector = () => {
+    if (!isAdmin || !copySourceSector) return;
+    const isLegacySource = copySourceSector === '__LEGACY__';
+    const sourceItems = isLegacySource
+      ? legacyUntaggedDrafts
+      : selectedItemDrafts.filter((it) => it.sector === copySourceSector);
+    if (sourceItems.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: isLegacySource
+          ? 'لا توجد أصناف عامة سابقة لنسخها'
+          : `لا توجد أصناف محددة في قطاع ${copySourceSector} لنسخها`,
+      });
+      return;
+    }
+    setSelectedItemDrafts((prev) => [
+      ...prev.filter((it) => it.sector !== activeConfigSector),
+      ...sourceItems.map((it) => ({
+        sector: activeConfigSector,
+        itemCode: it.itemCode,
+        itemName: it.itemName,
+        factorStr: it.factorStr,
+        itemGroup: it.itemGroup,
+      })),
+    ]);
+    markActiveSectorDirty();
+    setFeedback({
+      type: 'success',
+      text: `تم نسخ ${formatNum(sourceItems.length)} صنف إلى قطاع «${activeConfigSector}». اضغط حفظ لاعتماد التعديلات.`,
+    });
   };
 
   const handleCreateCompetition = async (e: React.FormEvent) => {
@@ -398,37 +659,125 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     }
   };
 
-  const handleSaveItems = async () => {
-    if (!competition) return;
-    const payloadItems: CompetitionItemConfig[] = [];
-    for (const draft of selectedItemDrafts) {
-      const parsed = draft.factorStr.trim() === '' ? 1 : Number(draft.factorStr);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setFeedback({
-          type: 'error',
-          text: `معامل الشدة المعيارية غير صالح للصنف ${draft.itemName} (${draft.itemCode})`,
-        });
-        return;
-      }
-      payloadItems.push({
-        itemCode: draft.itemCode,
-        itemName: draft.itemName,
-        equivalentFactor: parsed,
-      });
+  const buildLabelsPayload = () => {
+    const sanitizedSectorLabels: CompetitionSectorGroupLabels = {};
+    for (const [sec, pair] of Object.entries(sectorGroupLabelsDraft)) {
+      if (!sec || !pair) continue;
+      const g1 = (pair.group1Label || '').trim();
+      const g2 = (pair.group2Label || '').trim();
+      sanitizedSectorLabels[sec] = {
+        group1Label: g1 === DEFAULT_GROUP1_LABEL ? '' : g1,
+        group2Label: g2 === DEFAULT_GROUP2_LABEL ? '' : g2,
+      };
     }
+    return {
+      group1Label: compGroup1Draft.trim(),
+      group2Label: compGroup2Draft.trim(),
+      sectorGroupLabels: sanitizedSectorLabels,
+    };
+  };
 
+  const handleSaveGroupLabelsOnly = async () => {
+    if (!competition) return;
     setBusyAction(true);
     setFeedback(null);
     try {
       await apiRequest(`/api/competitions/${competition.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ items: payloadItems }),
+        body: JSON.stringify(buildLabelsPayload()),
       });
-      setItemsDirty(false);
+      setLabelsDirty(false);
       onRefresh();
-      setFeedback({ type: 'success', text: 'تم حفظ مجموعة الأصناف ومعاملات الشدة المعيارية' });
+      setFeedback({ type: 'success', text: 'تم حفظ مسميات المجموعتين وانعكاسها على كامل الشاشة والتصدير' });
+    } catch (err) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حفظ مسميات المجموعتين' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSaveItems = async () => {
+    if (!competition) return;
+    if (dirtySectors.length === 0 && labelsDirty) {
+      await handleSaveGroupLabelsOnly();
+      return;
+    }
+    const sectorsToSave = dirtySectors.length > 0 ? dirtySectors : [activeConfigSector];
+    const payloadsBySector: Array<{ sector: string; items: CompetitionItemConfig[] }> = [];
+
+    for (const sec of sectorsToSave) {
+      const draftsForSec = selectedItemDrafts.filter((d) => d.sector === sec);
+      const secItems: CompetitionItemConfig[] = [];
+      for (const draft of draftsForSec) {
+        const parsed = draft.factorStr.trim() === '' ? 1 : Number(draft.factorStr);
+        if (!Number.isFinite(parsed) || parsed < 0) {
+          setFeedback({
+            type: 'error',
+            text: `معامل الشدة المعيارية غير صالح للصنف ${draft.itemName} (${draft.itemCode}) في قطاع ${sec || 'العام'}`,
+          });
+          return;
+        }
+        secItems.push({
+          sector: sec,
+          itemCode: draft.itemCode,
+          itemName: draft.itemName,
+          equivalentFactor: parsed,
+          itemGroup: draft.itemGroup,
+        });
+      }
+      payloadsBySector.push({ sector: sec, items: secItems });
+    }
+
+    const labelsPayload = buildLabelsPayload();
+    setBusyAction(true);
+    setFeedback(null);
+    try {
+      for (let idx = 0; idx < payloadsBySector.length; idx++) {
+        const entry = payloadsBySector[idx];
+        await apiRequest(`/api/competitions/${competition.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            sectorScope: entry.sector,
+            items: entry.items,
+            ...(idx === 0 ? labelsPayload : {}),
+          }),
+        });
+      }
+      setDirtySectors([]);
+      setLabelsDirty(false);
+      onRefresh();
+      setFeedback({
+        type: 'success',
+        text:
+          sectorsToSave.length === 1
+            ? `تم حفظ أصناف ومسميات قطاع «${sectorsToSave[0] || 'العام'}» مع الاحتفاظ بباقي القطاعات`
+            : `تم حفظ أصناف ومسميات ${formatNum(sectorsToSave.length)} قطاعات بنجاح`,
+      });
     } catch (err) {
       setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حفظ الأصناف' });
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleClearLegacyUntaggedItems = async () => {
+    if (!competition || !isAdmin) return;
+    setBusyAction(true);
+    setFeedback(null);
+    try {
+      await apiRequest(`/api/competitions/${competition.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ sectorScope: '', items: [] }),
+      });
+      setSelectedItemDrafts((prev) => prev.filter((it) => it.sector !== ''));
+      setDirtySectors((prev) => prev.filter((s) => s !== ''));
+      onRefresh();
+      setFeedback({
+        type: 'success',
+        text: 'تم حذف الأصناف العامة السابقة، وأصبحت المسابقة تعتمد على أصناف كل قطاع فقط.',
+      });
+    } catch (err) {
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حذف الأصناف القديمة' });
     } finally {
       setBusyAction(false);
     }
@@ -452,14 +801,14 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       if (!Number.isFinite(parsedInd) || parsedInd < 0) {
         setFeedback({
           type: 'error',
-          text: `قيمة هدف أصناف الصناعى غير صالحة للمشارك ${p.employeeName}`,
+          text: `قيمة ${prefixMetricLabel('هدف ', displayGroup1Label)} غير صالحة للمشارك ${p.employeeName}`,
         });
         return;
       }
       if (!Number.isFinite(parsedCom) || parsedCom < 0) {
         setFeedback({
           type: 'error',
-          text: `قيمة هدف الأصناف التجارى غير صالحة للمشارك ${p.employeeName}`,
+          text: `قيمة ${prefixMetricLabel('هدف ', displayGroup2Label)} غير صالحة للمشارك ${p.employeeName}`,
         });
         return;
       }
@@ -479,7 +828,10 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       });
       setTargetsDirty(false);
       onRefresh();
-      setFeedback({ type: 'success', text: 'تم حفظ أهداف الصناعى والتجارى وتحديث إجماليات مديري الإدارات' });
+      setFeedback({
+        type: 'success',
+        text: `تم حفظ أهداف ${displayGroup1Label} و${displayGroup2Label} وتحديث إجماليات مديري الإدارات`,
+      });
     } catch (err) {
       setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حفظ الأهداف الكمية' });
     } finally {
@@ -756,7 +1108,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   // Keep KPI summary cards 100% consistent with active filters (sector, date range, roleFilter, searchText)
   const liveSummary = useMemo(
     () => ({
-      totalSelectedItems: selectedItemDrafts.length,
+      totalSelectedItems: visibleSelectedDrafts.length,
       totalIndustrialSoldQty: exportTotals.industrialSoldQty,
       totalCommercialSoldQty: exportTotals.commercialSoldQty,
       totalStandardSoldQty: exportTotals.totalStandardSoldQty,
@@ -767,7 +1119,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       commercialAchievementPct: exportTotals.commercialAchievementPct,
       overallAchievementPct: exportTotals.overallAchievementPct,
     }),
-    [selectedItemDrafts.length, exportTotals]
+    [visibleSelectedDrafts.length, exportTotals]
   );
 
   const getExportMeta = () => {
@@ -793,17 +1145,25 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       ],
     });
 
+    const colGroup1Sales = prefixMetricLabel('مبيعات ', displayGroup1Label);
+    const colGroup2Sales = prefixMetricLabel('مبيعات ', displayGroup2Label);
+    const colGroup1Target = prefixMetricLabel('هدف ', displayGroup1Label);
+    const colGroup2Target = prefixMetricLabel('هدف ', displayGroup2Label);
+    const colGroup1Ach = prefixMetricLabel('نسبة تحقيق ', displayGroup1Label);
+    const colGroup2Ach = prefixMetricLabel('نسبة تحقيق ', displayGroup2Label);
+
     const columns: ExportColumn[] = [
       { header: 'الاسم', key: 'employeeName', type: 'string', minWidth: 22 },
       { header: 'المسمى الوظيفي / الدور', key: 'roleLabel', type: 'string', minWidth: 16 },
       { header: 'القطاع', key: 'sectorName', type: 'string', minWidth: 18 },
       { header: 'الكود', key: 'employeeCode', type: 'string', minWidth: 12 },
-      { header: 'مبيعات أصناف الصناعى', key: 'industrialSoldQty', type: 'qty', minWidth: 16 },
-      { header: 'مبيعات الأصناف التجارى', key: 'commercialSoldQty', type: 'qty', minWidth: 16 },
-      { header: 'هدف أصناف الصناعى', key: 'industrialTargetQty', type: 'qty', minWidth: 15 },
-      { header: 'هدف أصناف التجارى', key: 'commercialTargetQty', type: 'qty', minWidth: 15 },
-      { header: 'نسبة تحقيق الصناعى', key: 'industrialAchievementPct', type: 'percent', minWidth: 15 },
-      { header: 'نسبة تحقيق التجارى', key: 'commercialAchievementPct', type: 'percent', minWidth: 15 },
+      { header: colGroup1Sales, key: 'industrialSoldQty', type: 'qty', minWidth: 18 },
+      { header: colGroup2Sales, key: 'commercialSoldQty', type: 'qty', minWidth: 18 },
+      { header: colGroup1Target, key: 'industrialTargetQty', type: 'qty', minWidth: 16 },
+      { header: colGroup2Target, key: 'commercialTargetQty', type: 'qty', minWidth: 16 },
+      { header: colGroup1Ach, key: 'industrialAchievementPct', type: 'percent', minWidth: 16 },
+      { header: colGroup2Ach, key: 'commercialAchievementPct', type: 'percent', minWidth: 16 },
+      { header: 'الأصناف المحققة (وفق القطاع)', key: 'achievedItemsSummary', type: 'string', minWidth: 34 },
     ];
 
     const exportRows = filteredRows.map((r) => ({
@@ -820,6 +1180,15 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       commercialTargetQty: r.commercialTargetQty,
       industrialAchievementPct: r.industrialAchievementPct,
       commercialAchievementPct: r.commercialAchievementPct,
+      achievedItemsSummary:
+        r.achievedItems && r.achievedItems.length > 0
+          ? r.achievedItems
+              .map(
+                (it) =>
+                  `${it.itemName}${r.managedSectors.length > 1 ? ` [${it.sectorName}]` : ''}: ${formatQty(it.standardQty)}`
+              )
+              .join(' | ')
+          : '—',
     }));
 
     const totalRow =
@@ -837,27 +1206,54 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
             commercialTargetQty: exportTotals.commercialTargetQty,
             industrialAchievementPct: exportTotals.industrialAchievementPct,
             commercialAchievementPct: exportTotals.commercialAchievementPct,
+            achievedItemsSummary: '',
           }
         : null;
 
-    const itemRows = selectedItemDrafts.map((it) => {
+    const itemRows = visibleSelectedDrafts.map((it) => {
       const cat = catalogByCode.get(it.itemCode);
       const factorNum = Number(it.factorStr);
+      const secLabels = resolveLabelsForSector(it.sector);
       return {
+        sector: it.sector || 'عام (كل القطاعات)',
         itemCode: it.itemCode,
         itemName: it.itemName,
-        classA: formatClassALabel(cat?.classAType, cat?.categoryName),
-        category: getSectorItemCategoryLabel(cat, selectedSector) || '—',
+        classA: formatAssignedGroupLabel(it.itemGroup, cat?.classAType, secLabels.g1, secLabels.g2, cat?.categoryName),
+        category: getSectorItemCategoryLabel(cat, it.sector || selectedSector) || '—',
         factor: Number.isFinite(factorNum) ? factorNum : 1,
       };
     });
 
-    return { meta, columns, exportRows, totalRow, itemRows };
+    return {
+      meta,
+      columns,
+      exportRows,
+      totalRow,
+      itemRows,
+      colGroup1Sales,
+      colGroup2Sales,
+      colGroup1Target,
+      colGroup2Target,
+      colGroup1Ach,
+      colGroup2Ach,
+    };
   };
 
   const handleExportExcel = () => {
     if (!competition) return;
-    const { meta, columns, exportRows, totalRow, itemRows } = getExportMeta();
+    const {
+      meta,
+      columns,
+      exportRows,
+      totalRow,
+      itemRows,
+      colGroup1Sales,
+      colGroup2Sales,
+      colGroup1Target,
+      colGroup2Target,
+      colGroup1Ach,
+      colGroup2Ach,
+    } = getExportMeta();
 
     const parsedSec = parseSectorFilter(selectedSector);
     const singleSec = parsedSec.mode === 'MULTI' && parsedSec.sectors.length === 1 ? parsedSec.sectors[0] : '';
@@ -869,16 +1265,19 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           : 'الفئة / التصنيف';
 
     const itemColumns: ExportColumn[] = [
+      { header: 'القطاع', key: 'sector', type: 'string', minWidth: 18 },
       { header: 'كود الصنف', key: 'itemCode', type: 'string', minWidth: 16 },
       { header: 'اسم الصنف', key: 'itemName', type: 'string', minWidth: 32 },
-      { header: 'التصنيف A', key: 'classA', type: 'string', minWidth: 14 },
+      { header: 'المجموعة المختارة', key: 'classA', type: 'string', minWidth: 22 },
       { header: itemCategoryHeader, key: 'category', type: 'string', minWidth: 20 },
       { header: 'معامل الشدة المعيارية', key: 'factor', type: 'qty', minWidth: 20 },
     ];
 
     const itemsSummaryText =
-      selectedItemDrafts.length > 0
-        ? selectedItemDrafts.map((i) => `${i.itemName} (×${i.factorStr || '1'})`).join('، ')
+      visibleSelectedDrafts.length > 0
+        ? visibleSelectedDrafts
+            .map((i) => `${i.sector ? `[${i.sector}] ` : ''}${i.itemName} (×${i.factorStr || '1'})`)
+            .join('، ')
         : 'لا توجد أصناف مختارة';
 
     exportToExcel({
@@ -891,12 +1290,12 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           summaryPairs: [
             { label: 'اسم المسابقة', value: competition.name, type: 'string' },
             { label: 'الأصناف المختارة بالمسابقة', value: liveSummary.totalSelectedItems, type: 'integer' },
-            { label: 'مبيعات أصناف الصناعى', value: liveSummary.totalIndustrialSoldQty, type: 'qty' },
-            { label: 'هدف أصناف الصناعى', value: liveSummary.totalIndustrialTargetQty, type: 'qty' },
-            { label: 'نسبة تحقيق الصناعى', value: liveSummary.industrialAchievementPct, type: 'percent' },
-            { label: 'مبيعات الأصناف التجارى', value: liveSummary.totalCommercialSoldQty, type: 'qty' },
-            { label: 'هدف أصناف التجارى', value: liveSummary.totalCommercialTargetQty, type: 'qty' },
-            { label: 'نسبة تحقيق التجارى', value: liveSummary.commercialAchievementPct, type: 'percent' },
+            { label: colGroup1Sales, value: liveSummary.totalIndustrialSoldQty, type: 'qty' },
+            { label: colGroup1Target, value: liveSummary.totalIndustrialTargetQty, type: 'qty' },
+            { label: colGroup1Ach, value: liveSummary.industrialAchievementPct, type: 'percent' },
+            { label: colGroup2Sales, value: liveSummary.totalCommercialSoldQty, type: 'qty' },
+            { label: colGroup2Target, value: liveSummary.totalCommercialTargetQty, type: 'qty' },
+            { label: colGroup2Ach, value: liveSummary.commercialAchievementPct, type: 'percent' },
           ],
           columns,
           rows: exportRows,
@@ -904,8 +1303,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         },
         {
           name: 'الأصناف والشدة المعيارية',
-          title: `الأصناف المختارة ومعاملات الشدة المعيارية — ${competition.name}`,
-          subtitle: `عدد الأصناف: ${formatNum(itemRows.length)}`,
+          title: `الأصناف المختارة ومعاملات الشدة المعيارية حسب القطاع — ${competition.name}`,
+          subtitle: `عدد السجلات: ${formatNum(itemRows.length)}`,
           columns: itemColumns,
           rows: itemRows,
         },
@@ -916,12 +1315,21 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   const handleExportPdf = async () => {
     if (!competition) return;
     const { meta, columns, exportRows, totalRow } = getExportMeta();
+    const pdfColumns = columns.filter((c) => c.key !== 'achievedItemsSummary');
     const itemStrings =
-      selectedItemDrafts.length > 0
-        ? selectedItemDrafts.map((it) => {
+      visibleSelectedDrafts.length > 0
+        ? visibleSelectedDrafts.map((it) => {
             const cat = catalogByCode.get(it.itemCode);
-            const classALabel = formatClassALabel(cat?.classAType, cat?.categoryName);
-            return `${it.itemName} (${it.itemCode} · ${classALabel}) × معامل ${it.factorStr || '1'}`;
+            const secLabels = resolveLabelsForSector(it.sector);
+            const assignedGroupLabel = formatAssignedGroupLabel(
+              it.itemGroup,
+              cat?.classAType,
+              secLabels.g1,
+              secLabels.g2,
+              cat?.categoryName
+            );
+            const secPrefix = it.sector ? `[${it.sector}] ` : '[عام] ';
+            return `${secPrefix}${it.itemName} (${it.itemCode} · ${assignedGroupLabel}) × معامل ${it.factorStr || '1'}`;
           })
         : ['لم يتم اختيار أصناف بعد'];
 
@@ -934,10 +1342,10 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         {
           label: 'الأصناف المختارة بالمسابقة',
           value: formatNum(liveSummary.totalSelectedItems),
-          sublabel: `صناعى ${formatNum(selectedClassACounts.industrial)} · تجارى ${formatNum(selectedClassACounts.commercial)}`,
+          sublabel: `${displayGroup1Label}: ${formatNum(selectedGroupCounts.group1)} · ${displayGroup2Label}: ${formatNum(selectedGroupCounts.group2)}`,
         },
         {
-          label: 'أصناف الصناعى (مبيعات / هدف)',
+          label: `${displayGroup1Label} (مبيعات / هدف)`,
           value: formatQty(liveSummary.totalIndustrialSoldQty),
           sublabel: `الهدف: ${formatQty(liveSummary.totalIndustrialTargetQty)} · التحقيق: ${formatAchievement(liveSummary.industrialAchievementPct)}`,
           tone:
@@ -946,7 +1354,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
               : 'accent',
         },
         {
-          label: 'الأصناف التجارى (مبيعات / هدف)',
+          label: `${displayGroup2Label} (مبيعات / هدف)`,
           value: formatQty(liveSummary.totalCommercialSoldQty),
           sublabel: `الهدف: ${formatQty(liveSummary.totalCommercialTargetQty)} · التحقيق: ${formatAchievement(liveSummary.commercialAchievementPct)}`,
           tone:
@@ -966,14 +1374,14 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       ],
       infoBlocks: [
         {
-          title: `أصناف المسابقة ومعاملات الشدة المعيارية (${formatNum(selectedItemDrafts.length)} صنف)`,
+          title: `أصناف المسابقة ومعاملات الشدة المعيارية حسب القطاع (${formatNum(visibleSelectedDrafts.length)} صنف)`,
           items: itemStrings,
         },
       ],
       tables: [
         {
-          title: 'جدول أداء المسابقة بالكميات (تصنيف A: صناعى / تجارى)',
-          columns,
+          title: `جدول أداء المسابقة بالكميات (${displayGroup1Label} / ${displayGroup2Label})`,
+          columns: pdfColumns,
           rows: exportRows,
           totalRow,
         },
@@ -1093,8 +1501,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
               >
                 <span>
                   {isAdmin
-                    ? `إدارة الأصناف والشدة المعيارية (${selectedItemDrafts.length})`
-                    : `عرض الأصناف والشدة المعيارية (${selectedItemDrafts.length})`}
+                    ? `إدارة أصناف القطاعات (${formatNum(visibleSelectedDrafts.length)})`
+                    : `عرض أصناف القطاعات (${formatNum(visibleSelectedDrafts.length)})`}
                 </span>
                 {showItemsPanel ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
               </button>
@@ -1182,7 +1590,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           <Trophy className="w-8 h-8 text-slate-400 mx-auto" />
           <div className="text-sm font-bold text-slate-900">لم يتم إنشاء أي مسابقة بعد</div>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            أنشئ مسابقة جديدة وحدد مجموعة الأصناف ومعامل الشدة المعيارية لكل صنف ثم وزّع أهداف الصناعى والتجارى مباشرة على فريق المبيعات.
+            أنشئ مسابقة جديدة وحدد مجموعة الأصناف ومعامل الشدة المعيارية ومسميات المجموعتين ثم وزّع الأهداف مباشرة على فريق المبيعات.
           </p>
           {isAdmin && !creatingNew && (
             <button
@@ -1204,14 +1612,14 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                 {formatNum(liveSummary.totalSelectedItems)}
               </div>
               <div className="text-[11px] text-slate-500 mt-1">
-                صناعى: <span className="font-num font-semibold text-slate-700">{formatNum(selectedClassACounts.industrial)}</span>
+                {displayGroup1Label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.group1)}</span>
                 {' · '}
-                تجارى: <span className="font-num font-semibold text-slate-700">{formatNum(selectedClassACounts.commercial)}</span>
+                {displayGroup2Label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.group2)}</span>
               </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs font-medium text-slate-500">مبيعات أصناف الصناعى</div>
+              <div className="text-xs font-medium text-slate-500">{prefixMetricLabel('مبيعات ', displayGroup1Label)}</div>
               <div className="text-2xl font-bold text-slate-900 font-num tabular-nums mt-1.5" dir="ltr">
                 {formatQty(liveSummary.totalIndustrialSoldQty)}
               </div>
@@ -1226,7 +1634,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs font-medium text-slate-500">مبيعات الأصناف التجارى</div>
+              <div className="text-xs font-medium text-slate-500">{prefixMetricLabel('مبيعات ', displayGroup2Label)}</div>
               <div className="text-2xl font-bold text-slate-900 font-num tabular-nums mt-1.5" dir="ltr">
                 {formatQty(liveSummary.totalCommercialSoldQty)}
               </div>
@@ -1262,14 +1670,16 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
             </div>
           </div>
 
-          {/* Item Multi-Select + Standard Strength Factors Panel */}
+          {/* Item Multi-Select + Standard Strength Factors Panel (Per Sector) */}
           {showItemsPanel && (
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="p-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h3 className="text-sm font-bold text-slate-900">أصناف المسابقة ومعامل الشدة المعيارية</h3>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    أصناف المسابقة ومعامل الشدة المعيارية — قطاع: <span className="text-teal-700">{activeConfigSector}</span>
+                  </h3>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    اختر الأصناف من تعريف الأصناف ثم حدد لكل صنف: الكرتونة من هذا الصنف تساوي كام كرتونة من الشدة المعيارية؟
+                    اختر الأصناف ووزّعها يدوياً بين المجموعتين حسب خطة كل قطاع دون التقيد بالتصنيف الأصلي للصنف، وحدد معامل الشدة المعيارية لكل صنف.
                   </p>
                 </div>
                 {isAdmin && (
@@ -1277,16 +1687,268 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                     onClick={handleSaveItems}
                     disabled={busyAction}
                     className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
-                      itemsDirty
+                      dirtySectors.length > 0 || labelsDirty
                         ? 'bg-teal-700 hover:bg-teal-800 text-white'
                         : 'bg-slate-800 hover:bg-slate-900 text-white'
                     }`}
                   >
                     <Save className="w-3.5 h-3.5" />
-                    <span>{itemsDirty ? 'حفظ الأصناف والمعاملات *' : 'حفظ الأصناف والمعاملات'}</span>
+                    <span>
+                      {dirtySectors.length > 0 || labelsDirty
+                        ? `حفظ أصناف ومسميات قطاع «${activeConfigSector}» *`
+                        : `حفظ أصناف قطاع «${activeConfigSector}»`}
+                    </span>
                   </button>
                 )}
               </div>
+
+              {/* Sector Tabs + Copy From Another Sector */}
+              <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="اختيار قطاع المسابقة">
+                  {availableSectors.map((sec) => {
+                    const isActive = sec === activeConfigSector;
+                    const count = countsBySector.get(sec) ?? 0;
+                    const isDirty = dirtySectors.includes(sec);
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => setActiveConfigSector(sec)}
+                        className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-teal-700 text-white border-teal-700'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span>{sec}</span>
+                        <span
+                          className={`px-1.5 py-0.5 text-[11px] font-num tabular-nums rounded ${
+                            isActive
+                              ? 'bg-teal-800 text-teal-50'
+                              : count > 0
+                                ? 'bg-teal-50 text-teal-800'
+                                : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {formatNum(count)}
+                          {isDirty ? '*' : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {isAdmin && copySourceOptions.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold text-slate-600">نسخ الأصناف من:</span>
+                    <select
+                      aria-label="نسخ الأصناف من قطاع آخر"
+                      value={copySourceSector}
+                      onChange={(e) => setCopySourceSector(e.target.value)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                    >
+                      {copySourceOptions.map((opt) => (
+                        <option key={opt.sector} value={opt.sector}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleCopyItemsFromSector}
+                      disabled={busyAction || !copySourceSector}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg cursor-pointer disabled:opacity-50"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>نسخ إلى {activeConfigSector}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Custom Group Labels Editor */}
+              {isAdmin && (
+                <div className="px-5 py-3.5 bg-white border-b border-slate-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-bold text-slate-800">
+                        تسمية مجموعتي المسابقة{' '}
+                        <span className="font-normal text-slate-500">
+                          (تنعكس مباشرة على توزيع الأصناف، الكروت، الجدول والتصدير)
+                        </span>
+                      </div>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={activeSectorHasCustomLabels}
+                        onChange={(e) => {
+                          setFeedback(null);
+                          setLabelsDirty(true);
+                          if (e.target.checked) {
+                            setSectorGroupLabelsDraft((prev) => ({
+                              ...prev,
+                              [activeConfigSector]: {
+                                group1Label: baseCompGroup1Label,
+                                group2Label: baseCompGroup2Label,
+                              },
+                            }));
+                          } else {
+                            setSectorGroupLabelsDraft((prev) => {
+                              const next = { ...prev };
+                              delete next[activeConfigSector];
+                              return next;
+                            });
+                          }
+                        }}
+                        className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                      />
+                      <span>تخصيص مسميات مستقلة لقطاع «{activeConfigSector}»</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                    <div className="md:col-span-5">
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        اسم المجموعة الأولى (بديل: أصناف الصناعى)
+                        {activeSectorHasCustomLabels && (
+                          <span className="text-teal-700 mr-1">· لقطاع {activeConfigSector}</span>
+                        )}
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={
+                          activeSectorHasCustomLabels
+                            ? (sectorGroupLabelsDraft[activeConfigSector]?.group1Label ?? '')
+                            : compGroup1Draft
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setFeedback(null);
+                          setLabelsDirty(true);
+                          if (activeSectorHasCustomLabels) {
+                            setSectorGroupLabelsDraft((prev) => ({
+                              ...prev,
+                              [activeConfigSector]: {
+                                group1Label: val,
+                                group2Label: prev[activeConfigSector]?.group2Label ?? baseCompGroup2Label,
+                              },
+                            }));
+                          } else {
+                            setCompGroup1Draft(val);
+                          }
+                        }}
+                        placeholder={`مثال: كرواسون طعوم انواع (الافتراضي: ${DEFAULT_GROUP1_LABEL})`}
+                        className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                      />
+                    </div>
+
+                    <div className="md:col-span-5">
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        اسم المجموعة الثانية (بديل: الأصناف التجارى)
+                        {activeSectorHasCustomLabels && (
+                          <span className="text-teal-700 mr-1">· لقطاع {activeConfigSector}</span>
+                        )}
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={
+                          activeSectorHasCustomLabels
+                            ? (sectorGroupLabelsDraft[activeConfigSector]?.group2Label ?? '')
+                            : compGroup2Draft
+                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setFeedback(null);
+                          setLabelsDirty(true);
+                          if (activeSectorHasCustomLabels) {
+                            setSectorGroupLabelsDraft((prev) => ({
+                              ...prev,
+                              [activeConfigSector]: {
+                                group1Label: prev[activeConfigSector]?.group1Label ?? baseCompGroup1Label,
+                                group2Label: val,
+                              },
+                            }));
+                          } else {
+                            setCompGroup2Draft(val);
+                          }
+                        }}
+                        placeholder={`مثال: مجموعة أصناف ثانية (الافتراضي: ${DEFAULT_GROUP2_LABEL})`}
+                        className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
+                      />
+                    </div>
+
+                    <div className="md:col-span-2 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSaveGroupLabelsOnly}
+                        disabled={busyAction || !labelsDirty}
+                        className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50 ${
+                          labelsDirty
+                            ? 'bg-teal-700 hover:bg-teal-800 text-white'
+                            : 'bg-slate-100 text-slate-500 border border-slate-200'
+                        }`}
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>حفظ المسميات</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Legacy untagged items notice (from older versions before per-sector split) */}
+              {legacyUntaggedDrafts.length > 0 && (
+                <div className="px-5 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900">
+                  <div className="flex items-center gap-2">
+                    <Info className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      توجد{' '}
+                      <span className="font-num font-bold">{formatNum(legacyUntaggedDrafts.length)}</span> أصناف عامة قديمة غير مصنفة لقطاع معين؛ تُطبق تلقائياً على القطاعات التي لم تُحدَّد لها أصناف مستقلة بعد.
+                    </span>
+                  </div>
+                  {isAdmin && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedItemDrafts((prev) => [
+                            ...prev.filter((it) => it.sector !== activeConfigSector),
+                            ...legacyUntaggedDrafts.map((it) => ({
+                              sector: activeConfigSector,
+                              itemCode: it.itemCode,
+                              itemName: it.itemName,
+                              factorStr: it.factorStr,
+                              itemGroup: it.itemGroup,
+                            })),
+                          ]);
+                          markActiveSectorDirty();
+                          setFeedback({
+                            type: 'success',
+                            text: `تم استيراد ${formatNum(legacyUntaggedDrafts.length)} صنف إلى قطاع «${activeConfigSector}». اضغط حفظ لاعتمادها.`,
+                          });
+                        }}
+                        className="px-2.5 py-1 bg-white border border-amber-300 rounded font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                      >
+                        نسخ لقطاع «{activeConfigSector}»
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleClearLegacyUntaggedItems}
+                        disabled={busyAction}
+                        className="px-2.5 py-1 bg-amber-700 text-white rounded font-semibold hover:bg-amber-800 cursor-pointer disabled:opacity-50"
+                      >
+                        إلغاء الأصناف العامة القديمة
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x lg:divide-x-reverse divide-slate-200">
                 {/* Multi-select Item Picker */}
@@ -1310,7 +1972,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                           onClick={clearSelectedItems}
                           className="text-slate-600 hover:text-rose-700 hover:underline cursor-pointer"
                         >
-                          مسح الكل
+                          مسح القطاع
                         </button>
                       </div>
                     </div>
@@ -1321,9 +1983,41 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         type="text"
                         value={itemSearch}
                         onChange={(e) => setItemSearch(e.target.value)}
-                        placeholder="بحث سريع باسم الصنف أو الكود أو التصنيف A..."
+                        placeholder="بحث سريع باسم الصنف أو الكود أو التصنيف الأصلي..."
                         className="w-full pr-9 pl-3 py-2 text-xs border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600"
                       />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2">
+                      <span className="text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                        إضافة الأصناف الجديدة إلى:
+                      </span>
+                      <div className="inline-flex items-center rounded-lg bg-slate-200/70 p-0.5 gap-0.5 max-w-full">
+                        <button
+                          type="button"
+                          onClick={() => setDefaultAddGroup(1)}
+                          className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer truncate max-w-[140px] ${
+                            defaultAddGroup === 1
+                              ? 'bg-white text-teal-800 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                          title={activeSectorGroup1Label}
+                        >
+                          {activeSectorGroup1Label}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDefaultAddGroup(2)}
+                          className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer truncate max-w-[140px] ${
+                            defaultAddGroup === 2
+                              ? 'bg-white text-teal-800 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                          title={activeSectorGroup2Label}
+                        >
+                          {activeSectorGroup2Label}
+                        </button>
+                      </div>
                     </div>
 
                     <div className="max-h-80 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
@@ -1333,31 +2027,70 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         </div>
                       ) : (
                         filteredCatalog.map((item) => {
-                          const checked = selectedCodesSet.has(item.itemCode);
-                          const classALabel = formatClassALabel(item.classAType, item.categoryName);
-                          const sectorCat = getSectorItemCategoryLabel(item, selectedSector);
-                          const subParts = [item.itemCode, classALabel, sectorCat, item.unitName]
-                            .filter((p) => p && p !== '—')
+                          const selectedDraft = selectedDraftByCode.get(item.itemCode);
+                          const checked = Boolean(selectedDraft);
+                          const originClassA = formatOriginClassALabel(item.classAType, item.categoryName);
+                          const sectorCat = getSectorItemCategoryLabel(item, activeConfigSector);
+                          const subParts = [
+                            item.itemCode,
+                            originClassA ? `التصنيف الأصلي: ${originClassA}` : '',
+                            sectorCat,
+                            item.unitName,
+                          ]
+                            .filter(Boolean)
                             .join(' · ');
                           return (
-                            <label
+                            <div
                               key={item.itemCode}
-                              className={`flex items-start gap-3 px-3 py-2.5 text-xs cursor-pointer transition-colors ${
+                              className={`px-3 py-2.5 text-xs transition-colors ${
                                 checked ? 'bg-teal-50/60' : 'hover:bg-slate-50'
                               }`}
                             >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleCatalogItem(item)}
-                                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <div className="font-semibold text-slate-900 truncate">{item.itemName}</div>
-                                <div className="text-[11px] text-slate-500 font-num mt-0.5 truncate">{subParts}</div>
-                              </div>
-                              {checked && <Check className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />}
-                            </label>
+                              <label className="flex items-start gap-3 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleCatalogItem(item)}
+                                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-semibold text-slate-900 truncate">{item.itemName}</div>
+                                  <div className="text-[11px] text-slate-500 font-num mt-0.5 truncate">{subParts}</div>
+                                </div>
+                                {checked && <Check className="w-3.5 h-3.5 text-teal-700 shrink-0 mt-0.5" />}
+                              </label>
+                              {checked && selectedDraft && (
+                                <div className="mt-2 pr-7 flex flex-wrap items-center justify-between gap-2">
+                                  <span className="text-[11px] text-slate-500 whitespace-nowrap">المجموعة بالمسابقة:</span>
+                                  <div className="inline-flex items-center rounded-lg bg-slate-200/70 p-0.5 gap-0.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => updateItemGroup(item.itemCode, 1)}
+                                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-md transition-colors cursor-pointer truncate max-w-[120px] ${
+                                        selectedDraft.itemGroup === 1
+                                          ? 'bg-white text-teal-800 shadow-sm'
+                                          : 'text-slate-600 hover:text-slate-900'
+                                      }`}
+                                      title={activeSectorGroup1Label}
+                                    >
+                                      {activeSectorGroup1Label}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => updateItemGroup(item.itemCode, 2)}
+                                      className={`px-2 py-0.5 text-[11px] font-semibold rounded-md transition-colors cursor-pointer truncate max-w-[120px] ${
+                                        selectedDraft.itemGroup === 2
+                                          ? 'bg-white text-teal-800 shadow-sm'
+                                          : 'text-slate-600 hover:text-slate-900'
+                                      }`}
+                                      title={activeSectorGroup2Label}
+                                    >
+                                      {activeSectorGroup2Label}
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           );
                         })
                       )}
@@ -1369,47 +2102,94 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                 <div className={`${isAdmin ? 'lg:col-span-7' : 'lg:col-span-12'} p-4 space-y-3`}>
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <span className="text-xs font-bold text-slate-800">
-                      الأصناف المختارة ({formatNum(selectedItemDrafts.length)})
+                      أصناف قطاع «{activeConfigSector}» المختارة ({formatNum(activeSectorDrafts.length)})
                     </span>
                     <span className="text-[11px] text-slate-500">
-                      الكرتونة من هذا الصنف تساوي كام كرتونة من الشدة المعيارية؟ (حتى 3 أرقام عشرية)
+                      اختر المجموعة ومعامل الشدة المعيارية لكل صنف بحرية (حتى 3 أرقام عشرية)
                     </span>
                   </div>
 
-                  {selectedItemDrafts.length === 0 ? (
+                  {activeSectorDrafts.length === 0 ? (
                     <div className="border border-dashed border-slate-300 rounded-lg p-8 text-center text-xs text-slate-500">
-                      اختر صنفاً واحداً على الأقل من القائمة لتفعيل احتساب الكمية المعيارية للمسابقة.
+                      لا توجد أصناف محددة لقطاع «{activeConfigSector}» حالياً. اختر أصنافاً من القائمة أو انسخها من قطاع آخر.
                     </div>
                   ) : (
                     <div className="max-h-96 overflow-y-auto border border-slate-200 rounded-lg">
                       <table className="w-full text-xs text-right">
-                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0">
+                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0 z-10">
                           <tr>
                             <th className="py-2.5 px-3 whitespace-nowrap">كود الصنف</th>
                             <th className="py-2.5 px-3">اسم الصنف</th>
-                            <th className="py-2.5 px-3 whitespace-nowrap">التصنيف A</th>
+                            <th className="py-2.5 px-3 whitespace-nowrap">المجموعة المختارة</th>
                             <th className="py-2.5 px-3 whitespace-nowrap">معامل الشدة المعيارية</th>
                             {isAdmin && <th className="py-2.5 px-3 text-center whitespace-nowrap">إزالة</th>}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100">
-                          {selectedItemDrafts.map((item) => {
+                          {activeSectorDrafts.map((item) => {
                             const cat = catalogByCode.get(item.itemCode);
-                            const classALabel = formatClassALabel(cat?.classAType, cat?.categoryName);
-                            const sectorCat = getSectorItemCategoryLabel(cat, selectedSector);
+                            const originClassA = formatOriginClassALabel(cat?.classAType, cat?.categoryName);
+                            const sectorCat = getSectorItemCategoryLabel(cat, activeConfigSector);
+                            const secondaryMeta = [
+                              originClassA ? `التصنيف الأصلي: ${originClassA}` : '',
+                              sectorCat,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ');
                             return (
-                              <tr key={item.itemCode} className="hover:bg-slate-50/70">
+                              <tr key={`${item.sector}::${item.itemCode}`} className="hover:bg-slate-50/70">
                                 <td className="py-2 px-3 font-num text-slate-600 whitespace-nowrap" dir="ltr">
                                   {item.itemCode}
                                 </td>
                                 <td className="py-2 px-3 font-medium text-slate-900">
                                   <div>{item.itemName}</div>
-                                  {sectorCat && (
-                                    <div className="text-[11px] text-slate-500">{sectorCat}</div>
+                                  {secondaryMeta && (
+                                    <div className="text-[11px] text-slate-500 font-normal mt-0.5">{secondaryMeta}</div>
                                   )}
                                 </td>
-                                <td className="py-2 px-3 whitespace-nowrap font-semibold text-slate-700">
-                                  {classALabel}
+                                <td className="py-2 px-3 whitespace-nowrap">
+                                  {isAdmin ? (
+                                    <div
+                                      className="inline-flex items-center rounded-lg bg-slate-100 border border-slate-200 p-0.5 gap-0.5"
+                                      role="group"
+                                      aria-label={`اختيار مجموعة الصنف ${item.itemName}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => updateItemGroup(item.itemCode, 1)}
+                                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer truncate max-w-[130px] ${
+                                          item.itemGroup === 1
+                                            ? 'bg-teal-700 text-white shadow-sm'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                        title={activeSectorGroup1Label}
+                                      >
+                                        {activeSectorGroup1Label}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => updateItemGroup(item.itemCode, 2)}
+                                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer truncate max-w-[130px] ${
+                                          item.itemGroup === 2
+                                            ? 'bg-teal-700 text-white shadow-sm'
+                                            : 'text-slate-600 hover:text-slate-900'
+                                        }`}
+                                        title={activeSectorGroup2Label}
+                                      >
+                                        {activeSectorGroup2Label}
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <span className="font-semibold text-slate-700">
+                                      {formatAssignedGroupLabel(
+                                        item.itemGroup,
+                                        cat?.classAType,
+                                        activeSectorGroup1Label,
+                                        activeSectorGroup2Label,
+                                        cat?.categoryName
+                                      )}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="py-2 px-3 whitespace-nowrap">
                                   {isAdmin ? (
@@ -1434,9 +2214,11 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        setItemsDirty(true);
+                                        markActiveSectorDirty();
                                         setSelectedItemDrafts((prev) =>
-                                          prev.filter((x) => x.itemCode !== item.itemCode)
+                                          prev.filter(
+                                            (x) => !(x.sector === activeConfigSector && x.itemCode === item.itemCode)
+                                          )
                                         );
                                       }}
                                       className="p-1 text-slate-400 hover:text-rose-700 cursor-pointer"
@@ -1539,7 +2321,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         onClick={() => toggleSort('industrialSoldQty')}
                         className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
                       >
-                        <span>مبيعات أصناف الصناعى</span>
+                        <span>{prefixMetricLabel('مبيعات ', displayGroup1Label)}</span>
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
@@ -1548,7 +2330,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         onClick={() => toggleSort('commercialSoldQty')}
                         className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
                       >
-                        <span>مبيعات الأصناف التجارى</span>
+                        <span>{prefixMetricLabel('مبيعات ', displayGroup2Label)}</span>
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
@@ -1557,7 +2339,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         onClick={() => toggleSort('industrialTargetQty')}
                         className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
                       >
-                        <span>هدف أصناف الصناعى</span>
+                        <span>{prefixMetricLabel('هدف ', displayGroup1Label)}</span>
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
@@ -1566,7 +2348,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         onClick={() => toggleSort('commercialTargetQty')}
                         className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
                       >
-                        <span>هدف أصناف التجارى</span>
+                        <span>{prefixMetricLabel('هدف ', displayGroup2Label)}</span>
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
@@ -1575,7 +2357,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         onClick={() => toggleSort('industrialAchievementPct')}
                         className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
                       >
-                        <span>نسبة تحقيق الصناعى</span>
+                        <span>{prefixMetricLabel('نسبة تحقيق ', displayGroup1Label)}</span>
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
@@ -1584,7 +2366,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         onClick={() => toggleSort('commercialAchievementPct')}
                         className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
                       >
-                        <span>نسبة تحقيق التجارى</span>
+                        <span>{prefixMetricLabel('نسبة تحقيق ', displayGroup2Label)}</span>
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
@@ -1600,145 +2382,220 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                   ) : (
                     filteredRows.map((r) => {
                       const draft = targetDrafts[r.participantKey];
+                      const achievedList = r.achievedItems ?? [];
+                      const isExpanded = Boolean(expandedParticipants[r.participantKey]);
                       return (
-                        <tr
-                          key={r.participantKey}
-                          className={
-                            r.roleKind === 'department_manager'
-                              ? 'bg-slate-50/70 hover:bg-slate-100/70'
-                              : 'hover:bg-slate-50/70'
-                          }
-                        >
-                          <td className="py-2.5 px-4 whitespace-nowrap">
-                            <div className="font-semibold text-slate-900">{r.employeeName}</div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              {r.sectorName}
-                              {r.employeeCode ? ` · ${r.employeeCode}` : ''}
-                            </div>
-                            {r.assignedCategories.length > 0 && (
-                              <div className="text-[11px] text-teal-800 mt-0.5 whitespace-normal max-w-[240px]">
-                                الفئات: {r.assignedCategories.join('، ')}
+                        <React.Fragment key={r.participantKey}>
+                          <tr
+                            className={
+                              r.roleKind === 'department_manager'
+                                ? 'bg-slate-50/70 hover:bg-slate-100/70'
+                                : 'hover:bg-slate-50/70'
+                            }
+                          >
+                            <td className="py-2.5 px-4 whitespace-nowrap">
+                              <div className="font-semibold text-slate-900">{r.employeeName}</div>
+                              <div className="text-[11px] text-slate-500 mt-0.5">
+                                {r.sectorName}
+                                {r.employeeCode ? ` · ${r.employeeCode}` : ''}
                               </div>
-                            )}
-                          </td>
+                              {r.assignedCategories.length > 0 && (
+                                <div className="text-[11px] text-teal-800 mt-0.5 whitespace-normal max-w-[240px]">
+                                  الفئات: {r.assignedCategories.join('، ')}
+                                </div>
+                              )}
+                              {achievedList.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedParticipants((prev) => ({
+                                      ...prev,
+                                      [r.participantKey]: !prev[r.participantKey],
+                                    }))
+                                  }
+                                  className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 hover:text-teal-900 cursor-pointer"
+                                >
+                                  <span>أصناف القطاع المحققة ({formatNum(achievedList.length)})</span>
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-3 h-3" />
+                                  ) : (
+                                    <ChevronDown className="w-3 h-3" />
+                                  )}
+                                </button>
+                              )}
+                            </td>
 
-                          <td className="py-2.5 px-4 whitespace-nowrap">
-                            <div className="text-xs font-semibold text-slate-800">{r.roleLabel}</div>
-                            {r.isAutoTarget && (
-                              <div className="text-[11px] text-teal-700 mt-0.5">تجميع تلقائي لأهداف النطاق</div>
-                            )}
-                          </td>
+                            <td className="py-2.5 px-4 whitespace-nowrap">
+                              <div className="text-xs font-semibold text-slate-800">{r.roleLabel}</div>
+                              {r.isAutoTarget && (
+                                <div className="text-[11px] text-teal-700 mt-0.5">تجميع تلقائي لأهداف النطاق</div>
+                              )}
+                            </td>
 
-                          <td
-                            className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                              r.industrialSoldQty === 0 ? 'text-slate-500' : 'text-slate-900'
-                            }`}
-                            dir="ltr"
-                          >
-                            {formatQty(r.industrialSoldQty)}
-                          </td>
+                            <td
+                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                r.industrialSoldQty === 0 ? 'text-slate-500' : 'text-slate-900'
+                              }`}
+                              dir="ltr"
+                            >
+                              {formatQty(r.industrialSoldQty)}
+                            </td>
 
-                          <td
-                            className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                              r.commercialSoldQty === 0 ? 'text-slate-500' : 'text-slate-900'
-                            }`}
-                            dir="ltr"
-                          >
-                            {formatQty(r.commercialSoldQty)}
-                          </td>
+                            <td
+                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                r.commercialSoldQty === 0 ? 'text-slate-500' : 'text-slate-900'
+                              }`}
+                              dir="ltr"
+                            >
+                              {formatQty(r.commercialSoldQty)}
+                            </td>
 
-                          <td className="py-2.5 px-4 whitespace-nowrap">
-                            {r.isAutoTarget || !canEditTargets ? (
-                              <span
-                                className="font-num tabular-nums font-semibold text-slate-900 inline-block"
-                                dir="ltr"
-                              >
-                                {formatQty(r.industrialTargetQty)}
-                              </span>
-                            ) : (
-                              <input
-                                type="number"
-                                step="0.001"
-                                min="0"
-                                aria-label={`هدف أصناف الصناعى لـ ${r.employeeName}`}
-                                value={draft?.ind ?? String(r.industrialTargetQty)}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  setFeedback(null);
-                                  setTargetsDirty(true);
-                                  setTargetDrafts((prev) => ({
-                                    ...prev,
-                                    [r.participantKey]: {
-                                      ind: val,
-                                      com: prev[r.participantKey]?.com ?? String(r.commercialTargetQty),
-                                    },
-                                  }));
-                                }}
-                                className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
-                                dir="ltr"
-                              />
-                            )}
-                          </td>
+                            <td className="py-2.5 px-4 whitespace-nowrap">
+                              {r.isAutoTarget || !canEditTargets ? (
+                                <span
+                                  className="font-num tabular-nums font-semibold text-slate-900 inline-block"
+                                  dir="ltr"
+                                >
+                                  {formatQty(r.industrialTargetQty)}
+                                </span>
+                              ) : (
+                                <input
+                                  type="number"
+                                  step="0.001"
+                                  min="0"
+                                  aria-label={`${prefixMetricLabel('هدف ', displayGroup1Label)} لـ ${r.employeeName}`}
+                                  value={draft?.ind ?? String(r.industrialTargetQty)}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setFeedback(null);
+                                    setTargetsDirty(true);
+                                    setTargetDrafts((prev) => ({
+                                      ...prev,
+                                      [r.participantKey]: {
+                                        ind: val,
+                                        com: prev[r.participantKey]?.com ?? String(r.commercialTargetQty),
+                                      },
+                                    }));
+                                  }}
+                                  className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
+                                  dir="ltr"
+                                />
+                              )}
+                            </td>
 
-                          <td className="py-2.5 px-4 whitespace-nowrap">
-                            {r.isAutoTarget || !canEditTargets ? (
-                              <span
-                                className="font-num tabular-nums font-semibold text-slate-900 inline-block"
-                                dir="ltr"
-                              >
-                                {formatQty(r.commercialTargetQty)}
-                              </span>
-                            ) : (
-                              <input
-                                type="number"
-                                step="0.001"
-                                min="0"
-                                aria-label={`هدف أصناف التجارى لـ ${r.employeeName}`}
-                                value={draft?.com ?? String(r.commercialTargetQty)}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  setFeedback(null);
-                                  setTargetsDirty(true);
-                                  setTargetDrafts((prev) => ({
-                                    ...prev,
-                                    [r.participantKey]: {
-                                      ind: prev[r.participantKey]?.ind ?? String(r.industrialTargetQty),
-                                      com: val,
-                                    },
-                                  }));
-                                }}
-                                className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
-                                dir="ltr"
-                              />
-                            )}
-                          </td>
+                            <td className="py-2.5 px-4 whitespace-nowrap">
+                              {r.isAutoTarget || !canEditTargets ? (
+                                <span
+                                  className="font-num tabular-nums font-semibold text-slate-900 inline-block"
+                                  dir="ltr"
+                                >
+                                  {formatQty(r.commercialTargetQty)}
+                                </span>
+                              ) : (
+                                <input
+                                  type="number"
+                                  step="0.001"
+                                  min="0"
+                                  aria-label={`${prefixMetricLabel('هدف ', displayGroup2Label)} لـ ${r.employeeName}`}
+                                  value={draft?.com ?? String(r.commercialTargetQty)}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setFeedback(null);
+                                    setTargetsDirty(true);
+                                    setTargetDrafts((prev) => ({
+                                      ...prev,
+                                      [r.participantKey]: {
+                                        ind: prev[r.participantKey]?.ind ?? String(r.industrialTargetQty),
+                                        com: val,
+                                      },
+                                    }));
+                                  }}
+                                  className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
+                                  dir="ltr"
+                                />
+                              )}
+                            </td>
 
-                          <td
-                            className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                              r.industrialAchievementPct === null
-                                ? 'text-slate-400'
-                                : r.industrialAchievementPct >= 100
-                                  ? 'text-emerald-700'
-                                  : 'text-teal-700'
-                            }`}
-                            dir="ltr"
-                          >
-                            {formatAchievement(r.industrialAchievementPct)}
-                          </td>
+                            <td
+                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                r.industrialAchievementPct === null
+                                  ? 'text-slate-400'
+                                  : r.industrialAchievementPct >= 100
+                                    ? 'text-emerald-700'
+                                    : 'text-teal-700'
+                              }`}
+                              dir="ltr"
+                            >
+                              {formatAchievement(r.industrialAchievementPct)}
+                            </td>
 
-                          <td
-                            className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                              r.commercialAchievementPct === null
-                                ? 'text-slate-400'
-                                : r.commercialAchievementPct >= 100
-                                  ? 'text-emerald-700'
-                                  : 'text-teal-700'
-                            }`}
-                            dir="ltr"
-                          >
-                            {formatAchievement(r.commercialAchievementPct)}
-                          </td>
-                        </tr>
+                            <td
+                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                r.commercialAchievementPct === null
+                                  ? 'text-slate-400'
+                                  : r.commercialAchievementPct >= 100
+                                    ? 'text-emerald-700'
+                                    : 'text-teal-700'
+                              }`}
+                              dir="ltr"
+                            >
+                              {formatAchievement(r.commercialAchievementPct)}
+                            </td>
+                          </tr>
+                          {isExpanded && achievedList.length > 0 && (
+                            <tr className="bg-slate-50/90">
+                              <td colSpan={8} className="px-6 py-3">
+                                <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
+                                  <div className="px-3 py-2 bg-slate-100/80 border-b border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-between">
+                                    <span>تفاصيل أصناف المسابقة المحققة — {r.employeeName} ({r.sectorName})</span>
+                                    <span className="font-num">{formatNum(achievedList.length)} صنف</span>
+                                  </div>
+                                  <table className="w-full text-xs text-right">
+                                    <thead className="bg-slate-50 text-[11px] text-slate-500 border-b border-slate-100">
+                                      <tr>
+                                        {r.managedSectors.length > 1 && <th className="py-1.5 px-3">القطاع</th>}
+                                        <th className="py-1.5 px-3">كود الصنف</th>
+                                        <th className="py-1.5 px-3">اسم الصنف</th>
+                                        <th className="py-1.5 px-3">المجموعة</th>
+                                        <th className="py-1.5 px-3">الكمية الفعلية</th>
+                                        <th className="py-1.5 px-3">معامل الشدة</th>
+                                        <th className="py-1.5 px-3">الكمية المعيارية</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-100">
+                                      {achievedList.map((it) => {
+                                        const itemSecLabels = resolveLabelsForSector(it.sectorName);
+                                        return (
+                                        <tr key={`${it.sectorName}::${it.itemCode}`}>
+                                          {r.managedSectors.length > 1 && (
+                                            <td className="py-1.5 px-3 text-slate-600">{it.sectorName}</td>
+                                          )}
+                                          <td className="py-1.5 px-3 font-num text-slate-500" dir="ltr">
+                                            {it.itemCode}
+                                          </td>
+                                          <td className="py-1.5 px-3 font-medium text-slate-900">{it.itemName}</td>
+                                          <td className="py-1.5 px-3 text-slate-700">
+                                            {formatAssignedGroupLabel(it.itemGroup, it.classAType, itemSecLabels.g1, itemSecLabels.g2)}
+                                          </td>
+                                          <td className="py-1.5 px-3 font-num tabular-nums text-slate-700" dir="ltr">
+                                            {formatQty(it.rawQty)}
+                                          </td>
+                                          <td className="py-1.5 px-3 font-num tabular-nums text-slate-600" dir="ltr">
+                                            ×{formatQty(it.equivalentFactor)}
+                                          </td>
+                                            <td className="py-1.5 px-3 font-num tabular-nums font-semibold text-teal-800" dir="ltr">
+                                              {formatQty(it.standardQty)}
+                                            </td>
+                                          </tr>
+                                        );
+                                      })}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })
                   )}

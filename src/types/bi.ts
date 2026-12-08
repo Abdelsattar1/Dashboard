@@ -569,17 +569,40 @@ export interface CompetitionCatalogItem {
 }
 
 export interface CompetitionItemConfig {
+  sector: string;
   itemCode: string;
   itemName: string;
   equivalentFactor: number;
+  itemGroup?: 0 | 1 | 2;
   classificationA?: string;
   classAType?: ClassAType;
 }
+
+export interface CompetitionParticipantItemBreakdown {
+  itemCode: string;
+  itemName: string;
+  sectorName: string;
+  itemGroup?: 0 | 1 | 2;
+  classAType: ClassAType;
+  equivalentFactor: number;
+  rawQty: number;
+  standardQty: number;
+}
+
+export interface CompetitionGroupLabels {
+  group1Label: string;
+  group2Label: string;
+}
+
+export type CompetitionSectorGroupLabels = Record<string, CompetitionGroupLabels>;
 
 export interface CompetitionSummary {
   id: number;
   name: string;
   isActive: boolean;
+  group1Label: string;
+  group2Label: string;
+  sectorGroupLabels?: CompetitionSectorGroupLabels;
   items: CompetitionItemConfig[];
   targetCount: number;
   createdAt: string;
@@ -606,6 +629,7 @@ export interface CompetitionParticipantRow {
   commercialTargetQty: number;
   industrialAchievementPct: number | null;
   commercialAchievementPct: number | null;
+  achievedItems?: CompetitionParticipantItemBreakdown[];
 }
 
 export interface CompetitionAnalyticsResponse {
@@ -613,6 +637,7 @@ export interface CompetitionAnalyticsResponse {
   competitions: CompetitionSummary[];
   catalogItems: CompetitionCatalogItem[];
   participants: CompetitionParticipantRow[];
+  availableSectors?: string[];
   summary: {
     totalSelectedItems: number;
     totalTeamMembers: number;
