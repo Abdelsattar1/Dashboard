@@ -3891,28 +3891,28 @@ function runTests() {
   assert.equal(rcMgrTop.industrialSoldQty, 4);
   assert.equal(rcMgrTop.commercialSoldQty, 6, 'Top Retail sector manager excludes C-COM2 (توب مشروبات)');
 
-  // 4) Department Managers (`مدير إدارة`) respect `category_targets` under `ALL` AND under single-sector filter!
+  // 4) Department Managers (`مدير إدارة`) aggregate directly from each managed sector's competition items under `ALL` AND single-sector filter!
   const rcDmAbdelAll = rcAll.participants.find(
     (p) => p.roleKind === 'department_manager' && p.employeeName.includes('عبد')
   )!;
-  assert.deepEqual(rcDmAbdelAll.assignedCategories, ['فئة بسكويت']);
-  // `فئة بسكويت` across Direct (10+5=15 ind, 8 com) + Army (7 ind, 9 com) + Top (4 ind, 6 com) => 26 ind, 23 com!
-  assert.equal(rcDmAbdelAll.industrialSoldQty, 26);
-  assert.equal(rcDmAbdelAll.commercialSoldQty, 23);
+  assert.deepEqual(rcDmAbdelAll.assignedCategories, []);
+  // Direct (18 ind, 22 com) + Army (9 ind, 11 com) + Top (4 ind, 10 com) => 31 ind, 43 com!
+  assert.equal(rcDmAbdelAll.industrialSoldQty, 31);
+  assert.equal(rcDmAbdelAll.commercialSoldQty, 43);
 
   const rcDmRafatAll = rcAll.participants.find(
     (p) => p.roleKind === 'department_manager' && p.employeeName.includes('رأفت')
   )!;
-  assert.deepEqual(rcDmRafatAll.assignedCategories, ['فئة مشروبات']);
-  assert.equal(rcDmRafatAll.industrialSoldQty, 0, 'رأفت must exclude فئة بسكويت (C-IND1)');
-  assert.equal(rcDmRafatAll.commercialSoldQty, 10, 'رأفت must count ONLY فئة مشروبات in Central Supply');
+  assert.deepEqual(rcDmRafatAll.assignedCategories, []);
+  assert.equal(rcDmRafatAll.industrialSoldQty, 2, 'رأفت must sum Central Supply competition Group 1 items (C-IND1=2)');
+  assert.equal(rcDmRafatAll.commercialSoldQty, 10, 'رأفت must sum Central Supply competition Group 2 items (C-COM2=10)');
 
   // Filter by `sector: 'التوريد المباشر'` -> excludes Central/Army/Top participants & scopes عبدالستار to Direct ONLY!
   const rcDirectOnly = getCompetitionAnalytics(roleCompDb, adminUser, roleComp.id, { sector: 'التوريد المباشر' });
   assert.ok(rcDirectOnly.participants.every((p) => p.sectorName === 'التوريد المباشر'));
   const rcDmAbdelDirect = rcDirectOnly.participants.find((p) => p.roleKind === 'department_manager')!;
-  assert.equal(rcDmAbdelDirect.industrialSoldQty, 15, 'Direct-filtered عبدالستار must count ONLY Direct فئة بسكويت (10+5=15)');
-  assert.equal(rcDmAbdelDirect.commercialSoldQty, 8, 'Direct-filtered عبدالستار must count ONLY Direct فئة بسكويت (8)');
+  assert.equal(rcDmAbdelDirect.industrialSoldQty, 18, 'Direct-filtered عبدالستار must count ONLY Direct competition Group 1 (10+5+3=18)');
+  assert.equal(rcDmAbdelDirect.commercialSoldQty, 22, 'Direct-filtered عبدالستار must count ONLY Direct competition Group 2 (8+8+6=22)');
 
   // Date range filter (`2026-11-26` only -> only REP-D2 has sales on that date!)
   const rcDateFiltered = getCompetitionAnalytics(roleCompDb, adminUser, roleComp.id, {
@@ -7230,7 +7230,377 @@ function runTests() {
   // Supabase SQL schema contains item_group column & upgrade statement
   assert.equal(SUPABASE_SCHEMA_SQL.includes('item_group SMALLINT NOT NULL DEFAULT 0'), true);
 
-  console.log('All Sales BI Engine tests PASSED (50/50 assertion groups verified).');
+  // 51. Regression: Multi-sector DEPT_MGR includes Army Group 2 sales + decoupled Group 1/Group 2 target rollup
+  const dmArmyTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fmcg-dept-mgr-army-g2-'));
+  const dmArmyDb = initDatabase(path.join(dmArmyTmpDir, 'dept-mgr-army.db'));
+  dmArmyDb
+    .prepare(
+      `INSERT INTO users (id, username, full_name, role, password_hash, created_at)
+       VALUES (1, 'admin', 'Admin', 'admin', 'x', '2026-11-01T00:00:00Z')`
+    )
+    .run();
+
+  const daWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S2', 'الجيش'],
+      ['S3', 'التوب ريتيل'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف'],
+      ['التوريد المباشر', 100000],
+      ['الجيش', 100000],
+      ['التوب ريتيل', 100000],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+      ['CD1', 'سلسلة مباشر', 'إدارة مباشر', 'مشرف مباشر', 'التوريد المباشر'],
+      ['CA1', 'سلسلة جيش', 'إدارة جيش', 'مشرف جيش', 'الجيش'],
+      ['CT1', 'سلسلة توب', 'إدارة توب', 'مشرف توب', 'التوب ريتيل'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      ['التوريد المباشر', 'BD1', 'فرع مباشر', 'CD1', 'سلسلة مباشر', 'RD1', 'مندوب مباشر', 'مشرف مباشر', 1000],
+      ['الجيش', 'BA1', 'فرع جيش', 'CA1', 'سلسلة جيش', 'RA1', 'مندوب جيش', 'مشرف جيش', 1000],
+      ['التوب ريتيل', 'BT1', 'فرع توب', 'CT1', 'سلسلة توب', 'RT1', 'مندوب توب', 'مشرف توب', 1000],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+      ['RD1', 'مندوب مباشر', 'التوريد المباشر', 'مشرف مباشر', 1000],
+      ['RA1', 'مندوب جيش', 'الجيش', 'مشرف جيش', 1000],
+      ['RT1', 'مندوب توب', 'التوب ريتيل', 'مشرف توب', 1000],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+      ['DA-1', 'صنف مباشر أول', 'صناعى', 'بسكويت', 'جيش صناعى', 'توب بسكويت'],
+      // Army Group 2 item has a chains_category NOT matching DEPT_MGR's `بسكويت` in category_targets!
+      ['DA-ARMY-G2', 'صنف جيش مجموعة ثانية', 'تجارى', 'حلويات مختلفة', 'جيش مجموعة ثانية', 'توب بسكويت'],
+      ['DA-TOP-1', 'صنف توب ريتيل', 'صناعى', 'بسكويت', 'جيش صناعى', 'توب بسكويت'],
+    ]),
+    'تعريف الاصناف'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+      ['الجيش', 'مدير قطاع', 'MA1', 'قائد قطاع الجيش', 'جيش صناعى', 0],
+      ['التوريد المباشر + الجيش + التوب ريتيل', 'مدير إدارة', 'DM1', 'عبدالستار مصطفى', 'بسكويت', 0],
+    ]),
+    'اهداف الفئات'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+      ['BD1', 'CD1', '2026-11-15', 'RD1', 10, 100],
+      ['BA1', 'CA1', '2026-11-15', 'RA1', 10, 100],
+      ['BT1', 'CT1', '2026-11-15', 'RT1', 10, 100],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    daWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+      // Direct: Group 1 = 10 * 2 = 20
+      ['2026-11-15', 'CD1', 'DA-1', 'RD1', 10, 10, 100],
+      // Army: Group 1 = 5 * 2 = 10, Group 2 = 8 * 3 = 24
+      ['2026-11-15', 'CA1', 'DA-1', 'RA1', 5, 10, 100],
+      ['2026-11-15', 'CA1', 'DA-ARMY-G2', 'RA1', 8, 10, 100],
+      // Top Retail: Group 1 = 4 * 1 = 4
+      ['2026-11-15', 'CT1', 'DA-TOP-1', 'RT1', 4, 10, 100],
+    ]),
+    'Zsales_Price (2)'
+  );
+
+  const daVal = validateExcelBuffer(
+    XLSX.write(daWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+    'DeptMgr_Army_G2.xlsx',
+    [],
+    dmArmyDb
+  );
+  assert.equal(daVal.canCommit, true);
+  commitValidatedImport(dmArmyDb, daVal.validationToken, { id: 1, fullName: 'admin' });
+
+  const daComp = createCompetition(
+    dmArmyDb,
+    { id: 1 },
+    {
+      name: 'مسابقة مدير الإدارة والجيش',
+      sectorGroupLabels: {
+        الجيش: { group1Label: 'مجموعة جيش 1', group2Label: 'مجموعة جيش 2' },
+      },
+      items: [
+        { sector: 'التوريد المباشر', itemCode: 'DA-1', itemName: 'صنف مباشر أول', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'الجيش', itemCode: 'DA-1', itemName: 'صنف مباشر أول', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'الجيش', itemCode: 'DA-ARMY-G2', itemName: 'صنف جيش مجموعة ثانية', equivalentFactor: 3, itemGroup: 2 },
+        { sector: 'التوب ريتيل', itemCode: 'DA-TOP-1', itemName: 'صنف توب ريتيل', equivalentFactor: 1, itemGroup: 1 },
+      ],
+    }
+  );
+
+  const daAdmin: UserProfile = {
+    id: 1,
+    username: 'admin',
+    fullName: 'Admin',
+    email: null,
+    role: 'admin',
+    allowedSectors: ['التوريد المباشر', 'الجيش', 'التوب ريتيل'],
+    mustChangePassword: false,
+    isActive: true,
+    createdAt: '',
+  };
+
+  // Decoupled target test:
+  // In الجيش: SEC_MGR has Group 1 target = 20 and Group 2 target = 0, while REP has Group 2 target = 48!
+  // Previously `secMgrInd > 0` stopped sectorRollupTarget from reading Army Group 2 target from REP/SUP!
+  const beforeTargets = getCompetitionAnalytics(dmArmyDb, daAdmin, daComp.id, { sector: 'ALL' });
+  const secMgrArmyKey = beforeTargets.participants.find((p) => p.roleKind === 'sector_manager' && p.sectorName === 'الجيش')!.participantKey;
+  const repArmyKey = beforeTargets.participants.find((p) => p.roleKind === 'sales_rep' && p.sectorName === 'الجيش')!.participantKey;
+  const repDirectKey = beforeTargets.participants.find((p) => p.roleKind === 'sales_rep' && p.sectorName === 'التوريد المباشر')!.participantKey;
+  const repTopKey = beforeTargets.participants.find((p) => p.roleKind === 'sales_rep' && p.sectorName === 'التوب ريتيل')!.participantKey;
+
+  saveCompetitionTargets(dmArmyDb, daComp.id, [
+    { participantKey: repDirectKey, industrialTargetQty: 40, commercialTargetQty: 0 },
+    { participantKey: secMgrArmyKey, industrialTargetQty: 20, commercialTargetQty: 0 },
+    { participantKey: repArmyKey, industrialTargetQty: 15, commercialTargetQty: 48 },
+    { participantKey: repTopKey, industrialTargetQty: 8, commercialTargetQty: 0 },
+  ]);
+
+  const daAll = getCompetitionAnalytics(dmArmyDb, daAdmin, daComp.id, { sector: 'ALL' });
+  const daDmRows = daAll.participants.filter((p) => p.roleKind === 'department_manager');
+  assert.equal(daDmRows.length, 1, 'Multi-sector DEPT_MGR remains a single combined row');
+  const daDm = daDmRows[0];
+  assert.deepEqual(daDm.managedSectors, ['التوريد المباشر', 'الجيش', 'التوب ريتيل']);
+  // Distinct Army group labels are separated into extraGroups instead of being zeroed or wrongly merged:
+  // Direct (20) + Top (4) = 24 in Group 1; Army G1 (10) & Army G2 (24) in extraGroups!
+  assert.equal(daDm.industrialSoldQty, 24);
+  assert.equal(daDm.commercialSoldQty, 0);
+  assert.equal(daDm.soldStandardQty, 58);
+  assert.equal(daDm.industrialTargetQty, 48);
+  assert.equal(daDm.commercialTargetQty, 0);
+  assert.equal(daDm.targetQty, 116);
+  assert.equal(daDm.industrialAchievementPct, 50);
+  const daArmyExtra1 = daDm.extraGroups?.find((eg) => eg.label === 'مجموعة جيش 1');
+  const daArmyExtra2 = daDm.extraGroups?.find((eg) => eg.label === 'مجموعة جيش 2');
+  assert.equal(daArmyExtra1?.soldQty, 10);
+  assert.equal(daArmyExtra1?.targetQty, 20);
+  assert.equal(daArmyExtra1?.achievementPct, 50);
+  assert.equal(daArmyExtra2?.soldQty, 24);
+  assert.equal(daArmyExtra2?.targetQty, 48);
+  assert.equal(daArmyExtra2?.achievementPct, 50);
+  assert.equal(daDm.achievedItems?.some((i) => i.sectorName === 'الجيش' && i.itemCode === 'DA-ARMY-G2'), true);
+
+  // Filtered to الجيش alone: still shows Army G1 (10/20 = 50%) & G2 (24/48 = 50%) as 2 groups (no extraGroups)
+  const daArmyOnly = getCompetitionAnalytics(dmArmyDb, daAdmin, daComp.id, { sector: 'الجيش' });
+  const daDmArmy = daArmyOnly.participants.find((p) => p.roleKind === 'department_manager')!;
+  assert.equal(daDmArmy.industrialSoldQty, 10);
+  assert.equal(daDmArmy.commercialSoldQty, 24);
+  assert.equal(daDmArmy.industrialTargetQty, 20);
+  assert.equal(daDmArmy.commercialTargetQty, 48);
+  assert.equal(daDmArmy.industrialAchievementPct, 50);
+  assert.equal(daDmArmy.commercialAchievementPct, 50);
+  assert.equal(daArmyOnly.groupDefinitions?.extraGroups.length, 0);
+  assert.equal(daArmyOnly.competition?.sectorGroupLabels?.['الجيش']?.group2Label, 'مجموعة جيش 2');
+
+  // ------------------------------------------------------------------
+  // 52. Multi-Sector Group 3 Promotion ("بسكويت بالتمر انواع 5ج" for الجيش alongside shared G1 & Direct/TopRetail G2)
+  // ------------------------------------------------------------------
+  const g3Comp = createCompetition(
+    dmArmyDb,
+    { id: 1 },
+    {
+      name: 'مسابقة المجموعات الثلاث',
+      group1Label: 'كرواسون انواع طعوم',
+      group2Label: 'الكبوس شاى 200 جم انواع',
+      sectorGroupLabels: {
+        الجيش: { group1Label: '', group2Label: 'بسكويت بالتمر انواع 5ج' },
+      },
+      items: [
+        // Direct Supply: G1 = DA-1 (x2), G2 (الكبوس) = DA-TOP-1 (Wait: add sales below via DA-1/DA-TOP-1/DA-ARMY-G2)
+        // Re-use existing DA-1, DA-TOP-1, DA-ARMY-G2:
+        // Direct Supply sold DA-1 = 10*2 = 20 (G1). Make DA-1 in Army = 5*2 = 10 (G1).
+        // Make DA-TOP-1 in Top Retail = 4*3 = 12 (G2: الكبوس), and DA-ARMY-G2 in Army = 8*3 = 24 (G3: بسكويت بالتمر)
+        { sector: 'التوريد المباشر', itemCode: 'DA-1', itemName: 'كرواسون', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'التوب ريتيل', itemCode: 'DA-TOP-1', itemName: 'الكبوس شاى', equivalentFactor: 3, itemGroup: 2 },
+        { sector: 'الجيش', itemCode: 'DA-1', itemName: 'كرواسون', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'الجيش', itemCode: 'DA-ARMY-G2', itemName: 'بسكويت بالتمر انواع 5ج', equivalentFactor: 3, itemGroup: 2 },
+      ],
+    }
+  );
+
+  saveCompetitionTargets(dmArmyDb, g3Comp.id, [
+    { participantKey: repDirectKey, industrialTargetQty: 40, commercialTargetQty: 10 },
+    { participantKey: repTopKey, industrialTargetQty: 0, commercialTargetQty: 24 },
+    { participantKey: secMgrArmyKey, industrialTargetQty: 20, commercialTargetQty: 0 },
+    { participantKey: repArmyKey, industrialTargetQty: 15, commercialTargetQty: 48 },
+  ]);
+
+  const g3All = getCompetitionAnalytics(dmArmyDb, daAdmin, g3Comp.id, { sector: 'ALL' });
+  assert.equal(g3All.groupDefinitions?.group1Label, 'كرواسون انواع طعوم');
+  assert.equal(g3All.groupDefinitions?.group2Label, 'الكبوس شاى 200 جم انواع');
+  assert.equal(g3All.groupDefinitions?.extraGroups.length, 1);
+  const g3Def = g3All.groupDefinitions!.extraGroups[0];
+  assert.equal(g3Def.label, 'بسكويت بالتمر انواع 5ج');
+  assert.equal(g3Def.slot, 2);
+  assert.deepEqual(g3Def.sectors, ['الجيش']);
+
+  const g3Dm = g3All.participants.find((p) => p.roleKind === 'department_manager')!;
+  // Group 1 (كرواسون): Direct (20) + Army (10) = 30; Target = Direct(40) + Army(20) = 60 -> 50%
+  assert.equal(g3Dm.industrialSoldQty, 30);
+  assert.equal(g3Dm.industrialTargetQty, 60);
+  assert.equal(g3Dm.industrialAchievementPct, 50);
+  // Group 2 (الكبوس شاى 200 جم انواع): Top Retail (12); Target = Direct(10) + Top(24) = 34 -> 35.29% (NOT mixed with Army!)
+  assert.equal(g3Dm.commercialSoldQty, 12);
+  assert.equal(g3Dm.commercialTargetQty, 34);
+  assert.equal(g3Dm.commercialAchievementPct, 35.29);
+  // Group 3 (بسكويت بالتمر انواع 5ج): Army G2 = 24; Target = 48 -> 50%
+  assert.equal(g3Dm.extraGroups?.length, 1);
+  assert.equal(g3Dm.extraGroups![0].label, 'بسكويت بالتمر انواع 5ج');
+  assert.equal(g3Dm.extraGroups![0].applicable, true);
+  assert.equal(g3Dm.extraGroups![0].soldQty, 24);
+  assert.equal(g3Dm.extraGroups![0].targetQty, 48);
+  assert.equal(g3Dm.extraGroups![0].achievementPct, 50);
+  // Overall row totals = G1 + G2 + G3
+  assert.equal(g3Dm.soldStandardQty, 66);
+  assert.equal(g3Dm.targetQty, 142);
+
+  // Army Rep row: Group 2 (الكبوس) is N/A, Group 3 (بسكويت بالتمر) is applicable and holds 24 / 48 (50%)
+  const g3ArmyRep = g3All.participants.find((p) => p.participantKey === repArmyKey)!;
+  assert.equal(g3ArmyRep.industrialApplicable, true);
+  assert.equal(g3ArmyRep.commercialApplicable, false);
+  assert.equal(g3ArmyRep.extraGroups![0].applicable, true);
+  assert.equal(g3ArmyRep.extraGroups![0].soldQty, 24);
+  assert.equal(g3ArmyRep.extraGroups![0].targetQty, 48);
+  assert.equal(g3ArmyRep.extraGroups![0].achievementPct, 50);
+
+  // Top Retail Rep row: Group 2 (الكبوس) is applicable, Group 3 (بسكويت بالتمر) is N/A
+  const g3TopRep = g3All.participants.find((p) => p.participantKey === repTopKey)!;
+  assert.equal(g3TopRep.commercialApplicable, true);
+  assert.equal(g3TopRep.commercialSoldQty, 12);
+  assert.equal(g3TopRep.extraGroups![0].applicable, false);
+
+  // Summary matches DEPT_MGR totals across all 3 groups
+  assert.equal(g3All.summary.totalIndustrialSoldQty, 30);
+  assert.equal(g3All.summary.totalIndustrialTargetQty, 60);
+  assert.equal(g3All.summary.totalCommercialSoldQty, 12);
+  assert.equal(g3All.summary.totalCommercialTargetQty, 34);
+  assert.equal(g3All.summary.extraGroups?.length, 1);
+  assert.equal(g3All.summary.extraGroups![0].label, 'بسكويت بالتمر انواع 5ج');
+  assert.equal(g3All.summary.extraGroups![0].itemCount, 1);
+  assert.equal(g3All.summary.extraGroups![0].soldQty, 24);
+  assert.equal(g3All.summary.extraGroups![0].targetQty, 48);
+  assert.equal(g3All.summary.extraGroups![0].achievementPct, 50);
+  assert.equal(g3All.summary.totalStandardSoldQty, 66);
+  assert.equal(g3All.summary.totalTargetQty, 142);
+
+  // ------------------------------------------------------------------
+  // 53. Dynamic Label-Driven Partitioning Edge Cases:
+  //     a) Per-sector overrides without global label + inactive 4th sector spawns NO phantom extra group
+  //     b) Cross-slot identical label merging (Army swaps slot 1/slot 2 labels & still merges by label!)
+  //     c) Identical 2 groups across all sectors hides Group 3+ completely
+  // ------------------------------------------------------------------
+  dmArmyDb
+    .prepare(
+      `INSERT INTO branches (batch_id, branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name)
+       VALUES ((SELECT MAX(id) FROM import_batches WHERE status = 'active'), 'B-INACTIVE', 'فرع خامل', 'قطاع خامل', 0, '', '', '', '', '')`
+    )
+    .run();
+
+  const dynComp = createCompetition(
+    dmArmyDb,
+    { id: 1 },
+    {
+      name: 'مسابقة المسميات الديناميكية',
+      sectorGroupLabels: {
+        'التوريد المباشر': { group1Label: 'كرواسون انواع طعوم', group2Label: 'الكبوس شاى 200 جم انواع' },
+        'التوب ريتيل': { group1Label: 'كرواسون انواع طعوم', group2Label: 'الكبوس شاى 200 جم انواع' },
+        // Army puts unique group in slot 1 & shared Group 1 label in slot 2!
+        الجيش: { group1Label: 'بسكويت بالتمر انواع 5ج', group2Label: 'كرواسون انواع طعوم' },
+      },
+      items: [
+        { sector: 'التوريد المباشر', itemCode: 'DA-1', itemName: 'كرواسون', equivalentFactor: 2, itemGroup: 1 },
+        { sector: 'التوب ريتيل', itemCode: 'DA-TOP-1', itemName: 'الكبوس شاى', equivalentFactor: 3, itemGroup: 2 },
+        { sector: 'الجيش', itemCode: 'DA-ARMY-G2', itemName: 'بسكويت بالتمر انواع 5ج', equivalentFactor: 3, itemGroup: 1 },
+        { sector: 'الجيش', itemCode: 'DA-1', itemName: 'كرواسون', equivalentFactor: 2, itemGroup: 2 },
+      ],
+    }
+  );
+
+  saveCompetitionTargets(dmArmyDb, dynComp.id, [
+    { participantKey: repDirectKey, industrialTargetQty: 40, commercialTargetQty: 10 },
+    { participantKey: repTopKey, industrialTargetQty: 0, commercialTargetQty: 24 },
+    { participantKey: secMgrArmyKey, industrialTargetQty: 0, commercialTargetQty: 20 },
+    { participantKey: repArmyKey, industrialTargetQty: 48, commercialTargetQty: 15 },
+  ]);
+
+  const dynAll = getCompetitionAnalytics(dmArmyDb, daAdmin, dynComp.id, { sector: 'ALL' });
+  assert.equal(dynAll.groupDefinitions?.group1Label, 'كرواسون انواع طعوم');
+  assert.equal(dynAll.groupDefinitions?.group2Label, 'الكبوس شاى 200 جم انواع');
+  assert.equal(dynAll.groupDefinitions?.group1SectorSlots?.['الجيش'], 2);
+  // Inactive 4th sector must NOT spawn a phantom extra group
+  assert.equal(dynAll.groupDefinitions?.extraGroups.length, 1);
+  assert.equal(dynAll.groupDefinitions?.extraGroups[0].label, 'بسكويت بالتمر انواع 5ج');
+  assert.equal(dynAll.groupDefinitions?.extraGroups[0].sectorSlots?.['الجيش'], 1);
+
+  const dynDm = dynAll.participants.find((p) => p.roleKind === 'department_manager')!;
+  // Group 1 (كرواسون): Direct (slot 1: 20) + Army (slot 2: 10) = 30; Target = 40 + 20 = 60 -> 50%
+  assert.equal(dynDm.industrialSoldQty, 30);
+  assert.equal(dynDm.industrialTargetQty, 60);
+  assert.equal(dynDm.industrialAchievementPct, 50);
+  // Group 2 (الكبوس شاى): Top Retail (12), Target = 10 + 24 = 34 -> 35.29%
+  assert.equal(dynDm.commercialSoldQty, 12);
+  assert.equal(dynDm.commercialTargetQty, 34);
+  assert.equal(dynDm.commercialAchievementPct, 35.29);
+  // Group 3 (بسكويت بالتمر): Army (slot 1: 24), Target = 48 -> 50%
+  assert.equal(dynDm.extraGroups?.length, 1);
+  assert.equal(dynDm.extraGroups![0].label, 'بسكويت بالتمر انواع 5ج');
+  assert.equal(dynDm.extraGroups![0].soldQty, 24);
+  assert.equal(dynDm.extraGroups![0].targetQty, 48);
+  assert.equal(dynDm.extraGroups![0].achievementPct, 50);
+
+  // Clearing per-sector overrides so all sectors share the same 2 groups automatically hides Group 3
+  updateCompetition(dmArmyDb, dynComp.id, {
+    group1Label: 'كرواسون انواع طعوم',
+    group2Label: 'الكبوس شاى 200 جم انواع',
+    sectorGroupLabels: {},
+  });
+  const dynUnified = getCompetitionAnalytics(dmArmyDb, daAdmin, dynComp.id, { sector: 'ALL' });
+  assert.equal(dynUnified.groupDefinitions?.extraGroups.length, 0);
+  assert.equal(dynUnified.summary.extraGroups, undefined);
+
+  dmArmyDb.close();
+  fs.rmSync(dmArmyTmpDir, { recursive: true, force: true });
+
+  console.log('All Sales BI Engine tests PASSED (53/53 assertion groups verified).');
 }
 
 runTests();

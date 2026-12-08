@@ -609,6 +609,35 @@ export interface CompetitionSummary {
   updatedAt: string;
 }
 
+export interface CompetitionExtraGroupDefinition {
+  key: string;
+  label: string;
+  slot: 1 | 2;
+  sectors: string[];
+  sectorSlots?: Record<string, 1 | 2>;
+}
+
+export interface CompetitionExtraGroupMetric {
+  key: string;
+  label: string;
+  slot: 1 | 2;
+  applicable: boolean;
+  soldQty: number;
+  targetQty: number;
+  achievementPct: number | null;
+}
+
+export interface CompetitionExtraGroupSummary {
+  key: string;
+  label: string;
+  slot: 1 | 2;
+  sectors: string[];
+  itemCount: number;
+  soldQty: number;
+  targetQty: number;
+  achievementPct: number | null;
+}
+
 export interface CompetitionParticipantRow {
   participantKey: string;
   employeeCode: string;
@@ -629,6 +658,9 @@ export interface CompetitionParticipantRow {
   commercialTargetQty: number;
   industrialAchievementPct: number | null;
   commercialAchievementPct: number | null;
+  industrialApplicable?: boolean;
+  commercialApplicable?: boolean;
+  extraGroups?: CompetitionExtraGroupMetric[];
   achievedItems?: CompetitionParticipantItemBreakdown[];
 }
 
@@ -638,6 +670,15 @@ export interface CompetitionAnalyticsResponse {
   catalogItems: CompetitionCatalogItem[];
   participants: CompetitionParticipantRow[];
   availableSectors?: string[];
+  groupDefinitions?: {
+    group1Label: string;
+    group2Label: string;
+    group1Sectors: string[];
+    group2Sectors: string[];
+    group1SectorSlots?: Record<string, 1 | 2>;
+    group2SectorSlots?: Record<string, 1 | 2>;
+    extraGroups: CompetitionExtraGroupDefinition[];
+  };
   summary: {
     totalSelectedItems: number;
     totalTeamMembers: number;
@@ -650,6 +691,9 @@ export interface CompetitionAnalyticsResponse {
     totalCommercialTargetQty: number;
     industrialAchievementPct: number | null;
     commercialAchievementPct: number | null;
+    group1ItemCount?: number;
+    group2ItemCount?: number;
+    extraGroups?: CompetitionExtraGroupSummary[];
   };
 }
 

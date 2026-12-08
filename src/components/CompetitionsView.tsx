@@ -17,6 +17,8 @@ import type {
   ClassAType,
   CompetitionAnalyticsResponse,
   CompetitionCatalogItem,
+  CompetitionExtraGroupDefinition,
+  CompetitionExtraGroupMetric,
   CompetitionItemConfig,
   CompetitionParticipantRow,
   CompetitionSectorGroupLabels,
@@ -29,6 +31,7 @@ import {
   exportToExcel,
   exportToPdf,
   type ExportColumn,
+  type ExportRowData,
 } from '../utils/exporters';
 import { formatNum } from '../utils/format';
 import { parseSectorFilter } from '../utils/sector-filter';
@@ -56,7 +59,10 @@ type SortKey =
   | 'industrialTargetQty'
   | 'commercialTargetQty'
   | 'industrialAchievementPct'
-  | 'commercialAchievementPct';
+  | 'commercialAchievementPct'
+  | `extraSold:${string}`
+  | `extraTarget:${string}`
+  | `extraAch:${string}`;
 
 interface TargetSplitDraft {
   ind: string;
@@ -157,6 +163,35 @@ function getSectorItemCategoryLabel(cat: CompetitionCatalogItem | undefined, sel
   return cat.chainsCategory || cat.topRetailCategory || cat.armyCategory || '';
 }
 
+function getRowRawSlotTargets(
+  p: CompetitionParticipantRow,
+  groupDefs?: CompetitionAnalyticsResponse['groupDefinitions']
+): { slot1: number; slot2: number } {
+  const sec = p.sectorName;
+  const g1Slot = sec && groupDefs?.group1SectorSlots?.[sec];
+  const g2Slot = sec && groupDefs?.group2SectorSlots?.[sec];
+
+  const getValForRawSlot = (rawSlot: 1 | 2): number | undefined => {
+    if (g1Slot === rawSlot && p.industrialApplicable !== false) return p.industrialTargetQty ?? 0;
+    if (g2Slot === rawSlot && p.commercialApplicable !== false) return p.commercialTargetQty ?? 0;
+    const extraDef = groupDefs?.extraGroups?.find(
+      (d) => (d.sectorSlots?.[sec] ?? (d.sectors.includes(sec) ? d.slot : undefined)) === rawSlot
+    );
+    if (extraDef) {
+      const m = p.extraGroups?.find((eg) => eg.key === extraDef.key && eg.applicable);
+      if (m) return m.targetQty;
+    }
+    const fallbackExtra = p.extraGroups?.find((eg) => eg.slot === rawSlot && eg.applicable);
+    if (fallbackExtra) return fallbackExtra.targetQty;
+    return undefined;
+  };
+
+  return {
+    slot1: getValForRawSlot(1) ?? (p.industrialApplicable !== false ? (p.industrialTargetQty ?? 0) : 0),
+    slot2: getValForRawSlot(2) ?? (p.commercialApplicable !== false ? (p.commercialTargetQty ?? 0) : 0),
+  };
+}
+
 function computeSectorRollupSplitFromList(
   rows: Array<{
     roleKind: CompetitionParticipantRow['roleKind'];
@@ -187,18 +222,8 @@ function computeSectorRollupSplitFromList(
     }
   }
 
-  if (secMgrInd > 0 || secMgrCom > 0) {
-    const ind = roundQty(secMgrInd);
-    const com = roundQty(secMgrCom);
-    return { ind, com, total: roundQty(ind + com) };
-  }
-  if (supInd > 0 || supCom > 0) {
-    const ind = roundQty(supInd);
-    const com = roundQty(supCom);
-    return { ind, com, total: roundQty(ind + com) };
-  }
-  const ind = roundQty(repInd);
-  const com = roundQty(repCom);
+  const ind = roundQty(secMgrInd > 0 ? secMgrInd : supInd > 0 ? supInd : repInd);
+  const com = roundQty(secMgrCom > 0 ? secMgrCom : supCom > 0 ? supCom : repCom);
   return { ind, com, total: roundQty(ind + com) };
 }
 
@@ -308,14 +333,15 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     }
   }, [competition?.id, competition?.updatedAt, isAdmin]);
 
-  // Sync local dual target drafts when participants load/refresh
+  // Sync local dual target drafts when participants load/refresh (preserving slot 1/2 even when mapped to Group 3+)
   useEffect(() => {
     const next: Record<string, TargetSplitDraft> = {};
     for (const p of participants) {
       if (!p.isAutoTarget) {
+        const rawSlots = getRowRawSlotTargets(p);
         next[p.participantKey] = {
-          ind: String(p.industrialTargetQty ?? 0),
-          com: String(p.commercialTargetQty ?? 0),
+          ind: String(rawSlots.slot1),
+          com: String(rawSlots.slot2),
         };
       }
     }
@@ -411,18 +437,6 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     });
   }, [selectedItemDrafts, selectedSector]);
 
-  const selectedGroupCounts = useMemo(() => {
-    let group1 = 0;
-    let group2 = 0;
-    for (const it of visibleSelectedDrafts) {
-      const cat = catalogByCode.get(it.itemCode);
-      const effGroup = resolveEffectiveItemGroup(it.itemGroup, cat?.classAType);
-      if (effGroup === 1) group1++;
-      else if (effGroup === 2) group2++;
-    }
-    return { group1, group2 };
-  }, [visibleSelectedDrafts, catalogByCode]);
-
   const baseCompGroup1Label = useMemo(
     () => resolveGroupLabelText(compGroup1Draft, DEFAULT_GROUP1_LABEL),
     [compGroup1Draft]
@@ -444,6 +458,54 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     return { g1: baseCompGroup1Label, g2: baseCompGroup2Label };
   };
 
+  const extraGroupDefs = useMemo<CompetitionExtraGroupDefinition[]>(() => {
+    const serverDefs = data?.groupDefinitions?.extraGroups ?? [];
+    if (serverDefs.length === 0) return [];
+    return serverDefs.map((def) => {
+      if (!labelsDirty || def.sectors.length === 0) return def;
+      const sampleSec = def.sectors[0];
+      const sampleSlot = def.sectorSlots?.[sampleSec] ?? def.slot;
+      const ov = sectorGroupLabelsDraft[sampleSec];
+      if (!ov) return def;
+      const liveLabel =
+        sampleSlot === 1
+          ? resolveGroupLabelText(ov.group1Label, baseCompGroup1Label)
+          : resolveGroupLabelText(ov.group2Label, baseCompGroup2Label);
+      return liveLabel === def.label ? def : { ...def, label: liveLabel };
+    });
+  }, [data?.groupDefinitions?.extraGroups, labelsDirty, sectorGroupLabelsDraft, baseCompGroup1Label, baseCompGroup2Label]);
+
+  const group1SectorSlots = useMemo<Record<string, 1 | 2>>(() => {
+    const serverSlots = data?.groupDefinitions?.group1SectorSlots;
+    if (serverSlots) return serverSlots;
+    const out: Record<string, 1 | 2> = {};
+    for (const sec of data?.groupDefinitions?.group1Sectors ?? []) out[sec] = 1;
+    return out;
+  }, [data?.groupDefinitions?.group1SectorSlots, data?.groupDefinitions?.group1Sectors]);
+
+  const group2SectorSlots = useMemo<Record<string, 1 | 2>>(() => {
+    const serverSlots = data?.groupDefinitions?.group2SectorSlots;
+    if (serverSlots) return serverSlots;
+    const out: Record<string, 1 | 2> = {};
+    for (const sec of data?.groupDefinitions?.group2Sectors ?? []) out[sec] = 2;
+    return out;
+  }, [data?.groupDefinitions?.group2SectorSlots, data?.groupDefinitions?.group2Sectors]);
+
+  const resolveSlotDest = useMemo(() => {
+    return (sec: string, rawSlot: 1 | 2): { kind: 'primary1' } | { kind: 'primary2' } | { kind: 'extra'; key: string } => {
+      if (!sec || extraGroupDefs.length === 0) {
+        return rawSlot === 1 ? { kind: 'primary1' } : { kind: 'primary2' };
+      }
+      if (group1SectorSlots[sec] === rawSlot) return { kind: 'primary1' };
+      if (group2SectorSlots[sec] === rawSlot) return { kind: 'primary2' };
+      const matchingExtra = extraGroupDefs.find(
+        (d) => (d.sectorSlots?.[sec] ?? (d.sectors.includes(sec) ? d.slot : undefined)) === rawSlot
+      );
+      if (matchingExtra) return { kind: 'extra', key: matchingExtra.key };
+      return rawSlot === 1 ? { kind: 'primary1' } : { kind: 'primary2' };
+    };
+  }, [extraGroupDefs, group1SectorSlots, group2SectorSlots]);
+
   const { displayGroup1Label, displayGroup2Label } = useMemo(() => {
     const parsed = parseSectorFilter(selectedSector);
     if (parsed.mode === 'MULTI' && parsed.sectors.length === 1) {
@@ -455,11 +517,40 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         };
       }
     }
+    if (!labelsDirty && data?.groupDefinitions) {
+      return {
+        displayGroup1Label: data.groupDefinitions.group1Label || baseCompGroup1Label,
+        displayGroup2Label: data.groupDefinitions.group2Label || baseCompGroup2Label,
+      };
+    }
     return {
       displayGroup1Label: baseCompGroup1Label,
       displayGroup2Label: baseCompGroup2Label,
     };
-  }, [selectedSector, sectorGroupLabelsDraft, baseCompGroup1Label, baseCompGroup2Label]);
+  }, [selectedSector, sectorGroupLabelsDraft, baseCompGroup1Label, baseCompGroup2Label, labelsDirty, data?.groupDefinitions]);
+
+  const selectedGroupCounts = useMemo(() => {
+    let group1 = 0;
+    let group2 = 0;
+    const extraCounts: Record<string, number> = {};
+    for (const def of extraGroupDefs) {
+      extraCounts[def.key] = 0;
+    }
+    for (const it of visibleSelectedDrafts) {
+      const cat = catalogByCode.get(it.itemCode);
+      const effGroup = resolveEffectiveItemGroup(it.itemGroup, cat?.classAType);
+      if (effGroup !== 1 && effGroup !== 2) continue;
+      const dest = resolveSlotDest(it.sector || '', effGroup);
+      if (dest.kind === 'primary1') {
+        group1++;
+      } else if (dest.kind === 'primary2') {
+        group2++;
+      } else {
+        extraCounts[dest.key] = (extraCounts[dest.key] ?? 0) + 1;
+      }
+    }
+    return { group1, group2, extraCounts };
+  }, [visibleSelectedDrafts, catalogByCode, extraGroupDefs, resolveSlotDest]);
 
   const activeSectorHasCustomLabels = Object.prototype.hasOwnProperty.call(
     sectorGroupLabelsDraft,
@@ -688,9 +779,9 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       });
       setLabelsDirty(false);
       onRefresh();
-      setFeedback({ type: 'success', text: 'تم حفظ مسميات المجموعتين وانعكاسها على كامل الشاشة والتصدير' });
+      setFeedback({ type: 'success', text: 'تم حفظ مسميات المجموعات وانعكاسها على كامل الشاشة والتصدير' });
     } catch (err) {
-      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حفظ مسميات المجموعتين' });
+      setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حفظ مسميات المجموعات' });
     } finally {
       setBusyAction(false);
     }
@@ -794,21 +885,30 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     for (const p of participants) {
       if (p.isAutoTarget) continue;
       const draft = targetDrafts[p.participantKey];
-      const rawInd = (draft?.ind ?? String(p.industrialTargetQty ?? 0)).trim();
-      const rawCom = (draft?.com ?? String(p.commercialTargetQty ?? 0)).trim();
+      const rawSlots = getRowRawSlotTargets(p, data?.groupDefinitions);
+      const rawInd = (draft?.ind ?? String(rawSlots.slot1)).trim();
+      const rawCom = (draft?.com ?? String(rawSlots.slot2)).trim();
       const parsedInd = rawInd === '' ? 0 : Number(rawInd);
       const parsedCom = rawCom === '' ? 0 : Number(rawCom);
+      const getSlotLabel = (rawSlot: 1 | 2): string => {
+        const dest = resolveSlotDest(p.sectorName, rawSlot);
+        if (dest.kind === 'primary1') return displayGroup1Label;
+        if (dest.kind === 'primary2') return displayGroup2Label;
+        return extraGroupDefs.find((d) => d.key === dest.key)?.label ?? (rawSlot === 1 ? displayGroup1Label : displayGroup2Label);
+      };
+      const slot1Label = getSlotLabel(1);
+      const slot2Label = getSlotLabel(2);
       if (!Number.isFinite(parsedInd) || parsedInd < 0) {
         setFeedback({
           type: 'error',
-          text: `قيمة ${prefixMetricLabel('هدف ', displayGroup1Label)} غير صالحة للمشارك ${p.employeeName}`,
+          text: `قيمة ${prefixMetricLabel('هدف ', slot1Label)} غير صالحة للمشارك ${p.employeeName}`,
         });
         return;
       }
       if (!Number.isFinite(parsedCom) || parsedCom < 0) {
         setFeedback({
           type: 'error',
-          text: `قيمة ${prefixMetricLabel('هدف ', displayGroup2Label)} غير صالحة للمشارك ${p.employeeName}`,
+          text: `قيمة ${prefixMetricLabel('هدف ', slot2Label)} غير صالحة للمشارك ${p.employeeName}`,
         });
         return;
       }
@@ -828,9 +928,14 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       });
       setTargetsDirty(false);
       onRefresh();
+      const allGroupLabels = [
+        displayGroup1Label,
+        displayGroup2Label,
+        ...extraGroupDefs.map((d) => d.label),
+      ].join(' و');
       setFeedback({
         type: 'success',
-        text: `تم حفظ أهداف ${displayGroup1Label} و${displayGroup2Label} وتحديث إجماليات مديري الإدارات`,
+        text: `تم حفظ أهداف ${allGroupLabels} وتحديث إجماليات مديري الإدارات`,
       });
     } catch (err) {
       setFeedback({ type: 'error', text: err instanceof Error ? err.message : 'تعذر حفظ الأهداف الكمية' });
@@ -839,17 +944,28 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     }
   };
 
-  // Compute live participants with instant client-side recalculation for dual targets, %s, and مدير إدارة rollup
+  // Compute live participants with instant client-side recalculation for all group targets, %s, and مدير إدارة rollup
   const liveParticipants = useMemo(() => {
     const subRowsOld = participants.filter((p) => !p.isAutoTarget);
+    const subRowsOldForRollup = subRowsOld.map((p) => {
+      const slots = getRowRawSlotTargets(p, data?.groupDefinitions);
+      return {
+        roleKind: p.roleKind,
+        sectorName: p.sectorName,
+        industrialTargetQty: slots.slot1,
+        commercialTargetQty: slots.slot2,
+      };
+    });
+
     const subRowsNew = subRowsOld.map((p) => {
       const draft = targetDrafts[p.participantKey];
+      const rawSlots = getRowRawSlotTargets(p, data?.groupDefinitions);
       const rawInd = draft?.ind;
       const rawCom = draft?.com;
-      const parsedInd = rawInd === undefined ? p.industrialTargetQty : rawInd.trim() === '' ? 0 : Number(rawInd);
-      const parsedCom = rawCom === undefined ? p.commercialTargetQty : rawCom.trim() === '' ? 0 : Number(rawCom);
-      const validInd = Number.isFinite(parsedInd) && parsedInd >= 0 ? roundQty(parsedInd) : p.industrialTargetQty;
-      const validCom = Number.isFinite(parsedCom) && parsedCom >= 0 ? roundQty(parsedCom) : p.commercialTargetQty;
+      const parsedInd = rawInd === undefined ? rawSlots.slot1 : rawInd.trim() === '' ? 0 : Number(rawInd);
+      const parsedCom = rawCom === undefined ? rawSlots.slot2 : rawCom.trim() === '' ? 0 : Number(rawCom);
+      const validInd = Number.isFinite(parsedInd) && parsedInd >= 0 ? roundQty(parsedInd) : rawSlots.slot1;
+      const validCom = Number.isFinite(parsedCom) && parsedCom >= 0 ? roundQty(parsedCom) : rawSlots.slot2;
       return {
         ...p,
         liveIndTarget: validInd,
@@ -865,7 +981,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     const sectorsInView = Array.from(new Set(subRowsOld.map((r) => r.sectorName).filter(Boolean)));
     const deltaBySector = new Map<string, { ind: number; com: number }>();
     for (const sec of sectorsInView) {
-      const oldRoll = computeSectorRollupSplitFromList(subRowsOld, sec);
+      const oldRoll = computeSectorRollupSplitFromList(subRowsOldForRollup, sec);
       const newRoll = computeSectorRollupSplitFromList(
         subRowsNew.map((r) => ({
           roleKind: r.roleKind,
@@ -882,31 +998,87 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     }
 
     return participants.map((p) => {
-      let industrialTargetQty = p.industrialTargetQty;
-      let commercialTargetQty = p.commercialTargetQty;
+      const indApplicable = p.industrialApplicable !== false;
+      const comApplicable = p.commercialApplicable !== false;
+      let industrialTargetQty = indApplicable ? p.industrialTargetQty : 0;
+      let commercialTargetQty = comApplicable ? p.commercialTargetQty : 0;
+      let nextExtraGroups: CompetitionExtraGroupMetric[] | undefined = p.extraGroups;
+
       if (p.isAutoTarget) {
         let deltaInd = 0;
         let deltaCom = 0;
+        const deltaExtraByKey = new Map<string, number>();
+        const applyManagedDelta = (
+          dest: ReturnType<typeof resolveSlotDest>,
+          deltaVal: number
+        ) => {
+          if (dest.kind === 'primary1') {
+            deltaInd += deltaVal;
+          } else if (dest.kind === 'primary2') {
+            deltaCom += deltaVal;
+          } else {
+            deltaExtraByKey.set(dest.key, (deltaExtraByKey.get(dest.key) ?? 0) + deltaVal);
+          }
+        };
+
         for (const sec of p.managedSectors) {
           const d = deltaBySector.get(sec);
-          if (d) {
-            deltaInd += d.ind;
-            deltaCom += d.com;
-          }
+          if (!d) continue;
+          applyManagedDelta(resolveSlotDest(sec, 1), d.ind);
+          applyManagedDelta(resolveSlotDest(sec, 2), d.com);
         }
-        industrialTargetQty = Math.max(0, roundQty(p.industrialTargetQty + deltaInd));
-        commercialTargetQty = Math.max(0, roundQty(p.commercialTargetQty + deltaCom));
+        industrialTargetQty = indApplicable ? Math.max(0, roundQty(p.industrialTargetQty + deltaInd)) : 0;
+        commercialTargetQty = comApplicable ? Math.max(0, roundQty(p.commercialTargetQty + deltaCom)) : 0;
+
+        if (p.extraGroups && p.extraGroups.length > 0) {
+          nextExtraGroups = p.extraGroups.map((eg) => {
+            const matchingLabel = extraGroupDefs.find((d) => d.key === eg.key)?.label ?? eg.label;
+            if (!eg.applicable) {
+              return matchingLabel === eg.label ? eg : { ...eg, label: matchingLabel };
+            }
+            const nextTarget = Math.max(0, roundQty(eg.targetQty + (deltaExtraByKey.get(eg.key) ?? 0)));
+            return {
+              ...eg,
+              label: matchingLabel,
+              targetQty: nextTarget,
+              achievementPct: safeAchievementPct(eg.soldQty, nextTarget),
+            };
+          });
+        }
       } else {
         const split = newSplitByKey.get(p.participantKey);
         if (split) {
-          industrialTargetQty = split.ind;
-          commercialTargetQty = split.com;
+          const pG1Slot = group1SectorSlots[p.sectorName] ?? 1;
+          const pG2Slot = group2SectorSlots[p.sectorName] ?? 2;
+          industrialTargetQty = indApplicable ? (pG1Slot === 1 ? split.ind : split.com) : 0;
+          commercialTargetQty = comApplicable ? (pG2Slot === 1 ? split.ind : split.com) : 0;
+          if (p.extraGroups && p.extraGroups.length > 0) {
+            nextExtraGroups = p.extraGroups.map((eg) => {
+              const def = extraGroupDefs.find((d) => d.key === eg.key);
+              const matchingLabel = def?.label ?? eg.label;
+              if (!eg.applicable) {
+                return matchingLabel === eg.label ? eg : { ...eg, label: matchingLabel };
+              }
+              const rawSlot = def?.sectorSlots?.[p.sectorName] ?? eg.slot;
+              const nextTarget = rawSlot === 1 ? split.ind : split.com;
+              return {
+                ...eg,
+                label: matchingLabel,
+                targetQty: nextTarget,
+                achievementPct: safeAchievementPct(eg.soldQty, nextTarget),
+              };
+            });
+          }
         }
       }
 
+      const extraTargetSum = (nextExtraGroups ?? []).reduce(
+        (acc, eg) => acc + (eg.applicable ? eg.targetQty : 0),
+        0
+      );
       const targetQty =
-        industrialTargetQty > 0 || commercialTargetQty > 0
-          ? roundQty(industrialTargetQty + commercialTargetQty)
+        industrialTargetQty > 0 || commercialTargetQty > 0 || extraTargetSum > 0
+          ? roundQty(industrialTargetQty + commercialTargetQty + extraTargetSum)
           : p.targetQty;
       const remainingQty = targetQty > 0 ? Math.max(0, roundQty(targetQty - p.soldStandardQty)) : 0;
 
@@ -917,26 +1089,69 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         targetQty,
         remainingQty,
         achievementPct: safeAchievementPct(p.soldStandardQty, targetQty),
-        industrialAchievementPct: safeAchievementPct(p.industrialSoldQty, industrialTargetQty),
-        commercialAchievementPct: safeAchievementPct(p.commercialSoldQty, commercialTargetQty),
+        industrialAchievementPct: indApplicable
+          ? safeAchievementPct(p.industrialSoldQty, industrialTargetQty)
+          : null,
+        commercialAchievementPct: comApplicable
+          ? safeAchievementPct(p.commercialSoldQty, commercialTargetQty)
+          : null,
+        ...(nextExtraGroups ? { extraGroups: nextExtraGroups } : {}),
       };
     });
-  }, [participants, targetDrafts]);
+  }, [participants, targetDrafts, extraGroupDefs, group1SectorSlots, group2SectorSlots, resolveSlotDest, data?.groupDefinitions]);
 
   // Base non-overlapping summary across visible sectors (used when roleFilter === 'ALL' and no search query)
   const baseSectorSummary = useMemo(() => {
     const subRows = liveParticipants.filter((p) => !p.isAutoTarget);
+    const subRowsForRollup = subRows.map((p) => {
+      const slots = getRowRawSlotTargets(p, data?.groupDefinitions);
+      return {
+        roleKind: p.roleKind,
+        sectorName: p.sectorName,
+        industrialTargetQty: slots.slot1,
+        commercialTargetQty: slots.slot2,
+      };
+    });
     const sectors = Array.from(new Set(subRows.map((p) => p.sectorName).filter(Boolean)));
     let totalIndTarget = 0;
     let totalComTarget = 0;
-    for (const sec of sectors) {
-      const r = computeSectorRollupSplitFromList(subRows, sec);
-      totalIndTarget += r.ind;
-      totalComTarget += r.com;
+    const extraTargetByKey: Record<string, number> = {};
+    for (const def of extraGroupDefs) {
+      extraTargetByKey[def.key] = 0;
     }
+
+    const addTargetDest = (dest: ReturnType<typeof resolveSlotDest>, val: number) => {
+      if (dest.kind === 'primary1') totalIndTarget += val;
+      else if (dest.kind === 'primary2') totalComTarget += val;
+      else extraTargetByKey[dest.key] = (extraTargetByKey[dest.key] ?? 0) + val;
+    };
+
+    for (const sec of sectors) {
+      const r = computeSectorRollupSplitFromList(subRowsForRollup, sec);
+      addTargetDest(resolveSlotDest(sec, 1), r.ind);
+      addTargetDest(resolveSlotDest(sec, 2), r.com);
+    }
+
+    const extraGroupsSummary = extraGroupDefs.map((def) => {
+      const serverEg = data?.summary.extraGroups?.find((eg) => eg.key === def.key);
+      const soldQty = serverEg?.soldQty ?? 0;
+      const targetQty = roundQty(extraTargetByKey[def.key] ?? serverEg?.targetQty ?? 0);
+      return {
+        key: def.key,
+        label: def.label,
+        slot: def.slot,
+        sectors: def.sectors,
+        itemCount: selectedGroupCounts.extraCounts[def.key] ?? serverEg?.itemCount ?? 0,
+        soldQty,
+        targetQty,
+        achievementPct: safeAchievementPct(soldQty, targetQty),
+      };
+    });
+
+    const extraTargetTotal = extraGroupsSummary.reduce((acc, g) => acc + g.targetQty, 0);
     const roundedIndTarget = roundQty(totalIndTarget);
     const roundedComTarget = roundQty(totalComTarget);
-    const roundedTarget = roundQty(roundedIndTarget + roundedComTarget);
+    const roundedTarget = roundQty(roundedIndTarget + roundedComTarget + extraTargetTotal);
 
     const indSoldTotal = data?.summary.totalIndustrialSoldQty ?? 0;
     const comSoldTotal = data?.summary.totalCommercialSoldQty ?? 0;
@@ -952,12 +1167,18 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       industrialAchievementPct: safeAchievementPct(indSoldTotal, roundedIndTarget),
       commercialAchievementPct: safeAchievementPct(comSoldTotal, roundedComTarget),
       overallAchievementPct: safeAchievementPct(soldTotal, roundedTarget),
+      extraGroups: extraGroupsSummary,
     };
   }, [
     liveParticipants,
+    extraGroupDefs,
+    resolveSlotDest,
+    selectedGroupCounts.extraCounts,
+    data?.groupDefinitions,
     data?.summary.totalIndustrialSoldQty,
     data?.summary.totalCommercialSoldQty,
     data?.summary.totalStandardSoldQty,
+    data?.summary.extraGroups,
   ]);
 
   const filteredRows = useMemo(() => {
@@ -976,14 +1197,41 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
 
     if (sortKey === 'default') return list;
 
-    return [...list].sort((a, b) => {
-      if (sortKey === 'industrialAchievementPct' || sortKey === 'commercialAchievementPct') {
-        const av = a[sortKey] ?? -Infinity;
-        const bv = b[sortKey] ?? -Infinity;
-        return sortAsc ? av - bv : bv - av;
+    const getSortValue = (row: typeof list[number]): number => {
+      if (sortKey.startsWith('extraSold:')) {
+        const ek = sortKey.slice('extraSold:'.length);
+        return row.extraGroups?.find((eg) => eg.key === ek && eg.applicable)?.soldQty ?? -Infinity;
       }
-      const diff = a[sortKey] - b[sortKey];
-      return sortAsc ? diff : -diff;
+      if (sortKey.startsWith('extraTarget:')) {
+        const ek = sortKey.slice('extraTarget:'.length);
+        return row.extraGroups?.find((eg) => eg.key === ek && eg.applicable)?.targetQty ?? -Infinity;
+      }
+      if (sortKey.startsWith('extraAch:')) {
+        const ek = sortKey.slice('extraAch:'.length);
+        return row.extraGroups?.find((eg) => eg.key === ek && eg.applicable)?.achievementPct ?? -Infinity;
+      }
+      switch (sortKey) {
+        case 'industrialSoldQty':
+          return row.industrialApplicable === false ? -Infinity : row.industrialSoldQty;
+        case 'commercialSoldQty':
+          return row.commercialApplicable === false ? -Infinity : row.commercialSoldQty;
+        case 'industrialTargetQty':
+          return row.industrialApplicable === false ? -Infinity : row.industrialTargetQty;
+        case 'commercialTargetQty':
+          return row.commercialApplicable === false ? -Infinity : row.commercialTargetQty;
+        case 'industrialAchievementPct':
+          return row.industrialApplicable === false ? -Infinity : (row.industrialAchievementPct ?? -Infinity);
+        case 'commercialAchievementPct':
+          return row.commercialApplicable === false ? -Infinity : (row.commercialAchievementPct ?? -Infinity);
+        default:
+          return 0;
+      }
+    };
+
+    return [...list].sort((a, b) => {
+      const av = getSortValue(a);
+      const bv = getSortValue(b);
+      return sortAsc ? av - bv : bv - av;
     });
   }, [liveParticipants, roleFilter, searchText, sortKey, sortAsc]);
 
@@ -997,6 +1245,25 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   };
 
   const exportTotals = useMemo(() => {
+    const buildExtraTotals = (
+      soldMap: Record<string, number>,
+      targetMap: Record<string, number>
+    ) =>
+      extraGroupDefs.map((def) => {
+        const soldQty = roundQty(soldMap[def.key] ?? 0);
+        const targetQty = roundQty(targetMap[def.key] ?? 0);
+        return {
+          key: def.key,
+          label: def.label,
+          slot: def.slot,
+          sectors: def.sectors,
+          itemCount: selectedGroupCounts.extraCounts[def.key] ?? 0,
+          soldQty,
+          targetQty,
+          achievementPct: safeAchievementPct(soldQty, targetQty),
+        };
+      });
+
     const distinctRoles = new Set(filteredRows.map((r) => r.roleKind));
     if (roleFilter !== 'ALL' || distinctRoles.size <= 1) {
       let industrialSoldQty = 0;
@@ -1005,13 +1272,25 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       let industrialTargetQty = 0;
       let commercialTargetQty = 0;
       let totalTargetQty = 0;
+      const extraSoldMap: Record<string, number> = {};
+      const extraTargetMap: Record<string, number> = {};
+
       for (const r of filteredRows) {
-        industrialSoldQty += r.industrialSoldQty;
-        commercialSoldQty += r.commercialSoldQty;
+        if (r.industrialApplicable !== false) {
+          industrialSoldQty += r.industrialSoldQty;
+          industrialTargetQty += r.industrialTargetQty;
+        }
+        if (r.commercialApplicable !== false) {
+          commercialSoldQty += r.commercialSoldQty;
+          commercialTargetQty += r.commercialTargetQty;
+        }
         totalStandardSoldQty += r.soldStandardQty;
-        industrialTargetQty += r.industrialTargetQty;
-        commercialTargetQty += r.commercialTargetQty;
         totalTargetQty += r.targetQty;
+        for (const eg of r.extraGroups ?? []) {
+          if (!eg.applicable) continue;
+          extraSoldMap[eg.key] = (extraSoldMap[eg.key] ?? 0) + eg.soldQty;
+          extraTargetMap[eg.key] = (extraTargetMap[eg.key] ?? 0) + eg.targetQty;
+        }
       }
       industrialSoldQty = roundQty(industrialSoldQty);
       commercialSoldQty = roundQty(commercialSoldQty);
@@ -1029,6 +1308,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         industrialAchievementPct: safeAchievementPct(industrialSoldQty, industrialTargetQty),
         commercialAchievementPct: safeAchievementPct(commercialSoldQty, commercialTargetQty),
         overallAchievementPct: safeAchievementPct(totalStandardSoldQty, totalTargetQty),
+        extraGroups: buildExtraTotals(extraSoldMap, extraTargetMap),
         isDeduplicated: false,
       };
     }
@@ -1044,6 +1324,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         industrialAchievementPct: baseSectorSummary.industrialAchievementPct,
         commercialAchievementPct: baseSectorSummary.commercialAchievementPct,
         overallAchievementPct: baseSectorSummary.overallAchievementPct,
+        extraGroups: baseSectorSummary.extraGroups,
         isDeduplicated: true,
       };
     }
@@ -1057,32 +1338,62 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     let industrialSoldQty = 0;
     let commercialSoldQty = 0;
     let totalStandardSoldQty = 0;
+    const extraSoldMap: Record<string, number> = {};
+    const extraTargetMap: Record<string, number> = {};
 
     if (singleSectors.size > 0) {
+      const rollupInput = filteredRows.map((r) => {
+        const slots = getRowRawSlotTargets(r, data?.groupDefinitions);
+        return {
+          roleKind: r.roleKind,
+          sectorName: r.sectorName,
+          industrialTargetQty: slots.slot1,
+          commercialTargetQty: slots.slot2,
+        };
+      });
+      const routeSearchTarget = (dest: ReturnType<typeof resolveSlotDest>, val: number) => {
+        if (dest.kind === 'primary1') industrialTargetQty += val;
+        else if (dest.kind === 'primary2') commercialTargetQty += val;
+        else extraTargetMap[dest.key] = (extraTargetMap[dest.key] ?? 0) + val;
+      };
       for (const sec of singleSectors) {
-        const roll = computeSectorRollupSplitFromList(filteredRows, sec);
-        industrialTargetQty += roll.ind;
-        commercialTargetQty += roll.com;
+        const roll = computeSectorRollupSplitFromList(rollupInput, sec);
         totalTargetQty += roll.total;
+        routeSearchTarget(resolveSlotDest(sec, 1), roll.ind);
+        routeSearchTarget(resolveSlotDest(sec, 2), roll.com);
+
         const secRows = filteredRows.filter((r) => r.sectorName === sec && r.roleKind !== 'department_manager');
         const repRows = secRows.filter((r) => r.roleKind === 'sales_rep');
         const supRows = secRows.filter((r) => r.roleKind === 'supervisor');
         const secMgrRows = secRows.filter((r) => r.roleKind === 'sector_manager');
         const tierRows = repRows.length > 0 ? repRows : supRows.length > 0 ? supRows : secMgrRows;
         for (const tr of tierRows) {
-          industrialSoldQty += tr.industrialSoldQty;
-          commercialSoldQty += tr.commercialSoldQty;
+          if (tr.industrialApplicable !== false) industrialSoldQty += tr.industrialSoldQty;
+          if (tr.commercialApplicable !== false) commercialSoldQty += tr.commercialSoldQty;
           totalStandardSoldQty += tr.soldStandardQty;
+          for (const eg of tr.extraGroups ?? []) {
+            if (!eg.applicable) continue;
+            extraSoldMap[eg.key] = (extraSoldMap[eg.key] ?? 0) + eg.soldQty;
+          }
         }
       }
     } else {
       for (const r of filteredRows) {
-        industrialTargetQty += r.industrialTargetQty;
-        commercialTargetQty += r.commercialTargetQty;
+        if (r.industrialApplicable !== false) {
+          industrialTargetQty += r.industrialTargetQty;
+          industrialSoldQty += r.industrialSoldQty;
+        }
+        if (r.commercialApplicable !== false) {
+          commercialTargetQty += r.commercialTargetQty;
+          commercialSoldQty += r.commercialSoldQty;
+        }
         totalTargetQty += r.targetQty;
-        industrialSoldQty += r.industrialSoldQty;
-        commercialSoldQty += r.commercialSoldQty;
         totalStandardSoldQty += r.soldStandardQty;
+        for (const eg of r.extraGroups ?? []) {
+          if (!eg.applicable) continue;
+          extraSoldMap[eg.key] = (extraSoldMap[eg.key] ?? 0) + eg.soldQty;
+          extraTargetMap[eg.key] = (extraTargetMap[eg.key] ?? 0) + eg.targetQty;
+        }
       }
     }
     industrialSoldQty = roundQty(industrialSoldQty);
@@ -1101,9 +1412,10 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       industrialAchievementPct: safeAchievementPct(industrialSoldQty, industrialTargetQty),
       commercialAchievementPct: safeAchievementPct(commercialSoldQty, commercialTargetQty),
       overallAchievementPct: safeAchievementPct(totalStandardSoldQty, totalTargetQty),
+      extraGroups: buildExtraTotals(extraSoldMap, extraTargetMap),
       isDeduplicated: true,
     };
-  }, [filteredRows, roleFilter, searchText, baseSectorSummary]);
+  }, [filteredRows, roleFilter, searchText, baseSectorSummary, extraGroupDefs, resolveSlotDest, data?.groupDefinitions, selectedGroupCounts.extraCounts]);
 
   // Keep KPI summary cards 100% consistent with active filters (sector, date range, roleFilter, searchText)
   const liveSummary = useMemo(
@@ -1118,6 +1430,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       industrialAchievementPct: exportTotals.industrialAchievementPct,
       commercialAchievementPct: exportTotals.commercialAchievementPct,
       overallAchievementPct: exportTotals.overallAchievementPct,
+      extraGroups: exportTotals.extraGroups,
     }),
     [visibleSelectedDrafts.length, exportTotals]
   );
@@ -1152,6 +1465,25 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     const colGroup1Ach = prefixMetricLabel('نسبة تحقيق ', displayGroup1Label);
     const colGroup2Ach = prefixMetricLabel('نسبة تحقيق ', displayGroup2Label);
 
+    const extraSalesCols: ExportColumn[] = extraGroupDefs.map((def, idx) => ({
+      header: prefixMetricLabel('مبيعات ', def.label),
+      key: `extraSold_${idx}`,
+      type: 'qty',
+      minWidth: 18,
+    }));
+    const extraTargetCols: ExportColumn[] = extraGroupDefs.map((def, idx) => ({
+      header: prefixMetricLabel('هدف ', def.label),
+      key: `extraTarget_${idx}`,
+      type: 'qty',
+      minWidth: 16,
+    }));
+    const extraAchCols: ExportColumn[] = extraGroupDefs.map((def, idx) => ({
+      header: prefixMetricLabel('نسبة تحقيق ', def.label),
+      key: `extraAch_${idx}`,
+      type: 'percent',
+      minWidth: 16,
+    }));
+
     const columns: ExportColumn[] = [
       { header: 'الاسم', key: 'employeeName', type: 'string', minWidth: 22 },
       { header: 'المسمى الوظيفي / الدور', key: 'roleLabel', type: 'string', minWidth: 16 },
@@ -1159,55 +1491,76 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       { header: 'الكود', key: 'employeeCode', type: 'string', minWidth: 12 },
       { header: colGroup1Sales, key: 'industrialSoldQty', type: 'qty', minWidth: 18 },
       { header: colGroup2Sales, key: 'commercialSoldQty', type: 'qty', minWidth: 18 },
+      ...extraSalesCols,
       { header: colGroup1Target, key: 'industrialTargetQty', type: 'qty', minWidth: 16 },
       { header: colGroup2Target, key: 'commercialTargetQty', type: 'qty', minWidth: 16 },
+      ...extraTargetCols,
       { header: colGroup1Ach, key: 'industrialAchievementPct', type: 'percent', minWidth: 16 },
       { header: colGroup2Ach, key: 'commercialAchievementPct', type: 'percent', minWidth: 16 },
+      ...extraAchCols,
       { header: 'الأصناف المحققة (وفق القطاع)', key: 'achievedItemsSummary', type: 'string', minWidth: 34 },
     ];
 
-    const exportRows = filteredRows.map((r) => ({
-      employeeName:
-        r.assignedCategories.length > 0
-          ? `${r.employeeName} (${r.assignedCategories.join('، ')})`
-          : r.employeeName,
-      roleLabel: r.roleLabel,
-      sectorName: r.sectorName,
-      employeeCode: r.employeeCode || '—',
-      industrialSoldQty: r.industrialSoldQty,
-      commercialSoldQty: r.commercialSoldQty,
-      industrialTargetQty: r.industrialTargetQty,
-      commercialTargetQty: r.commercialTargetQty,
-      industrialAchievementPct: r.industrialAchievementPct,
-      commercialAchievementPct: r.commercialAchievementPct,
-      achievedItemsSummary:
-        r.achievedItems && r.achievedItems.length > 0
-          ? r.achievedItems
-              .map(
-                (it) =>
-                  `${it.itemName}${r.managedSectors.length > 1 ? ` [${it.sectorName}]` : ''}: ${formatQty(it.standardQty)}`
-              )
-              .join(' | ')
-          : '—',
-    }));
+    const exportRows: ExportRowData[] = filteredRows.map((r) => {
+      const rowObj: ExportRowData = {
+        employeeName:
+          r.assignedCategories.length > 0
+            ? `${r.employeeName} (${r.assignedCategories.join('، ')})`
+            : r.employeeName,
+        roleLabel: r.roleLabel,
+        sectorName: r.sectorName,
+        employeeCode: r.employeeCode || '—',
+        industrialSoldQty: r.industrialApplicable === false ? null : r.industrialSoldQty,
+        commercialSoldQty: r.commercialApplicable === false ? null : r.commercialSoldQty,
+        industrialTargetQty: r.industrialApplicable === false ? null : r.industrialTargetQty,
+        commercialTargetQty: r.commercialApplicable === false ? null : r.commercialTargetQty,
+        industrialAchievementPct: r.industrialApplicable === false ? null : r.industrialAchievementPct,
+        commercialAchievementPct: r.commercialApplicable === false ? null : r.commercialAchievementPct,
+        achievedItemsSummary:
+          r.achievedItems && r.achievedItems.length > 0
+            ? r.achievedItems
+                .map(
+                  (it) =>
+                    `${it.itemName}${r.managedSectors.length > 1 ? ` [${it.sectorName}]` : ''}: ${formatQty(it.standardQty)}`
+                )
+                .join(' | ')
+            : '—',
+      };
+      extraGroupDefs.forEach((def, idx) => {
+        const m = r.extraGroups?.find((eg) => eg.key === def.key);
+        rowObj[`extraSold_${idx}`] = m?.applicable ? m.soldQty : null;
+        rowObj[`extraTarget_${idx}`] = m?.applicable ? m.targetQty : null;
+        rowObj[`extraAch_${idx}`] = m?.applicable ? m.achievementPct : null;
+      });
+      return rowObj;
+    });
 
-    const totalRow =
+    const totalRow: ExportRowData | null =
       filteredRows.length > 0
-        ? {
-            employeeName: exportTotals.isDeduplicated
-              ? `الإجمالي غير المكرر (${formatNum(filteredRows.length)} مشارك)`
-              : `الإجمالي (${formatNum(filteredRows.length)} مشارك)`,
-            roleLabel: '',
-            sectorName: '',
-            employeeCode: '',
-            industrialSoldQty: exportTotals.industrialSoldQty,
-            commercialSoldQty: exportTotals.commercialSoldQty,
-            industrialTargetQty: exportTotals.industrialTargetQty,
-            commercialTargetQty: exportTotals.commercialTargetQty,
-            industrialAchievementPct: exportTotals.industrialAchievementPct,
-            commercialAchievementPct: exportTotals.commercialAchievementPct,
-            achievedItemsSummary: '',
-          }
+        ? (() => {
+            const tr: ExportRowData = {
+              employeeName: exportTotals.isDeduplicated
+                ? `الإجمالي غير المكرر (${formatNum(filteredRows.length)} مشارك)`
+                : `الإجمالي (${formatNum(filteredRows.length)} مشارك)`,
+              roleLabel: '',
+              sectorName: '',
+              employeeCode: '',
+              industrialSoldQty: exportTotals.industrialSoldQty,
+              commercialSoldQty: exportTotals.commercialSoldQty,
+              industrialTargetQty: exportTotals.industrialTargetQty,
+              commercialTargetQty: exportTotals.commercialTargetQty,
+              industrialAchievementPct: exportTotals.industrialAchievementPct,
+              commercialAchievementPct: exportTotals.commercialAchievementPct,
+              achievedItemsSummary: '',
+            };
+            extraGroupDefs.forEach((def, idx) => {
+              const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
+              tr[`extraSold_${idx}`] = m?.soldQty ?? 0;
+              tr[`extraTarget_${idx}`] = m?.targetQty ?? 0;
+              tr[`extraAch_${idx}`] = m?.achievementPct ?? null;
+            });
+            return tr;
+          })()
         : null;
 
     const itemRows = visibleSelectedDrafts.map((it) => {
@@ -1280,6 +1633,12 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
             .join('، ')
         : 'لا توجد أصناف مختارة';
 
+    const extraSummaryPairs = liveSummary.extraGroups.flatMap((eg) => [
+      { label: prefixMetricLabel('مبيعات ', eg.label), value: eg.soldQty, type: 'qty' as const },
+      { label: prefixMetricLabel('هدف ', eg.label), value: eg.targetQty, type: 'qty' as const },
+      { label: prefixMetricLabel('نسبة تحقيق ', eg.label), value: eg.achievementPct, type: 'percent' as const },
+    ]);
+
     exportToExcel({
       filename: buildExportFilename('مسابقات', meta.fileTags, 'xlsx'),
       sheets: [
@@ -1296,6 +1655,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
             { label: colGroup2Sales, value: liveSummary.totalCommercialSoldQty, type: 'qty' },
             { label: colGroup2Target, value: liveSummary.totalCommercialTargetQty, type: 'qty' },
             { label: colGroup2Ach, value: liveSummary.commercialAchievementPct, type: 'percent' },
+            ...extraSummaryPairs,
           ],
           columns,
           rows: exportRows,
@@ -1333,6 +1693,17 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           })
         : ['لم يتم اختيار أصناف بعد'];
 
+    const itemCountBreakdownParts = [
+      `${displayGroup1Label}: ${formatNum(selectedGroupCounts.group1)}`,
+      `${displayGroup2Label}: ${formatNum(selectedGroupCounts.group2)}`,
+      ...extraGroupDefs.map((d) => `${d.label}: ${formatNum(selectedGroupCounts.extraCounts[d.key] ?? 0)}`),
+    ];
+    const groupTitleNames = [
+      displayGroup1Label,
+      displayGroup2Label,
+      ...extraGroupDefs.map((d) => d.label),
+    ].join(' / ');
+
     await exportToPdf({
       filename: buildExportFilename('مسابقات', meta.fileTags, 'pdf'),
       tabTitle: `مسابقات — ${competition.name}`,
@@ -1342,7 +1713,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         {
           label: 'الأصناف المختارة بالمسابقة',
           value: formatNum(liveSummary.totalSelectedItems),
-          sublabel: `${displayGroup1Label}: ${formatNum(selectedGroupCounts.group1)} · ${displayGroup2Label}: ${formatNum(selectedGroupCounts.group2)}`,
+          sublabel: itemCountBreakdownParts.join(' · '),
         },
         {
           label: `${displayGroup1Label} (مبيعات / هدف)`,
@@ -1362,6 +1733,14 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
               ? 'positive'
               : 'accent',
         },
+        ...liveSummary.extraGroups.map((eg) => ({
+          label: `${eg.label} (مبيعات / هدف)`,
+          value: formatQty(eg.soldQty),
+          sublabel: `الهدف: ${formatQty(eg.targetQty)} · التحقيق: ${formatAchievement(eg.achievementPct)}`,
+          tone: (eg.achievementPct !== null && eg.achievementPct >= 100 ? 'positive' : 'accent') as
+            | 'positive'
+            | 'accent',
+        })),
         {
           label: 'نسبة التحقيق الإجمالية',
           value: formatAchievement(liveSummary.overallAchievementPct),
@@ -1380,7 +1759,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       ],
       tables: [
         {
-          title: `جدول أداء المسابقة بالكميات (${displayGroup1Label} / ${displayGroup2Label})`,
+          title: `جدول أداء المسابقة بالكميات (${groupTitleNames})`,
           columns: pdfColumns,
           rows: exportRows,
           totalRow,
@@ -1402,7 +1781,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           <span>
             تُحتسب كميات المسابقات (<span className="font-semibold font-num">QTY</span>) حصريًا من شيت{' '}
             <span className="font-semibold">Zsales_Price (2)</span> وتُضرب تلقائيًا في معامل الشدة المعيارية المحدد لكل صنف،
-            مع تقسيمها وفق <span className="font-semibold">التصنيف A (صناعى / تجارى)</span>.
+            مع تقسيمها وفق <span className="font-semibold">توزيع المجموعات ومسمياتها المحددة لكل قطاع</span>.
           </span>
         </div>
       )}
@@ -1590,7 +1969,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           <Trophy className="w-8 h-8 text-slate-400 mx-auto" />
           <div className="text-sm font-bold text-slate-900">لم يتم إنشاء أي مسابقة بعد</div>
           <p className="text-xs text-slate-500 max-w-md mx-auto">
-            أنشئ مسابقة جديدة وحدد مجموعة الأصناف ومعامل الشدة المعيارية ومسميات المجموعتين ثم وزّع الأهداف مباشرة على فريق المبيعات.
+            أنشئ مسابقة جديدة وحدد مجموعة الأصناف ومعامل الشدة المعيارية ومسميات المجموعات ثم وزّع الأهداف مباشرة على فريق المبيعات.
           </p>
           {isAdmin && !creatingNew && (
             <button
@@ -1604,22 +1983,44 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         </div>
       ) : (
         <>
-          {/* 4-Column Summary Strip */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Dynamic Summary Strip (4 cards normally, 5+ cards when Group 3 exists) */}
+          <div
+            className={`grid grid-cols-1 sm:grid-cols-2 ${
+              liveSummary.extraGroups.length === 0
+                ? 'lg:grid-cols-4'
+                : liveSummary.extraGroups.length === 1
+                  ? 'lg:grid-cols-5'
+                  : 'lg:grid-cols-3 xl:grid-cols-6'
+            } gap-4`}
+          >
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <div className="text-xs font-medium text-slate-500">الأصناف المختارة بالمسابقة</div>
               <div className="text-2xl font-bold text-slate-900 font-num tabular-nums mt-1.5" dir="ltr">
                 {formatNum(liveSummary.totalSelectedItems)}
               </div>
-              <div className="text-[11px] text-slate-500 mt-1">
-                {displayGroup1Label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.group1)}</span>
+              <div className="text-[11px] text-slate-500 mt-1 leading-relaxed">
+                <span>
+                  {displayGroup1Label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.group1)}</span>
+                </span>
                 {' · '}
-                {displayGroup2Label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.group2)}</span>
+                <span>
+                  {displayGroup2Label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.group2)}</span>
+                </span>
+                {extraGroupDefs.map((def) => (
+                  <React.Fragment key={def.key}>
+                    {' · '}
+                    <span>
+                      {def.label}: <span className="font-num font-semibold text-slate-700">{formatNum(selectedGroupCounts.extraCounts[def.key] ?? 0)}</span>
+                    </span>
+                  </React.Fragment>
+                ))}
               </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs font-medium text-slate-500">{prefixMetricLabel('مبيعات ', displayGroup1Label)}</div>
+              <div className="text-xs font-medium text-slate-500 truncate" title={prefixMetricLabel('مبيعات ', displayGroup1Label)}>
+                {prefixMetricLabel('مبيعات ', displayGroup1Label)}
+              </div>
               <div className="text-2xl font-bold text-slate-900 font-num tabular-nums mt-1.5" dir="ltr">
                 {formatQty(liveSummary.totalIndustrialSoldQty)}
               </div>
@@ -1634,7 +2035,9 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs font-medium text-slate-500">{prefixMetricLabel('مبيعات ', displayGroup2Label)}</div>
+              <div className="text-xs font-medium text-slate-500 truncate" title={prefixMetricLabel('مبيعات ', displayGroup2Label)}>
+                {prefixMetricLabel('مبيعات ', displayGroup2Label)}
+              </div>
               <div className="text-2xl font-bold text-slate-900 font-num tabular-nums mt-1.5" dir="ltr">
                 {formatQty(liveSummary.totalCommercialSoldQty)}
               </div>
@@ -1647,6 +2050,25 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                 </span>
               </div>
             </div>
+
+            {liveSummary.extraGroups.map((eg) => (
+              <div key={eg.key} className="bg-white border border-slate-200 rounded-xl p-4">
+                <div className="text-xs font-medium text-slate-500 truncate" title={prefixMetricLabel('مبيعات ', eg.label)}>
+                  {prefixMetricLabel('مبيعات ', eg.label)}
+                </div>
+                <div className="text-2xl font-bold text-slate-900 font-num tabular-nums mt-1.5" dir="ltr">
+                  {formatQty(eg.soldQty)}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  الهدف: <span className="font-num font-semibold text-slate-700">{formatQty(eg.targetQty)}</span>
+                  {' · '}
+                  التحقيق:{' '}
+                  <span className="font-num font-semibold text-teal-700">
+                    {formatAchievement(eg.achievementPct)}
+                  </span>
+                </div>
+              </div>
+            ))}
 
             <div className="bg-white border border-slate-200 rounded-xl p-4">
               <div className="text-xs font-medium text-slate-500">نسبة التحقيق الإجمالية</div>
@@ -1774,7 +2196,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="text-xs font-bold text-slate-800">
-                        تسمية مجموعتي المسابقة{' '}
+                        تسمية مجموعات المسابقة{' '}
                         <span className="font-normal text-slate-500">
                           (تنعكس مباشرة على توزيع الأصناف، الكروت، الجدول والتصدير)
                         </span>
@@ -2334,6 +2756,17 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
+                    {extraGroupDefs.map((def) => (
+                      <th key={`th-sold-${def.key}`} className="py-3 px-4 whitespace-nowrap">
+                        <button
+                          onClick={() => toggleSort(`extraSold:${def.key}`)}
+                          className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        >
+                          <span>{prefixMetricLabel('مبيعات ', def.label)}</span>
+                          <ArrowUpDown className="w-3.5 h-3.5" />
+                        </button>
+                      </th>
+                    ))}
                     <th className="py-3 px-4 whitespace-nowrap">
                       <button
                         onClick={() => toggleSort('industrialTargetQty')}
@@ -2352,6 +2785,17 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
+                    {extraGroupDefs.map((def) => (
+                      <th key={`th-target-${def.key}`} className="py-3 px-4 whitespace-nowrap">
+                        <button
+                          onClick={() => toggleSort(`extraTarget:${def.key}`)}
+                          className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        >
+                          <span>{prefixMetricLabel('هدف ', def.label)}</span>
+                          <ArrowUpDown className="w-3.5 h-3.5" />
+                        </button>
+                      </th>
+                    ))}
                     <th className="py-3 px-4 whitespace-nowrap">
                       <button
                         onClick={() => toggleSort('industrialAchievementPct')}
@@ -2370,20 +2814,36 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                         <ArrowUpDown className="w-3.5 h-3.5" />
                       </button>
                     </th>
+                    {extraGroupDefs.map((def) => (
+                      <th key={`th-ach-${def.key}`} className="py-3 px-4 whitespace-nowrap">
+                        <button
+                          onClick={() => toggleSort(`extraAch:${def.key}`)}
+                          className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        >
+                          <span>{prefixMetricLabel('نسبة تحقيق ', def.label)}</span>
+                          <ArrowUpDown className="w-3.5 h-3.5" />
+                        </button>
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {filteredRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-10 text-center text-xs text-slate-500">
+                      <td colSpan={8 + extraGroupDefs.length * 3} className="py-10 text-center text-xs text-slate-500">
                         لا توجد نتائج مطابقة للفلاتر المحددة
                       </td>
                     </tr>
                   ) : (
                     filteredRows.map((r) => {
                       const draft = targetDrafts[r.participantKey];
+                      const rawSlots = getRowRawSlotTargets(r, data?.groupDefinitions);
                       const achievedList = r.achievedItems ?? [];
                       const isExpanded = Boolean(expandedParticipants[r.participantKey]);
+                      const indApplicable = r.industrialApplicable !== false;
+                      const comApplicable = r.commercialApplicable !== false;
+                      const g1RawSlot = group1SectorSlots[r.sectorName] ?? 1;
+                      const g2RawSlot = group2SectorSlots[r.sectorName] ?? 2;
                       return (
                         <React.Fragment key={r.participantKey}>
                           <tr
@@ -2434,24 +2894,56 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
 
                             <td
                               className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                                r.industrialSoldQty === 0 ? 'text-slate-500' : 'text-slate-900'
+                                !indApplicable
+                                  ? 'text-slate-400'
+                                  : r.industrialSoldQty === 0
+                                    ? 'text-slate-500'
+                                    : 'text-slate-900'
                               }`}
                               dir="ltr"
                             >
-                              {formatQty(r.industrialSoldQty)}
+                              {indApplicable ? formatQty(r.industrialSoldQty) : '—'}
                             </td>
 
                             <td
                               className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                                r.commercialSoldQty === 0 ? 'text-slate-500' : 'text-slate-900'
+                                !comApplicable
+                                  ? 'text-slate-400'
+                                  : r.commercialSoldQty === 0
+                                    ? 'text-slate-500'
+                                    : 'text-slate-900'
                               }`}
                               dir="ltr"
                             >
-                              {formatQty(r.commercialSoldQty)}
+                              {comApplicable ? formatQty(r.commercialSoldQty) : '—'}
                             </td>
 
+                            {extraGroupDefs.map((def) => {
+                              const m = r.extraGroups?.find((eg) => eg.key === def.key);
+                              const isApp = Boolean(m?.applicable);
+                              return (
+                                <td
+                                  key={`cell-sold-${r.participantKey}-${def.key}`}
+                                  className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                    !isApp
+                                      ? 'text-slate-400'
+                                      : m!.soldQty === 0
+                                        ? 'text-slate-500'
+                                        : 'text-slate-900'
+                                  }`}
+                                  dir="ltr"
+                                >
+                                  {isApp ? formatQty(m!.soldQty) : '—'}
+                                </td>
+                              );
+                            })}
+
                             <td className="py-2.5 px-4 whitespace-nowrap">
-                              {r.isAutoTarget || !canEditTargets ? (
+                              {!indApplicable ? (
+                                <span className="font-num tabular-nums font-semibold text-slate-400 inline-block" dir="ltr">
+                                  —
+                                </span>
+                              ) : r.isAutoTarget || !canEditTargets ? (
                                 <span
                                   className="font-num tabular-nums font-semibold text-slate-900 inline-block"
                                   dir="ltr"
@@ -2464,17 +2956,27 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                   step="0.001"
                                   min="0"
                                   aria-label={`${prefixMetricLabel('هدف ', displayGroup1Label)} لـ ${r.employeeName}`}
-                                  value={draft?.ind ?? String(r.industrialTargetQty)}
+                                  value={
+                                    g1RawSlot === 1
+                                      ? (draft?.ind ?? String(rawSlots.slot1))
+                                      : (draft?.com ?? String(rawSlots.slot2))
+                                  }
                                   onChange={(e) => {
                                     const val = e.target.value;
                                     setFeedback(null);
                                     setTargetsDirty(true);
                                     setTargetDrafts((prev) => ({
                                       ...prev,
-                                      [r.participantKey]: {
-                                        ind: val,
-                                        com: prev[r.participantKey]?.com ?? String(r.commercialTargetQty),
-                                      },
+                                      [r.participantKey]:
+                                        g1RawSlot === 1
+                                          ? {
+                                              ind: val,
+                                              com: prev[r.participantKey]?.com ?? String(rawSlots.slot2),
+                                            }
+                                          : {
+                                              ind: prev[r.participantKey]?.ind ?? String(rawSlots.slot1),
+                                              com: val,
+                                            },
                                     }));
                                   }}
                                   className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
@@ -2484,7 +2986,11 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                             </td>
 
                             <td className="py-2.5 px-4 whitespace-nowrap">
-                              {r.isAutoTarget || !canEditTargets ? (
+                              {!comApplicable ? (
+                                <span className="font-num tabular-nums font-semibold text-slate-400 inline-block" dir="ltr">
+                                  —
+                                </span>
+                              ) : r.isAutoTarget || !canEditTargets ? (
                                 <span
                                   className="font-num tabular-nums font-semibold text-slate-900 inline-block"
                                   dir="ltr"
@@ -2497,17 +3003,27 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                   step="0.001"
                                   min="0"
                                   aria-label={`${prefixMetricLabel('هدف ', displayGroup2Label)} لـ ${r.employeeName}`}
-                                  value={draft?.com ?? String(r.commercialTargetQty)}
+                                  value={
+                                    g2RawSlot === 1
+                                      ? (draft?.ind ?? String(rawSlots.slot1))
+                                      : (draft?.com ?? String(rawSlots.slot2))
+                                  }
                                   onChange={(e) => {
                                     const val = e.target.value;
                                     setFeedback(null);
                                     setTargetsDirty(true);
                                     setTargetDrafts((prev) => ({
                                       ...prev,
-                                      [r.participantKey]: {
-                                        ind: prev[r.participantKey]?.ind ?? String(r.industrialTargetQty),
-                                        com: val,
-                                      },
+                                      [r.participantKey]:
+                                        g2RawSlot === 1
+                                          ? {
+                                              ind: val,
+                                              com: prev[r.participantKey]?.com ?? String(rawSlots.slot2),
+                                            }
+                                          : {
+                                              ind: prev[r.participantKey]?.ind ?? String(rawSlots.slot1),
+                                              com: val,
+                                            },
                                     }));
                                   }}
                                   className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
@@ -2516,9 +3032,63 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               )}
                             </td>
 
+                            {extraGroupDefs.map((def) => {
+                              const m = r.extraGroups?.find((eg) => eg.key === def.key);
+                              const isApp = Boolean(m?.applicable);
+                              const egRawSlot = def.sectorSlots?.[r.sectorName] ?? def.slot;
+                              return (
+                                <td key={`cell-target-${r.participantKey}-${def.key}`} className="py-2.5 px-4 whitespace-nowrap">
+                                  {!isApp ? (
+                                    <span className="font-num tabular-nums font-semibold text-slate-400 inline-block" dir="ltr">
+                                      —
+                                    </span>
+                                  ) : r.isAutoTarget || !canEditTargets ? (
+                                    <span
+                                      className="font-num tabular-nums font-semibold text-slate-900 inline-block"
+                                      dir="ltr"
+                                    >
+                                      {formatQty(m!.targetQty)}
+                                    </span>
+                                  ) : (
+                                    <input
+                                      type="number"
+                                      step="0.001"
+                                      min="0"
+                                      aria-label={`${prefixMetricLabel('هدف ', def.label)} لـ ${r.employeeName}`}
+                                      value={
+                                        egRawSlot === 1
+                                          ? (draft?.ind ?? String(rawSlots.slot1))
+                                          : (draft?.com ?? String(rawSlots.slot2))
+                                      }
+                                      onChange={(e) => {
+                                        const val = e.target.value;
+                                        setFeedback(null);
+                                        setTargetsDirty(true);
+                                        setTargetDrafts((prev) => ({
+                                          ...prev,
+                                          [r.participantKey]:
+                                            egRawSlot === 1
+                                              ? {
+                                                  ind: val,
+                                                  com: prev[r.participantKey]?.com ?? String(rawSlots.slot2),
+                                                }
+                                              : {
+                                                  ind: prev[r.participantKey]?.ind ?? String(rawSlots.slot1),
+                                                  com: val,
+                                                },
+                                        }));
+                                      }}
+                                      className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
+                                      dir="ltr"
+                                    />
+                                  )}
+                                </td>
+                              );
+                            })}
+
                             <td
                               className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                                r.industrialAchievementPct === null
+                                !indApplicable || r.industrialAchievementPct === null
                                   ? 'text-slate-400'
                                   : r.industrialAchievementPct >= 100
                                     ? 'text-emerald-700'
@@ -2526,12 +3096,12 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               }`}
                               dir="ltr"
                             >
-                              {formatAchievement(r.industrialAchievementPct)}
+                              {indApplicable ? formatAchievement(r.industrialAchievementPct) : '—'}
                             </td>
 
                             <td
                               className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
-                                r.commercialAchievementPct === null
+                                !comApplicable || r.commercialAchievementPct === null
                                   ? 'text-slate-400'
                                   : r.commercialAchievementPct >= 100
                                     ? 'text-emerald-700'
@@ -2539,12 +3109,33 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               }`}
                               dir="ltr"
                             >
-                              {formatAchievement(r.commercialAchievementPct)}
+                              {comApplicable ? formatAchievement(r.commercialAchievementPct) : '—'}
                             </td>
+
+                            {extraGroupDefs.map((def) => {
+                              const m = r.extraGroups?.find((eg) => eg.key === def.key);
+                              const isApp = Boolean(m?.applicable);
+                              const pct = m?.achievementPct ?? null;
+                              return (
+                                <td
+                                  key={`cell-ach-${r.participantKey}-${def.key}`}
+                                  className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                    !isApp || pct === null
+                                      ? 'text-slate-400'
+                                      : pct >= 100
+                                        ? 'text-emerald-700'
+                                        : 'text-teal-700'
+                                  }`}
+                                  dir="ltr"
+                                >
+                                  {isApp ? formatAchievement(pct) : '—'}
+                                </td>
+                              );
+                            })}
                           </tr>
                           {isExpanded && achievedList.length > 0 && (
                             <tr className="bg-slate-50/90">
-                              <td colSpan={8} className="px-6 py-3">
+                              <td colSpan={8 + extraGroupDefs.length * 3} className="px-6 py-3">
                                 <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
                                   <div className="px-3 py-2 bg-slate-100/80 border-b border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-between">
                                     <span>تفاصيل أصناف المسابقة المحققة — {r.employeeName} ({r.sectorName})</span>
@@ -2614,18 +3205,42 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                       <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
                         {formatQty(exportTotals.commercialSoldQty)}
                       </td>
+                      {extraGroupDefs.map((def) => {
+                        const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
+                        return (
+                          <td key={`tfoot-sold-${def.key}`} className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                            {formatQty(m?.soldQty ?? 0)}
+                          </td>
+                        );
+                      })}
                       <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
                         {formatQty(exportTotals.industrialTargetQty)}
                       </td>
                       <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
                         {formatQty(exportTotals.commercialTargetQty)}
                       </td>
+                      {extraGroupDefs.map((def) => {
+                        const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
+                        return (
+                          <td key={`tfoot-target-${def.key}`} className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                            {formatQty(m?.targetQty ?? 0)}
+                          </td>
+                        );
+                      })}
                       <td className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
                         {formatAchievement(exportTotals.industrialAchievementPct)}
                       </td>
                       <td className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
                         {formatAchievement(exportTotals.commercialAchievementPct)}
                       </td>
+                      {extraGroupDefs.map((def) => {
+                        const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
+                        return (
+                          <td key={`tfoot-ach-${def.key}`} className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
+                            {formatAchievement(m?.achievementPct ?? null)}
+                          </td>
+                        );
+                      })}
                     </tr>
                   </tfoot>
                 )}

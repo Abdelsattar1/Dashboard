@@ -3,6 +3,9 @@ import type {
   ClassAType,
   CompetitionAnalyticsResponse,
   CompetitionCatalogItem,
+  CompetitionExtraGroupDefinition,
+  CompetitionExtraGroupMetric,
+  CompetitionExtraGroupSummary,
   CompetitionItemConfig,
   CompetitionParticipantItemBreakdown,
   CompetitionParticipantRow,
@@ -119,10 +122,6 @@ function isDepartmentManagerJobTitle(jobTitle: string): boolean {
     noSpace.includes('مديراداره') ||
     noSpace.includes('مديرالاداره')
   );
-}
-
-function isRafatMohamedName(employeeName: string): boolean {
-  return normalizeArabic(employeeName).replace(/\s+/g, '').includes('رافتمحمد');
 }
 
 function getItemCategoryForSector(
@@ -868,7 +867,6 @@ export function getCompetitionAnalytics(
     chainsCategory: string;
     armyCategory: string;
     topRetailCategory: string;
-    normChainsCat: string;
   }
   const itemByExact = new Map<string, ItemMeta>();
   const itemByTrimmed = new Map<string, ItemMeta>();
@@ -884,16 +882,14 @@ export function getCompetitionAnalytics(
       chainsCategory: cleanChains,
       armyCategory: cleanArmy,
       topRetailCategory: cleanTopRetail,
-      normChainsCat: cleanChains ? normalizeCategoryText(cleanChains) : UNCLASSIFIED_CAT_NORM,
     };
     if (!itemByExact.has(exact)) itemByExact.set(exact, meta);
     const trimmed = stripLeadingZeros(exact);
     if (trimmed && !itemByTrimmed.has(trimmed)) itemByTrimmed.set(trimmed, meta);
   }
 
-  // Precompute defined categories per sector & unified `تصنيف السلاسل`
+  // Precompute defined categories per sector
   const sectorCategoriesMap = new Map<string, Map<string, string>>();
-  const allChainsCategoriesMap = new Map<string, string>();
   for (const sec of ORIGINAL_SECTORS) {
     const catMap = new Map<string, string>();
     for (const meta of itemByExact.values()) {
@@ -902,12 +898,6 @@ export function getCompetitionAnalytics(
         const norm = normalizeCategoryText(rawCat);
         if (norm && !catMap.has(norm)) {
           catMap.set(norm, rawCat.replace(/\s+/g, ' ').trim());
-        }
-      }
-      if (meta.chainsCategory) {
-        const normChain = normalizeCategoryText(meta.chainsCategory);
-        if (normChain && !allChainsCategoriesMap.has(normChain)) {
-          allChainsCategoriesMap.set(normChain, meta.chainsCategory);
         }
       }
     }
@@ -1219,7 +1209,6 @@ export function getCompetitionAnalytics(
 
   const sectorSplitMap = new Map<string, SplitBucket>(); // sec
   const sectorCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${normSectorCat}`
-  const sectorChainsCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${normChainsCat}`
   const deptCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${deptNorm}::${normSectorCat}`
   const chainCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${chainNorm}::${normSectorCat}`
   const repSplitMap = new Map<string, SplitBucket>(); // `${sec}::${repKey}`
@@ -1229,7 +1218,6 @@ export function getCompetitionAnalytics(
 
   const sectorItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const sectorCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
-  const sectorChainsCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const deptCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const chainCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const repItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
@@ -1302,7 +1290,6 @@ export function getCompetitionAnalytics(
     const comAdd = effectiveGroup === 2 ? stdQty : 0;
     const rawSectorCat = itemMeta ? getItemCategoryForSector(itemMeta, sec).trim() : '';
     const normSectorCat = rawSectorCat ? normalizeCategoryText(rawSectorCat) : UNCLASSIFIED_CAT_NORM;
-    const normChainsCat = itemMeta?.normChainsCat ?? UNCLASSIFIED_CAT_NORM;
     const breakdownRule = {
       itemCode: compRule.itemCode,
       itemName: compRule.itemName,
@@ -1313,11 +1300,9 @@ export function getCompetitionAnalytics(
 
     addSplitBucket(sectorSplitMap, sec, indAdd, comAdd, stdQty);
     addSplitBucket(sectorCatSplitMap, `${sec}::${normSectorCat}`, indAdd, comAdd, stdQty);
-    addSplitBucket(sectorChainsCatSplitMap, `${sec}::${normChainsCat}`, indAdd, comAdd, stdQty);
 
     addItemBreakdownBucket(sectorItemsMap, sec, sec, breakdownRule, rawQty, stdQty);
     addItemBreakdownBucket(sectorCatItemsMap, `${sec}::${normSectorCat}`, sec, breakdownRule, rawQty, stdQty);
-    addItemBreakdownBucket(sectorChainsCatItemsMap, `${sec}::${normChainsCat}`, sec, breakdownRule, rawQty, stdQty);
 
     if (repKey) {
       addSplitBucket(repSplitMap, `${sec}::${repKey}`, indAdd, comAdd, stdQty);
@@ -1845,6 +1830,8 @@ export function getCompetitionAnalytics(
   }
 
   // Per-sector target totals by hierarchy level (used by `مدير إدارة` auto-rollup)
+  // Group 1 (`ind`) and Group 2 (`com`) are resolved independently so a target > 0 in one group
+  // at a higher tier never zeroes out or blocks targets entered for the other group at lower tiers.
   const sectorRollupTarget = (sec: string): TargetSplit => {
     let secMgrInd = 0;
     let secMgrCom = 0;
@@ -1855,9 +1842,6 @@ export function getCompetitionAnalytics(
         secMgrCom += sm.target.com;
         secMgrTotal += sm.target.total;
       }
-    }
-    if (secMgrTotal > 0 || secMgrInd > 0 || secMgrCom > 0) {
-      return { ind: secMgrInd, com: secMgrCom, total: secMgrTotal };
     }
 
     let supInd = 0;
@@ -1870,9 +1854,6 @@ export function getCompetitionAnalytics(
         supTotal += sp.target.total;
       }
     }
-    if (supTotal > 0 || supInd > 0 || supCom > 0) {
-      return { ind: supInd, com: supCom, total: supTotal };
-    }
 
     let repInd = 0;
     let repCom = 0;
@@ -1884,19 +1865,26 @@ export function getCompetitionAnalytics(
         repTotal += rp.target.total;
       }
     }
-    return { ind: repInd, com: repCom, total: repTotal };
+
+    const ind = roundQty(secMgrInd > 0 ? secMgrInd : supInd > 0 ? supInd : repInd);
+    const com = roundQty(secMgrCom > 0 ? secMgrCom : supCom > 0 ? supCom : repCom);
+    const total =
+      ind > 0 || com > 0
+        ? roundQty(ind + com)
+        : roundQty(secMgrTotal > 0 ? secMgrTotal : supTotal > 0 ? supTotal : repTotal);
+    return { ind, com, total };
   };
 
   // D. Department Managers (`مدير إدارة`)
-  //    Scoped STRICTLY to their assigned categories from `category_targets` AND strictly filtered to active visible sectors!
+  //    Aggregates directly from each managed sector's competition items (`sectorSplitMap` / `sectorItemsMap`)
+  //    and strictly respects active visible sectors (`visibleSectorsSet`).
   interface InternalDeptMgr {
     participantKey: string;
     employeeCode: string;
     employeeName: string;
     roleLabel: string;
+    allManagedSectors: string[];
     managedSectors: string[];
-    assignedCats: Map<string, string>;
-    hasExplicitCategories: boolean;
   }
   const deptMgrMap = new Map<string, InternalDeptMgr>();
 
@@ -1904,60 +1892,41 @@ export function getCompetitionAnalytics(
     rawName: string,
     rawCode: string,
     roleLabel: string,
-    rawSector: string,
-    rawCategory = ''
+    rawSector: string
   ) => {
     const cleanName = rawName.trim() || normalizeCode(rawCode);
     const noSpace = normalizeArabic(cleanName).replace(/\s+/g, '');
     if (!noSpace) return;
+    const rowSectors = resolveDepartmentManagerSectors(cleanName, rawSector);
     let dm = deptMgrMap.get(noSpace);
     if (!dm) {
-      const allManagedSectors = resolveDepartmentManagerSectors(cleanName, rawSector);
-      if (user.role !== 'admin' && !allManagedSectors.every((s) => authSet.has(s))) return;
-      const managedSectors = allManagedSectors.filter((s) => authSet.has(s));
-      if (managedSectors.length === 0) return;
-
       dm = {
         participantKey: `DEPT_MGR::${normalizeArabic(cleanName)}`,
         employeeCode: normalizeCode(rawCode),
         employeeName: cleanName,
         roleLabel: roleLabel || 'مدير إدارة',
-        managedSectors,
-        assignedCats: new Map<string, string>(),
-        hasExplicitCategories: false,
+        allManagedSectors: [...rowSectors],
+        managedSectors: rowSectors.filter((s) => authSet.has(s)),
       };
       deptMgrMap.set(noSpace, dm);
-    } else if (!dm.employeeCode && rawCode) {
-      dm.employeeCode = normalizeCode(rawCode);
-    }
-
-    const cleanCat = rawCategory.replace(/\s+/g, ' ').trim();
-    const normCat = normalizeCategoryText(cleanCat);
-    if (cleanCat && normCat) {
-      dm.hasExplicitCategories = true;
-      if (!dm.assignedCats.has(normCat)) {
-        const singleNonChainSec =
-          dm.managedSectors.length === 1 &&
-          dm.managedSectors[0] !== 'التوريد المباشر' &&
-          dm.managedSectors[0] !== 'التوريد المركزي'
-            ? dm.managedSectors[0]
-            : undefined;
-        const canonicalDisplay =
-          (isRafatMohamedName(cleanName)
-            ? sectorCategoriesMap.get('التوريد المركزي')?.get(normCat)
-            : singleNonChainSec
-              ? sectorCategoriesMap.get(singleNonChainSec)?.get(normCat)
-              : undefined) ??
-          allChainsCategoriesMap.get(normCat) ??
-          cleanCat;
-        dm.assignedCats.set(normCat, canonicalDisplay);
+    } else {
+      if (!dm.employeeCode && rawCode) {
+        dm.employeeCode = normalizeCode(rawCode);
+      }
+      for (const s of rowSectors) {
+        if (!dm.allManagedSectors.includes(s)) {
+          dm.allManagedSectors.push(s);
+        }
+        if (authSet.has(s) && !dm.managedSectors.includes(s)) {
+          dm.managedSectors.push(s);
+        }
       }
     }
   };
 
   for (const ct of catTargetRoles) {
     if (isDepartmentManagerJobTitle(ct.job_title)) {
-      registerDeptMgr(ct.employee_name, ct.employee_code, ct.job_title.trim(), ct.sector_name, ct.category_name);
+      registerDeptMgr(ct.employee_name, ct.employee_code, ct.job_title.trim(), ct.sector_name);
     }
   }
   // Fallback: if workbook has no `اهداف الفئات` sheet, include standard department managers if their sectors exist
@@ -1971,6 +1940,183 @@ export function getCompetitionAnalytics(
     }
     if (['التوريد المباشر', 'الجيش', 'التوب ريتيل'].some((s) => sectorsPresent.has(s))) {
       registerDeptMgr('عبدالستار مصطفى', '', 'مدير إدارة', 'التوريد المباشر + الجيش + التوب ريتيل');
+    }
+  }
+
+  // ==================== DYNAMIC LABEL-DRIVEN GROUP PARTITIONING ====================
+  // Dynamically groups all active (sector, slot) pairs across visible sectors by their normalized group label:
+  // - Matching labels across sectors (e.g. shared Group 1 or Direct+TopRetail Group 2) aggregate together.
+  // - Distinct active sector group labels (e.g. الجيش Group 2) automatically promote into extraGroups (Group 3+)
+  //   with completely independent sales, target rollup, and achievement % calculation.
+  // - Inactive sectors without overrides/items/sales/targets never spawn phantom extra groups.
+  const normGroupLabelKey = (label: string): string =>
+    normalizeArabic(label).replace(/\s+/g, ' ').trim();
+
+  const baseCompGroup1Label = resolveCompetitionGroupLabel(
+    selectedComp.group1Label,
+    DEFAULT_COMP_GROUP1_LABEL
+  );
+  const baseCompGroup2Label = resolveCompetitionGroupLabel(
+    selectedComp.group2Label,
+    DEFAULT_COMP_GROUP2_LABEL
+  );
+
+  const resolveVisibleSectorLabels = (sec: string): { g1: string; g2: string } => {
+    const ov = selectedComp.sectorGroupLabels?.[sec];
+    return {
+      g1: resolveCompetitionGroupLabel(ov?.group1Label, baseCompGroup1Label),
+      g2: resolveCompetitionGroupLabel(ov?.group2Label, baseCompGroup2Label),
+    };
+  };
+
+  const secHasExplicitOverride = (sec: string, slot: 1 | 2): boolean => {
+    const ov = selectedComp.sectorGroupLabels?.[sec];
+    if (!ov) return false;
+    const raw = slot === 1 ? ov.group1Label : ov.group2Label;
+    return Boolean((raw || '').trim());
+  };
+
+  const secHasSlotActivity = (sec: string, slot: 1 | 2): boolean => {
+    const ss = sectorSplitMap.get(sec);
+    const rt = sectorRollupTarget(sec);
+    if (slot === 1) {
+      if ((ss?.ind ?? 0) !== 0 || rt.ind > 0) return true;
+    } else {
+      if ((ss?.com ?? 0) !== 0 || rt.com > 0) return true;
+    }
+    const itemMatchesSlot = (ci: CompetitionItemConfig): boolean => {
+      const exact = normalizeCode(ci.itemCode);
+      const trimmed = stripLeadingZeros(exact);
+      const meta = exact ? itemByExact.get(exact) ?? (trimmed ? itemByTrimmed.get(trimmed) : undefined) : undefined;
+      const classAType = meta?.classAType ?? ci.classAType ?? 'other';
+      const g = ci.itemGroup === 1 || ci.itemGroup === 2 ? ci.itemGroup : classAType === 'industrial' ? 1 : classAType === 'commercial' ? 2 : 0;
+      return g === slot;
+    };
+    if (sectorsWithExplicitItems.has(sec)) {
+      return selectedComp.items.some(
+        (ci) => normalizeCompetitionItemSector(ci.sector) === sec && itemMatchesSlot(ci)
+      );
+    }
+    return selectedComp.items.some((ci) => !normalizeCompetitionItemSector(ci.sector) && itemMatchesSlot(ci));
+  };
+
+  const pickMajorityActiveLabel = (secs: string[], slot: 1 | 2, fallbackLabel: string): string => {
+    if (secs.length === 0) return fallbackLabel;
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const s of secs) {
+      const lbl = slot === 1 ? resolveVisibleSectorLabels(s).g1 : resolveVisibleSectorLabels(s).g2;
+      const k = normGroupLabelKey(lbl);
+      const entry = counts.get(k);
+      if (entry) {
+        entry.count++;
+      } else {
+        counts.set(k, { label: lbl, count: 1 });
+      }
+    }
+    let best = fallbackLabel;
+    let bestCount = -1;
+    for (const entry of counts.values()) {
+      if (entry.count > bestCount) {
+        bestCount = entry.count;
+        best = entry.label;
+      }
+    }
+    return best;
+  };
+
+  let primaryGroup1Label = baseCompGroup1Label;
+  let primaryGroup2Label = baseCompGroup2Label;
+  const group1Sectors: string[] = [];
+  const group2Sectors: string[] = [];
+  const group1SectorSlots: Record<string, 1 | 2> = {};
+  const group2SectorSlots: Record<string, 1 | 2> = {};
+  const extraGroupDefs: CompetitionExtraGroupDefinition[] = [];
+  type SlotDestination = { kind: 'primary1' } | { kind: 'primary2' } | { kind: 'extra'; key: string };
+  const slotDestMap = new Map<string, SlotDestination>();
+
+  if (visibleSectors.length === 1) {
+    const singleSec = visibleSectors[0];
+    const singleLabels = resolveVisibleSectorLabels(singleSec);
+    primaryGroup1Label = singleLabels.g1;
+    primaryGroup2Label = singleLabels.g2;
+    group1Sectors.push(singleSec);
+    group2Sectors.push(singleSec);
+    group1SectorSlots[singleSec] = 1;
+    group2SectorSlots[singleSec] = 2;
+    slotDestMap.set(`${singleSec}::1`, { kind: 'primary1' });
+    slotDestMap.set(`${singleSec}::2`, { kind: 'primary2' });
+  } else if (visibleSectors.length > 1) {
+    const activeCompSectors = visibleSectors.filter(
+      (s) =>
+        secHasSlotActivity(s, 1) ||
+        secHasSlotActivity(s, 2) ||
+        secHasExplicitOverride(s, 1) ||
+        secHasExplicitOverride(s, 2)
+    );
+
+    const baseG1Key = normGroupLabelKey(baseCompGroup1Label);
+    const activeUsingBaseG1 = activeCompSectors.some(
+      (s) => normGroupLabelKey(resolveVisibleSectorLabels(s).g1) === baseG1Key
+    );
+    if (!activeUsingBaseG1 && baseCompGroup1Label === DEFAULT_COMP_GROUP1_LABEL && activeCompSectors.length > 0) {
+      primaryGroup1Label = pickMajorityActiveLabel(activeCompSectors, 1, baseCompGroup1Label);
+    }
+
+    const baseG2Key = normGroupLabelKey(baseCompGroup2Label);
+    const activeUsingBaseG2 = activeCompSectors.some(
+      (s) => normGroupLabelKey(resolveVisibleSectorLabels(s).g2) === baseG2Key
+    );
+    if (!activeUsingBaseG2 && baseCompGroup2Label === DEFAULT_COMP_GROUP2_LABEL && activeCompSectors.length > 0) {
+      primaryGroup2Label = pickMajorityActiveLabel(activeCompSectors, 2, baseCompGroup2Label);
+    }
+
+    const primaryG1Key = normGroupLabelKey(primaryGroup1Label);
+    const primaryG2Key = normGroupLabelKey(primaryGroup2Label);
+    const extraDefByKey = new Map<string, CompetitionExtraGroupDefinition>();
+
+    for (const sec of visibleSectors) {
+      const { g1, g2 } = resolveVisibleSectorLabels(sec);
+      const slotPairs: Array<{ slot: 1 | 2; label: string }> = [
+        { slot: 1, label: g1 },
+        { slot: 2, label: g2 },
+      ];
+
+      for (const { slot, label } of slotPairs) {
+        const lKey = normGroupLabelKey(label);
+        const isActiveSlot = secHasSlotActivity(sec, slot) || secHasExplicitOverride(sec, slot);
+
+        if (lKey === primaryG1Key && (slot === 1 || primaryG1Key !== primaryG2Key)) {
+          slotDestMap.set(`${sec}::${slot}`, { kind: 'primary1' });
+          if (!group1Sectors.includes(sec)) group1Sectors.push(sec);
+          group1SectorSlots[sec] = slot;
+        } else if (lKey === primaryG2Key) {
+          slotDestMap.set(`${sec}::${slot}`, { kind: 'primary2' });
+          if (!group2Sectors.includes(sec)) group2Sectors.push(sec);
+          group2SectorSlots[sec] = slot;
+        } else if (isActiveSlot) {
+          const extraKey = `g::${lKey}`;
+          slotDestMap.set(`${sec}::${slot}`, { kind: 'extra', key: extraKey });
+          let def = extraDefByKey.get(extraKey);
+          if (!def) {
+            def = { key: extraKey, label, slot, sectors: [], sectorSlots: {} };
+            extraDefByKey.set(extraKey, def);
+            extraGroupDefs.push(def);
+          }
+          if (!def.sectors.includes(sec)) def.sectors.push(sec);
+          def.sectorSlots![sec] = slot;
+        } else {
+          // Inactive sector with fallback default label stays silently in its default primary slot (0/0)
+          if (slot === 1) {
+            slotDestMap.set(`${sec}::1`, { kind: 'primary1' });
+            if (!group1Sectors.includes(sec)) group1Sectors.push(sec);
+            group1SectorSlots[sec] = 1;
+          } else {
+            slotDestMap.set(`${sec}::2`, { kind: 'primary2' });
+            if (!group2Sectors.includes(sec)) group2Sectors.push(sec);
+            group2SectorSlots[sec] = 2;
+          }
+        }
+      }
     }
   }
 
@@ -1989,6 +2135,9 @@ export function getCompetitionAnalytics(
     isAutoTarget: boolean;
     target: TargetSplit;
     sold: SplitBucket;
+    industrialApplicable: boolean;
+    commercialApplicable: boolean;
+    extraGroups: CompetitionExtraGroupMetric[];
     achievedItems: CompetitionParticipantItemBreakdown[];
   }): CompetitionParticipantRow => {
     const indSold = roundQty(base.sold.ind);
@@ -2017,13 +2166,96 @@ export function getCompetitionAnalytics(
       commercialSoldQty: comSold,
       industrialTargetQty: indTarget,
       commercialTargetQty: comTarget,
-      industrialAchievementPct: calculateQtyAchievementPct(indSold, indTarget),
-      commercialAchievementPct: calculateQtyAchievementPct(comSold, comTarget),
+      industrialAchievementPct: base.industrialApplicable ? calculateQtyAchievementPct(indSold, indTarget) : null,
+      commercialAchievementPct: base.commercialApplicable ? calculateQtyAchievementPct(comSold, comTarget) : null,
+      industrialApplicable: base.industrialApplicable,
+      commercialApplicable: base.commercialApplicable,
+      ...(extraGroupDefs.length > 0 ? { extraGroups: base.extraGroups } : {}),
       achievedItems: base.achievedItems,
     };
   };
 
+  const buildSingleSectorSplitAndExtras = (
+    sec: string,
+    rawSold: SplitBucket,
+    rawTarget: TargetSplit
+  ): {
+    sold: SplitBucket;
+    target: TargetSplit;
+    industrialApplicable: boolean;
+    commercialApplicable: boolean;
+    extraGroups: CompetitionExtraGroupMetric[];
+  } => {
+    const dest1 = slotDestMap.get(`${sec}::1`) ?? { kind: 'primary1' as const };
+    const dest2 = slotDestMap.get(`${sec}::2`) ?? { kind: 'primary2' as const };
+
+    let indSold = 0;
+    let indTarget = 0;
+    let comSold = 0;
+    let comTarget = 0;
+    let industrialApplicable = extraGroupDefs.length === 0;
+    let commercialApplicable = extraGroupDefs.length === 0;
+    const extraAcc = new Map<string, { applicable: boolean; sold: number; target: number }>();
+
+    const routeSlot = (dest: SlotDestination, sVal: number, tVal: number) => {
+      if (dest.kind === 'primary1') {
+        industrialApplicable = true;
+        indSold += sVal;
+        indTarget += tVal;
+      } else if (dest.kind === 'primary2') {
+        commercialApplicable = true;
+        comSold += sVal;
+        comTarget += tVal;
+      } else {
+        const cur = extraAcc.get(dest.key) ?? { applicable: false, sold: 0, target: 0 };
+        cur.applicable = true;
+        cur.sold += sVal;
+        cur.target += tVal;
+        extraAcc.set(dest.key, cur);
+      }
+    };
+
+    routeSlot(dest1, rawSold.ind, rawTarget.ind);
+    routeSlot(dest2, rawSold.com, rawTarget.com);
+
+    const extraGroups: CompetitionExtraGroupMetric[] = extraGroupDefs.map((def) => {
+      const acc = extraAcc.get(def.key);
+      if (!acc || !acc.applicable) {
+        return {
+          key: def.key,
+          label: def.label,
+          slot: def.sectorSlots?.[sec] ?? def.slot,
+          applicable: false,
+          soldQty: 0,
+          targetQty: 0,
+          achievementPct: null,
+        };
+      }
+      const sQty = roundQty(acc.sold);
+      const tQty = roundQty(acc.target);
+      return {
+        key: def.key,
+        label: def.label,
+        slot: def.sectorSlots?.[sec] ?? def.slot,
+        applicable: true,
+        soldQty: sQty,
+        targetQty: tQty,
+        achievementPct: calculateQtyAchievementPct(sQty, tQty),
+      };
+    });
+    return {
+      sold: { ind: indSold, com: comSold, total: rawSold.total },
+      target: { ind: indTarget, com: comTarget, total: rawTarget.total },
+      industrialApplicable,
+      commercialApplicable,
+      extraGroups,
+    };
+  };
+
   for (const dm of deptMgrMap.values()) {
+    if (user.role !== 'admin' && !dm.allManagedSectors.every((s) => authSet.has(s))) continue;
+    if (dm.managedSectors.length === 0) continue;
+
     const activeManagedSectors =
       sectorFilter.mode === 'UNLINKED'
         ? []
@@ -2032,44 +2264,59 @@ export function getCompetitionAnalytics(
 
     const target: TargetSplit = { ind: 0, com: 0, total: 0 };
     const sold: SplitBucket = { ind: 0, com: 0, total: 0 };
+    const extraAccum = new Map<string, { applicable: boolean; sold: number; target: number }>();
+    for (const def of extraGroupDefs) {
+      extraAccum.set(def.key, { applicable: false, sold: 0, target: 0 });
+    }
+    let industrialApplicable = extraGroupDefs.length === 0;
+    let commercialApplicable = extraGroupDefs.length === 0;
     const dmItems = new Map<string, CompetitionParticipantItemBreakdown>();
+
+    const routeManagedSlot = (dest: SlotDestination, sVal: number, tVal: number) => {
+      if (dest.kind === 'primary1') {
+        industrialApplicable = true;
+        sold.ind += sVal;
+        target.ind += tVal;
+      } else if (dest.kind === 'primary2') {
+        commercialApplicable = true;
+        sold.com += sVal;
+        target.com += tVal;
+      } else {
+        const acc = extraAccum.get(dest.key);
+        if (acc) {
+          acc.applicable = true;
+          acc.sold += sVal;
+          acc.target += tVal;
+        }
+      }
+    };
 
     for (const sec of activeManagedSectors) {
       const rt = sectorRollupTarget(sec);
-      target.ind += rt.ind;
-      target.com += rt.com;
+      const ss = sectorSplitMap.get(sec) ?? ZERO_SPLIT;
       target.total += rt.total;
+      sold.total += ss.total;
 
-      if (dm.hasExplicitCategories) {
-        const useSectorCatWhenSingleNonChain =
-          dm.managedSectors.length === 1 && sec !== 'التوريد المباشر' && sec !== 'التوريد المركزي';
-        for (const normCat of dm.assignedCats.keys()) {
-          const preferSectorCat =
-            (useSectorCatWhenSingleNonChain || !allChainsCategoriesMap.has(normCat)) &&
-            (sectorCategoriesMap.get(sec)?.has(normCat) ?? false);
-          const bucket = preferSectorCat
-            ? sectorCatSplitMap.get(`${sec}::${normCat}`)
-            : sectorChainsCatSplitMap.get(`${sec}::${normCat}`);
-          const itemBucket = preferSectorCat
-            ? sectorCatItemsMap.get(`${sec}::${normCat}`)
-            : sectorChainsCatItemsMap.get(`${sec}::${normCat}`);
-          if (bucket) {
-            sold.ind += bucket.ind;
-            sold.com += bucket.com;
-            sold.total += bucket.total;
-          }
-          mergeItemBreakdownMaps(dmItems, itemBucket);
-        }
-      } else {
-        const ss = sectorSplitMap.get(sec);
-        if (ss) {
-          sold.ind += ss.ind;
-          sold.com += ss.com;
-          sold.total += ss.total;
-        }
-        mergeItemBreakdownMaps(dmItems, sectorItemsMap.get(sec));
-      }
+      routeManagedSlot(slotDestMap.get(`${sec}::1`) ?? { kind: 'primary1' }, ss.ind, rt.ind);
+      routeManagedSlot(slotDestMap.get(`${sec}::2`) ?? { kind: 'primary2' }, ss.com, rt.com);
+
+      mergeItemBreakdownMaps(dmItems, sectorItemsMap.get(sec));
     }
+
+    const extraGroups: CompetitionExtraGroupMetric[] = extraGroupDefs.map((def) => {
+      const acc = extraAccum.get(def.key)!;
+      const sQty = roundQty(acc.sold);
+      const tQty = roundQty(acc.target);
+      return {
+        key: def.key,
+        label: def.label,
+        slot: def.slot,
+        applicable: acc.applicable,
+        soldQty: sQty,
+        targetQty: tQty,
+        achievementPct: acc.applicable ? calculateQtyAchievementPct(sQty, tQty) : null,
+      };
+    });
 
     participants.push(
       toRow({
@@ -2080,10 +2327,13 @@ export function getCompetitionAnalytics(
         roleKind: 'department_manager',
         sectorName: activeManagedSectors.join(' + '),
         managedSectors: activeManagedSectors,
-        assignedCategories: dm.hasExplicitCategories ? Array.from(dm.assignedCats.values()) : [],
+        assignedCategories: [],
         isAutoTarget: true,
         target,
         sold,
+        industrialApplicable,
+        commercialApplicable,
+        extraGroups,
         achievedItems: finalizeItemBreakdownList(dmItems),
       })
     );
@@ -2091,6 +2341,7 @@ export function getCompetitionAnalytics(
 
   for (const sm of secMgrMap.values()) {
     if (!isSectorVisible(sm.sectorName)) continue;
+    const part = buildSingleSectorSplitAndExtras(sm.sectorName, sm.sold, sm.target);
     participants.push(
       toRow({
         participantKey: sm.participantKey,
@@ -2102,8 +2353,11 @@ export function getCompetitionAnalytics(
         managedSectors: [sm.sectorName],
         assignedCategories: sm.hasExplicitCategories ? Array.from(sm.assignedCats.values()) : [],
         isAutoTarget: false,
-        target: sm.target,
-        sold: sm.sold,
+        target: part.target,
+        sold: part.sold,
+        industrialApplicable: part.industrialApplicable,
+        commercialApplicable: part.commercialApplicable,
+        extraGroups: part.extraGroups,
         achievedItems: sm.achievedItems,
       })
     );
@@ -2111,6 +2365,7 @@ export function getCompetitionAnalytics(
 
   for (const sp of supMap.values()) {
     if (!isSectorVisible(sp.sectorName)) continue;
+    const part = buildSingleSectorSplitAndExtras(sp.sectorName, sp.sold, sp.target);
     participants.push(
       toRow({
         participantKey: sp.participantKey,
@@ -2122,8 +2377,11 @@ export function getCompetitionAnalytics(
         managedSectors: [sp.sectorName],
         assignedCategories: sp.hasExplicitCategories ? Array.from(sp.assignedCats.values()) : [],
         isAutoTarget: false,
-        target: sp.target,
-        sold: sp.sold,
+        target: part.target,
+        sold: part.sold,
+        industrialApplicable: part.industrialApplicable,
+        commercialApplicable: part.commercialApplicable,
+        extraGroups: part.extraGroups,
         achievedItems: sp.achievedItems,
       })
     );
@@ -2131,6 +2389,7 @@ export function getCompetitionAnalytics(
 
   for (const rp of allAuthReps) {
     if (!isSectorVisible(rp.sectorName)) continue;
+    const part = buildSingleSectorSplitAndExtras(rp.sectorName, rp.sold, rp.target);
     participants.push(
       toRow({
         participantKey: rp.participantKey,
@@ -2142,8 +2401,11 @@ export function getCompetitionAnalytics(
         managedSectors: [rp.sectorName],
         assignedCategories: [],
         isAutoTarget: false,
-        target: rp.target,
-        sold: rp.sold,
+        target: part.target,
+        sold: part.sold,
+        industrialApplicable: part.industrialApplicable,
+        commercialApplicable: part.commercialApplicable,
+        extraGroups: part.extraGroups,
         achievedItems: rp.achievedItems,
       })
     );
@@ -2171,18 +2433,37 @@ export function getCompetitionAnalytics(
   let totalTargetQty = 0;
   let totalIndustrialTargetQty = 0;
   let totalCommercialTargetQty = 0;
+  const summaryExtraAccum = new Map<string, { sold: number; target: number; itemCount: number }>();
+  for (const def of extraGroupDefs) {
+    summaryExtraAccum.set(def.key, { sold: 0, target: 0, itemCount: 0 });
+  }
+
+  const routeSummarySlot = (dest: SlotDestination, sVal: number, tVal: number) => {
+    if (dest.kind === 'primary1') {
+      totalIndustrialSoldQty += sVal;
+      totalIndustrialTargetQty += tVal;
+    } else if (dest.kind === 'primary2') {
+      totalCommercialSoldQty += sVal;
+      totalCommercialTargetQty += tVal;
+    } else {
+      const acc = summaryExtraAccum.get(dest.key);
+      if (acc) {
+        acc.sold += sVal;
+        acc.target += tVal;
+      }
+    }
+  };
 
   for (const sec of visibleSectors) {
     const ss = sectorSplitMap.get(sec);
+    const rt = sectorRollupTarget(sec);
     if (ss) {
       totalStandardSoldQty += ss.total;
-      totalIndustrialSoldQty += ss.ind;
-      totalCommercialSoldQty += ss.com;
     }
-    const rt = sectorRollupTarget(sec);
     totalTargetQty += rt.total;
-    totalIndustrialTargetQty += rt.ind;
-    totalCommercialTargetQty += rt.com;
+
+    routeSummarySlot(slotDestMap.get(`${sec}::1`) ?? { kind: 'primary1' }, ss?.ind ?? 0, rt.ind);
+    routeSummarySlot(slotDestMap.get(`${sec}::2`) ?? { kind: 'primary2' }, ss?.com ?? 0, rt.com);
   }
 
   const roundedSoldTotal = roundQty(totalStandardSoldQty);
@@ -2193,16 +2474,68 @@ export function getCompetitionAnalytics(
   const roundedComTargetTotal = roundQty(totalCommercialTargetQty);
 
   const visibleFallbackToLegacy = visibleSectors.some((sec) => !sectorsWithExplicitItems.has(sec));
-  const filteredSelectedItemsCount =
+  const filteredSelectedItems =
     sectorFilter.mode === 'ALL'
-      ? selectedComp.items.length
+      ? selectedComp.items
       : sectorFilter.mode === 'UNLINKED'
-        ? 0
+        ? []
         : selectedComp.items.filter((ci) => {
             const sec = normalizeCompetitionItemSector(ci.sector);
             if (!sec) return visibleFallbackToLegacy;
             return visibleSectorsSet.has(sec);
-          }).length;
+          });
+
+  let group1ItemCount = 0;
+  let group2ItemCount = 0;
+  for (const ci of filteredSelectedItems) {
+    const sec = normalizeCompetitionItemSector(ci.sector);
+    const exactCode = normalizeCode(ci.itemCode);
+    const trimmedCode = stripLeadingZeros(exactCode);
+    const meta = exactCode
+      ? itemByExact.get(exactCode) ?? (trimmedCode ? itemByTrimmed.get(trimmedCode) : undefined)
+      : undefined;
+    const classAType = meta?.classAType ?? ci.classAType ?? 'other';
+    const effGroup =
+      ci.itemGroup === 1 || ci.itemGroup === 2
+        ? ci.itemGroup
+        : classAType === 'industrial'
+          ? 1
+          : classAType === 'commercial'
+            ? 2
+            : 0;
+    if (effGroup !== 1 && effGroup !== 2) continue;
+    if (!sec) {
+      if (effGroup === 1) group1ItemCount++;
+      else group2ItemCount++;
+      continue;
+    }
+    const dest = slotDestMap.get(`${sec}::${effGroup}`);
+    if (!dest || dest.kind === 'primary1') {
+      if (!dest && effGroup === 2) group2ItemCount++;
+      else group1ItemCount++;
+    } else if (dest.kind === 'primary2') {
+      group2ItemCount++;
+    } else {
+      const acc = summaryExtraAccum.get(dest.key);
+      if (acc) acc.itemCount++;
+    }
+  }
+
+  const summaryExtraGroups: CompetitionExtraGroupSummary[] = extraGroupDefs.map((def) => {
+    const acc = summaryExtraAccum.get(def.key)!;
+    const sQty = roundQty(acc.sold);
+    const tQty = roundQty(acc.target);
+    return {
+      key: def.key,
+      label: def.label,
+      slot: def.slot,
+      sectors: def.sectors,
+      itemCount: acc.itemCount,
+      soldQty: sQty,
+      targetQty: tQty,
+      achievementPct: calculateQtyAchievementPct(sQty, tQty),
+    };
+  });
 
   return {
     competition: selectedComp,
@@ -2210,8 +2543,17 @@ export function getCompetitionAnalytics(
     catalogItems,
     participants,
     availableSectors,
+    groupDefinitions: {
+      group1Label: primaryGroup1Label,
+      group2Label: primaryGroup2Label,
+      group1Sectors,
+      group2Sectors,
+      group1SectorSlots,
+      group2SectorSlots,
+      extraGroups: extraGroupDefs,
+    },
     summary: {
-      totalSelectedItems: filteredSelectedItemsCount,
+      totalSelectedItems: filteredSelectedItems.length,
       totalTeamMembers: participants.length,
       totalStandardSoldQty: roundedSoldTotal,
       totalTargetQty: roundedTargetTotal,
@@ -2222,6 +2564,9 @@ export function getCompetitionAnalytics(
       totalCommercialTargetQty: roundedComTargetTotal,
       industrialAchievementPct: calculateQtyAchievementPct(roundedIndSoldTotal, roundedIndTargetTotal),
       commercialAchievementPct: calculateQtyAchievementPct(roundedComSoldTotal, roundedComTargetTotal),
+      group1ItemCount,
+      group2ItemCount,
+      ...(summaryExtraGroups.length > 0 ? { extraGroups: summaryExtraGroups } : {}),
     },
   };
 }
