@@ -5,9 +5,27 @@ import type { UserProfile, UserRole } from '../src/types/bi.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === 'production' || process.argv.includes('--prod');
+}
+
+export function assertProductionSessionSecret(): void {
+  if (!isProductionRuntime()) return;
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (!envSecret || envSecret.length < 16) {
+    throw new Error('يجب ضبط متغير البيئة SESSION_SECRET بطول لا يقل عن 16 حرفاً في بيئة الإنتاج');
+  }
+}
+
 function getSessionSecret(): string {
   const envSecret = process.env.SESSION_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_SECRET;
+  if (envSecret && envSecret.length >= 16) {
+    return envSecret;
+  }
+  if (isProductionRuntime()) {
+    throw new Error('يجب ضبط متغير البيئة SESSION_SECRET بطول لا يقل عن 16 حرفاً في بيئة الإنتاج');
+  }
+  return EPHEMERAL_SECRET;
 }
 
 export function hashPassword(password: string): string {

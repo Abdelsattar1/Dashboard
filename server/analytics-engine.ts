@@ -38,6 +38,11 @@ import {
 } from './excel-engine.ts';
 import { AuthorizationError } from '../src/utils/errors.ts';
 import {
+  getDepartmentManagerRules,
+  matchDepartmentManagerRule,
+  resolveDepartmentManagerSectorsWithRules,
+} from '../src/utils/dept-manager-rules.ts';
+import {
   COMMISSION_ROLE_LABELS,
   createDefaultCommissionRules,
   evaluateCommissionForParticipant,
@@ -132,6 +137,117 @@ function getActiveBatch(db: Database.Database): ActiveBatchInfo | null {
     unlinkedBranchCount: row.unlinked_branch_count,
     unlinkedSectorCount: row.unlinked_sector_count,
   };
+}
+
+function extractValidMonthKey(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  return /^\d{4}-\d{2}/.test(s) ? s.slice(0, 7) : '';
+}
+
+function getBatchRealMonths(db: Database.Database, batchId: number): string[] {
+  try {
+    const rows = db
+      .prepare(
+        `SELECT DISTINCT substr(billing_date, 1, 7) AS m
+         FROM sales_records
+         WHERE batch_id = ? AND billing_date IS NOT NULL AND length(trim(billing_date)) >= 7
+         ORDER BY m ASC`
+      )
+      .all(batchId) as Array<{ m: string }>;
+    return rows.map((r) => String(r.m || '').trim()).filter((m) => /^\d{4}-\d{2}$/.test(m));
+  } catch {
+    return [];
+  }
+}
+
+export function resolveTargetPeriodKeyForWrite(
+  db: Database.Database,
+  batchId: number | null,
+  opts?: { startDate?: string; endDate?: string; periodKey?: string }
+): string {
+  const explicit = extractValidMonthKey(opts?.periodKey);
+  if (explicit) return explicit;
+  const startM = extractValidMonthKey(opts?.startDate);
+  const endM = extractValidMonthKey(opts?.endDate);
+  if (startM && endM && startM === endM) return startM;
+  if (endM && !startM) return endM;
+  if (startM && !endM) return startM;
+  if (!startM && !endM && batchId !== null) {
+    const months = getBatchRealMonths(db, batchId);
+    if (months.length === 1) return months[0];
+  }
+  return '';
+}
+
+function resolveSectorTargetsForScope(
+  db: Database.Database,
+  batchId: number,
+  params?: { startDate?: string; endDate?: string }
+): Map<string, { target: number; isOriginal: boolean }> {
+  const dbSectors = db
+    .prepare(`SELECT sector_name, monthly_target, is_original_sector FROM sectors WHERE batch_id = ?`)
+    .all(batchId) as Array<{ sector_name: string; monthly_target: number; is_original_sector: number }>;
+
+  const result = new Map<string, { target: number; isOriginal: boolean }>();
+
+  let secPeriodRows: Array<{ sector_name: string; period_key: string; monthly_target: number }> = [];
+  try {
+    secPeriodRows = db
+      .prepare(`SELECT sector_name, COALESCE(period_key, '') AS period_key, monthly_target FROM sector_period_targets WHERE batch_id = ?`)
+      .all(batchId) as Array<{ sector_name: string; period_key: string; monthly_target: number }>;
+  } catch {
+    secPeriodRows = [];
+  }
+
+  if (secPeriodRows.length === 0) {
+    for (const s of dbSectors) {
+      result.set(s.sector_name, {
+        target: Number(s.monthly_target || 0),
+        isOriginal: s.is_original_sector === 1,
+      });
+    }
+    return result;
+  }
+
+  const sectorsWithPeriodRows = new Set<string>();
+  for (const s of dbSectors) {
+    result.set(s.sector_name, {
+      target: 0,
+      isOriginal: s.is_original_sector === 1,
+    });
+  }
+
+  const startM = extractValidMonthKey(params?.startDate);
+  const endM = extractValidMonthKey(params?.endDate);
+
+  for (const sp of secPeriodRows) {
+    const secName = canonicalizeSectorName(sp.sector_name) || sp.sector_name.trim();
+    if (!secName) continue;
+    sectorsWithPeriodRows.add(secName);
+    const pKey = extractValidMonthKey(sp.period_key);
+    if (!pKey) continue;
+    if (startM && pKey < startM) continue;
+    if (endM && pKey > endM) continue;
+    const prev = result.get(secName) ?? {
+      target: 0,
+      isOriginal: ORIGINAL_SECTORS.includes(secName as (typeof ORIGINAL_SECTORS)[number]),
+    };
+    prev.target = Number((prev.target + Number(sp.monthly_target || 0)).toFixed(2));
+    result.set(secName, prev);
+  }
+
+  if (!startM && !endM) {
+    for (const s of dbSectors) {
+      if (!sectorsWithPeriodRows.has(s.sector_name)) {
+        result.set(s.sector_name, {
+          target: Number(s.monthly_target || 0),
+          isOriginal: s.is_original_sector === 1,
+        });
+      }
+    }
+  }
+
+  return result;
 }
 
 function resolveAuthorizedSectors(user: UserProfile): string[] {
@@ -272,18 +388,8 @@ export function getDashboardSummary(
     )
     .get(...scope.args) as { min_date: string | null; max_date: string | null };
 
-  // Fetch sector targets from DB for this batch
-  const dbSectors = db
-    .prepare(`SELECT sector_name, monthly_target, is_original_sector FROM sectors WHERE batch_id = ?`)
-    .all(activeBatch.id) as Array<{ sector_name: string; monthly_target: number; is_original_sector: number }>;
-
-  const targetBySector = new Map<string, { target: number; isOriginal: boolean }>();
-  for (const s of dbSectors) {
-    targetBySector.set(s.sector_name, {
-      target: s.monthly_target,
-      isOriginal: s.is_original_sector === 1,
-    });
-  }
+  // Fetch sector targets isolated by period (`sector_period_targets` with fallback to `sectors`)
+  const targetBySector = resolveSectorTargetsForScope(db, activeBatch.id, params);
 
   // Group sales by resolved_sector
   const groupedSales = db
@@ -2002,13 +2108,15 @@ export function saveRepTargetMode(
 export function saveRepManualTargets(
   db: Database.Database,
   targets: RepManualTargetInput[],
-  user?: UserProfile
+  user?: UserProfile,
+  opts?: { startDate?: string; endDate?: string; periodKey?: string }
 ): string[] {
   if (user && user.role !== 'admin' && user.role !== 'sector_manager') {
     throw new AuthorizationError('صلاحية إدخال وتعديل أهداف المناديب متاحة للأدمن ومدير القطاع أو الإدارة فقط');
   }
 
   const activeBatch = getActiveBatch(db);
+  const periodKey = resolveTargetPeriodKeyForWrite(db, activeBatch?.id ?? null, opts);
   const repSectorMap = new Map<string, string>();
   if (activeBatch) {
     const repRows = db
@@ -2040,9 +2148,9 @@ export function saveRepManualTargets(
   const tx = db.transaction(() => {
     const stmt = db.prepare(
       `INSERT INTO rep_manual_targets (
-        rep_code, rep_name, sector_name, target_value, updated_at
-      ) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(rep_code) DO UPDATE SET
+        rep_code, period_key, rep_name, sector_name, target_value, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(rep_code, period_key) DO UPDATE SET
         rep_name = COALESCE(NULLIF(excluded.rep_name, ''), rep_manual_targets.rep_name),
         sector_name = COALESCE(NULLIF(excluded.sector_name, ''), rep_manual_targets.sector_name),
         target_value = excluded.target_value,
@@ -2070,7 +2178,7 @@ export function saveRepManualTargets(
 
       const cleanVal = Number(rawVal.toFixed(2));
       const cleanName = String(item.repName || '').trim();
-      stmt.run(repCode, cleanName, resolvedSector, cleanVal, now);
+      stmt.run(repCode, periodKey, cleanName, resolvedSector, cleanVal, now);
       savedCodes.push(repCode);
     }
   });
@@ -2098,9 +2206,28 @@ export function getRepsAnalytics(
   const manualSectorExactMap = new Map<string, string>();
   const manualSectorTrimmedMap = new Map<string, string>();
   try {
-    const manualRows = db
-      .prepare(`SELECT rep_code, COALESCE(sector_name, '') AS sector_name, target_value FROM rep_manual_targets`)
-      .all() as Array<{ rep_code: string; sector_name: string; target_value: number }>;
+    let manualRows: Array<{ rep_code: string; period_key: string; sector_name: string; target_value: number }> = [];
+    try {
+      manualRows = db
+        .prepare(`SELECT rep_code, COALESCE(period_key, '') AS period_key, COALESCE(sector_name, '') AS sector_name, target_value FROM rep_manual_targets`)
+        .all() as Array<{ rep_code: string; period_key: string; sector_name: string; target_value: number }>;
+    } catch {
+      const legacyRows = db
+        .prepare(`SELECT rep_code, COALESCE(sector_name, '') AS sector_name, target_value FROM rep_manual_targets`)
+        .all() as Array<{ rep_code: string; sector_name: string; target_value: number }>;
+      manualRows = legacyRows.map((r) => ({ ...r, period_key: '' }));
+    }
+
+    const startM = extractValidMonthKey(params.startDate);
+    const endM = extractValidMonthKey(params.endDate);
+    const singleM = startM && endM && startM === endM ? startM : '';
+    const batchMonthsSet = new Set(getBatchRealMonths(db, activeBatch.id));
+
+    const groupedByRep = new Map<
+      string,
+      { trimmed: string; sector: string; periodVals: Map<string, number>; globalVal: number | null }
+    >();
+
     for (const mr of manualRows) {
       const exact = normalizeCode(mr.rep_code) || String(mr.rep_code || '').trim();
       if (!exact) continue;
@@ -2119,9 +2246,56 @@ export function getRepsAnalytics(
       const val = Number(mr.target_value);
       if (!Number.isFinite(val) || val < 0) continue;
       const cleanVal = Number(val.toFixed(2));
-      manualExactMap.set(exact, cleanVal);
-      if (trimmed && !manualTrimmedMap.has(trimmed)) {
-        manualTrimmedMap.set(trimmed, cleanVal);
+      const pKey = extractValidMonthKey(mr.period_key);
+
+      let entry = groupedByRep.get(exact);
+      if (!entry) {
+        entry = { trimmed, sector: cleanSec, periodVals: new Map<string, number>(), globalVal: null };
+        groupedByRep.set(exact, entry);
+      }
+      if (pKey) {
+        entry.periodVals.set(pKey, cleanVal);
+      } else {
+        entry.globalVal = cleanVal;
+      }
+    }
+
+    for (const [exact, entry] of groupedByRep.entries()) {
+      let resolvedVal: number | null = null;
+      if (singleM) {
+        if (entry.periodVals.has(singleM)) {
+          resolvedVal = entry.periodVals.get(singleM)!;
+        } else if (entry.globalVal !== null) {
+          resolvedVal = entry.globalVal;
+        }
+      } else if (startM || endM) {
+        let sum = 0;
+        let matchedAny = false;
+        for (const [pKey, v] of entry.periodVals.entries()) {
+          if (startM && pKey < startM) continue;
+          if (endM && pKey > endM) continue;
+          sum += v;
+          matchedAny = true;
+        }
+        if (matchedAny) resolvedVal = Number(sum.toFixed(2));
+        else if (entry.globalVal !== null) resolvedVal = entry.globalVal;
+      } else {
+        let sum = 0;
+        let matchedAny = false;
+        for (const [pKey, v] of entry.periodVals.entries()) {
+          if (batchMonthsSet.size > 0 && !batchMonthsSet.has(pKey)) continue;
+          sum += v;
+          matchedAny = true;
+        }
+        if (matchedAny) resolvedVal = Number(sum.toFixed(2));
+        else if (entry.globalVal !== null) resolvedVal = entry.globalVal;
+      }
+
+      if (resolvedVal !== null) {
+        manualExactMap.set(exact, resolvedVal);
+        if (entry.trimmed && !manualTrimmedMap.has(entry.trimmed)) {
+          manualTrimmedMap.set(entry.trimmed, resolvedVal);
+        }
       }
     }
   } catch {
@@ -2917,42 +3091,20 @@ function isDepartmentManagerJobTitle(jobTitle: string): boolean {
   );
 }
 
-function isRafatMohamedName(employeeName: string): boolean {
-  return normalizeArabic(employeeName).replace(/\s+/g, '').includes('رافتمحمد');
-}
-
-function isAbdelSattarName(employeeName: string): boolean {
-  return normalizeArabic(employeeName).replace(/\s+/g, '').includes('عبدالستارمصطفي');
-}
-
-function resolveDepartmentManagerSectors(employeeName: string, rawSectorName: string): string[] {
-  if (isRafatMohamedName(employeeName)) {
-    return ['التوريد المركزي'];
-  }
-  if (isAbdelSattarName(employeeName)) {
-    return ['التوريد المباشر', 'الجيش', 'التوب ريتيل'];
-  }
-  const normSec = normalizeArabic(rawSectorName);
-  const matched: string[] = [];
-  if (normSec.includes('مباشر')) matched.push('التوريد المباشر');
-  if (normSec.includes('مركزي')) matched.push('التوريد المركزي');
-  if ((normSec.includes('توب') && normSec.includes('ريتيل')) || (normSec.includes('تجزئ') && normSec.includes('مميز'))) {
-    matched.push('التوب ريتيل');
-  }
-  if (normSec.includes('جيش')) matched.push('الجيش');
-  if (matched.length > 0) return matched;
-  const canon = rawSectorName ? canonicalizeSectorName(rawSectorName) : '';
-  return canon ? [canon] : [...ORIGINAL_SECTORS];
-}
-
 function normalizeCategoryText(raw: string): string {
   return normalizeArabic(raw).replace(/\s+/g, '');
 }
 
 const UNCLASSIFIED_CAT_NORM = normalizeCategoryText('غير مصنف');
-const ABDEL_SATTAR_SECTOR_LABEL = 'التوريد المباشر + الجيش + التوب ريتيل';
 
-export function buildItemCategoryTargetKey(
+function normalizeKeySegmentPreserveSpaces(raw: string): string {
+  return normalizeArabic(raw)
+    .replace(/::/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildLegacyCompactTargetKey(
   sectorName: string,
   jobTitle: string,
   employeeName: string,
@@ -2975,18 +3127,168 @@ export function buildItemCategoryTargetKey(
   ].join('::');
 }
 
+export function buildItemCategoryTargetKey(
+  sectorName: string,
+  jobTitle: string,
+  employeeName: string,
+  categoryName: string,
+  periodKey = ''
+): string {
+  const rawSector = String(sectorName || '').trim();
+  const canonSec = rawSector.includes('+')
+    ? rawSector
+        .split('+')
+        .map((part) => canonicalizeSectorName(part.trim()) || part.trim())
+        .filter(Boolean)
+        .join('+')
+    : canonicalizeSectorName(rawSector) || rawSector;
+
+  const segments = [
+    normalizeKeySegmentPreserveSpaces(canonSec),
+    normalizeKeySegmentPreserveSpaces(jobTitle),
+    normalizeKeySegmentPreserveSpaces(employeeName),
+    normalizeKeySegmentPreserveSpaces(categoryName),
+  ];
+  const cleanPeriod = extractValidMonthKey(periodKey);
+  if (cleanPeriod) {
+    segments.push(cleanPeriod);
+  }
+  return segments.join('::');
+}
+
+function loadScopedItemCategoryTargetResolver(
+  db: Database.Database,
+  batchId: number,
+  params?: { startDate?: string; endDate?: string }
+): (sectorName: string, jobTitle: string, employeeName: string, categoryName: string) => number {
+  let rows: Array<{
+    target_key: string;
+    sector_name: string;
+    job_title: string;
+    employee_name: string;
+    category_name: string;
+    period_key: string;
+    target_value: number;
+  }> = [];
+  try {
+    rows = db
+      .prepare(
+        `SELECT target_key, sector_name, job_title, employee_name, category_name, COALESCE(period_key, '') AS period_key, target_value
+         FROM item_category_targets`
+      )
+      .all() as typeof rows;
+  } catch {
+    try {
+      const legacy = db
+        .prepare(`SELECT target_key, sector_name, job_title, employee_name, category_name, target_value FROM item_category_targets`)
+        .all() as Array<{
+        target_key: string;
+        sector_name: string;
+        job_title: string;
+        employee_name: string;
+        category_name: string;
+        target_value: number;
+      }>;
+      rows = legacy.map((r) => ({ ...r, period_key: '' }));
+    } catch {
+      rows = [];
+    }
+  }
+
+  const periodByBaseKey = new Map<string, Map<string, number>>();
+  const globalByBaseKey = new Map<string, number>();
+  const legacyCompactGlobalMap = new Map<string, number>();
+
+  for (const r of rows) {
+    const val = Number(r.target_value || 0);
+    if (!Number.isFinite(val)) continue;
+    const baseKey = buildItemCategoryTargetKey(r.sector_name, r.job_title, r.employee_name, r.category_name);
+    const pKey = extractValidMonthKey(r.period_key);
+    if (pKey) {
+      let pMap = periodByBaseKey.get(baseKey);
+      if (!pMap) {
+        pMap = new Map<string, number>();
+        periodByBaseKey.set(baseKey, pMap);
+      }
+      pMap.set(pKey, val);
+    } else {
+      globalByBaseKey.set(baseKey, val);
+      const compactKey = buildLegacyCompactTargetKey(r.sector_name, r.job_title, r.employee_name, r.category_name);
+      if (!legacyCompactGlobalMap.has(compactKey)) {
+        legacyCompactGlobalMap.set(compactKey, val);
+      }
+      if (r.target_key && !globalByBaseKey.has(r.target_key)) {
+        globalByBaseKey.set(r.target_key, val);
+      }
+    }
+  }
+
+  const startM = extractValidMonthKey(params?.startDate);
+  const endM = extractValidMonthKey(params?.endDate);
+  const singleM = startM && endM && startM === endM ? startM : '';
+  const batchMonthsSet = new Set(getBatchRealMonths(db, batchId));
+
+  return (sectorName: string, jobTitle: string, employeeName: string, categoryName: string): number => {
+    const baseKey = buildItemCategoryTargetKey(sectorName, jobTitle, employeeName, categoryName);
+    const pMap = periodByBaseKey.get(baseKey);
+    const legacyKey = buildLegacyCompactTargetKey(sectorName, jobTitle, employeeName, categoryName);
+
+    if (singleM) {
+      if (pMap && pMap.has(singleM)) {
+        return Number(pMap.get(singleM) ?? 0);
+      }
+      if (globalByBaseKey.has(baseKey)) return Number(globalByBaseKey.get(baseKey) ?? 0);
+      if (legacyCompactGlobalMap.has(legacyKey)) return Number(legacyCompactGlobalMap.get(legacyKey) ?? 0);
+      return 0;
+    }
+
+    if (startM || endM) {
+      if (pMap && pMap.size > 0) {
+        let sum = 0;
+        let matched = false;
+        for (const [pKey, v] of pMap.entries()) {
+          if (startM && pKey < startM) continue;
+          if (endM && pKey > endM) continue;
+          sum += v;
+          matched = true;
+        }
+        if (matched) return Number(sum.toFixed(2));
+      }
+      if (globalByBaseKey.has(baseKey)) return Number(globalByBaseKey.get(baseKey) ?? 0);
+      if (legacyCompactGlobalMap.has(legacyKey)) return Number(legacyCompactGlobalMap.get(legacyKey) ?? 0);
+      return 0;
+    }
+
+    if (pMap && pMap.size > 0) {
+      let sum = 0;
+      let matched = false;
+      for (const [pKey, v] of pMap.entries()) {
+        if (batchMonthsSet.size > 0 && !batchMonthsSet.has(pKey)) continue;
+        sum += v;
+        matched = true;
+      }
+      if (matched) return Number(sum.toFixed(2));
+    }
+    if (globalByBaseKey.has(baseKey)) return Number(globalByBaseKey.get(baseKey) ?? 0);
+    if (legacyCompactGlobalMap.has(legacyKey)) return Number(legacyCompactGlobalMap.get(legacyKey) ?? 0);
+    return 0;
+  };
+}
+
 export interface ItemCategoryTargetInput {
   sectorName: string;
   jobTitle: string;
   employeeName: string;
   categoryName: string;
   targetValue: number;
+  periodKey?: string;
 }
 
 export function saveItemCategoryTargets(
   db: Database.Database,
   targets: ItemCategoryTargetInput[],
-  user?: UserProfile
+  user?: UserProfile,
+  opts?: { startDate?: string; endDate?: string; periodKey?: string }
 ): void {
   if (user && user.role !== 'admin') {
     if (user.role !== 'sector_manager') {
@@ -3005,17 +3307,21 @@ export function saveItemCategoryTargets(
     }
   }
 
+  const activeBatch = getActiveBatch(db);
+  const batchWritePeriod = resolveTargetPeriodKeyForWrite(db, activeBatch?.id ?? null, opts);
+  const deptRules = getDepartmentManagerRules(db);
   const now = new Date().toISOString();
   const tx = db.transaction(() => {
     const stmt = db.prepare(
       `INSERT INTO item_category_targets (
-        target_key, sector_name, job_title, employee_name, category_name, target_value, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(target_key) DO UPDATE SET
         sector_name = excluded.sector_name,
         job_title = excluded.job_title,
         employee_name = excluded.employee_name,
         category_name = excluded.category_name,
+        period_key = excluded.period_key,
         target_value = excluded.target_value,
         updated_at = excluded.updated_at`
     );
@@ -3027,9 +3333,12 @@ export function saveItemCategoryTargets(
       const categoryName = String(item.categoryName || '').trim();
       if (!sectorName || !jobTitle || !employeeName || !categoryName) continue;
 
-      // Rafat Mohamed is strictly auto-computed from Central Supply targets; never store manual overrides for him
-      if (isDepartmentManagerJobTitle(jobTitle) && isRafatMohamedName(employeeName)) {
-        continue;
+      // Managers configured with autoRollup=true derive targets automatically from sector subordinates; skip manual overrides for them
+      if (isDepartmentManagerJobTitle(jobTitle)) {
+        const matchedRule = matchDepartmentManagerRule(deptRules, employeeName);
+        if (matchedRule?.autoRollup === true) {
+          continue;
+        }
       }
 
       const rawVal = item.targetValue === undefined || item.targetValue === null ? 0 : Number(item.targetValue);
@@ -3038,8 +3347,9 @@ export function saveItemCategoryTargets(
       }
 
       const cleanVal = Number(rawVal.toFixed(2));
-      const key = buildItemCategoryTargetKey(sectorName, jobTitle, employeeName, categoryName);
-      stmt.run(key, sectorName, jobTitle, employeeName, categoryName, cleanVal, now);
+      const itemPeriod = extractValidMonthKey(item.periodKey) || batchWritePeriod;
+      const key = buildItemCategoryTargetKey(sectorName, jobTitle, employeeName, categoryName, itemPeriod);
+      stmt.run(key, sectorName, jobTitle, employeeName, categoryName, itemPeriod, cleanVal, now);
     }
   });
   tx();
@@ -3323,15 +3633,10 @@ export function getItemCategoriesAnalytics(
     }
   }
 
-  // 3. Load Saved In-App Targets (`item_category_targets`) and Roster-Only Role Metadata
+  // 3. Load Saved In-App Targets (`item_category_targets`) isolated by period and Roster-Only Role Metadata
   // NOTE: Excel `category_targets.target_value` is intentionally IGNORED! Targets come strictly from `item_category_targets`.
-  const savedTargetRows = db
-    .prepare(`SELECT target_key, target_value FROM item_category_targets`)
-    .all() as Array<{ target_key: string; target_value: number }>;
-  const savedTargetMap = new Map<string, number>();
-  for (const sr of savedTargetRows) {
-    savedTargetMap.set(sr.target_key, Number(sr.target_value || 0));
-  }
+  const targetWritePeriod = resolveTargetPeriodKeyForWrite(db, activeBatch.id, params);
+  const resolveSavedCatTarget = loadScopedItemCategoryTargetResolver(db, activeBatch.id, params);
 
   const rawCatRoster = db
     .prepare(
@@ -3354,11 +3659,14 @@ export function getItemCategoriesAnalytics(
     }
   }
 
+  const deptRules = getDepartmentManagerRules(db);
   const resolvedRoster = rawCatRoster.map((ct) => {
     const jobTitle = ct.job_title.trim();
     const employeeName = ct.employee_name.trim() || normalizeCode(ct.employee_code);
     const isDeptMgr = isDepartmentManagerJobTitle(jobTitle);
-    const managedSectors = isDeptMgr ? resolveDepartmentManagerSectors(employeeName, ct.sector_name) : [];
+    const managedSectors = isDeptMgr
+      ? resolveDepartmentManagerSectorsWithRules(employeeName, ct.sector_name, deptRules).sectors
+      : [];
 
     let sec = ct.sector_name ? canonicalizeSectorName(ct.sector_name) : '';
     const normCode = normalizeCode(ct.employee_code);
@@ -3677,9 +3985,10 @@ export function getItemCategoriesAnalytics(
         const st = repCatAgg.get(`${sec}::${rep.repKey}::${normCat}`);
         const sales = Number((st?.sales ?? 0).toFixed(2));
         const tax = Number((st?.tax ?? 0).toFixed(2));
-        const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, rep.repName, displayCat);
-        const fallbackKey = buildItemCategoryTargetKey(sec, 'مندوب مبيعات', rep.repName, displayCat);
-        const target = Number((savedTargetMap.get(targetKey) ?? savedTargetMap.get(fallbackKey) ?? 0).toFixed(2));
+        const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, rep.repName, displayCat, targetWritePeriod);
+        const primaryVal = resolveSavedCatTarget(sec, repJobLabel, rep.repName, displayCat);
+        const fallbackVal = primaryVal !== 0 ? primaryVal : resolveSavedCatTarget(sec, 'مندوب مبيعات', rep.repName, displayCat);
+        const target = Number(fallbackVal.toFixed(2));
 
         allMatrixRows.push({
           targetKey,
@@ -3704,9 +4013,10 @@ export function getItemCategoriesAnalytics(
         if (unBucket && (unBucket.sales !== 0 || unBucket.tax !== 0)) {
           const sales = Number(unBucket.sales.toFixed(2));
           const tax = Number(unBucket.tax.toFixed(2));
-          const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, rep.repName, 'غير مصنف');
-          const fallbackKey = buildItemCategoryTargetKey(sec, 'مندوب مبيعات', rep.repName, 'غير مصنف');
-          const target = Number((savedTargetMap.get(targetKey) ?? savedTargetMap.get(fallbackKey) ?? 0).toFixed(2));
+          const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, rep.repName, 'غير مصنف', targetWritePeriod);
+          const primaryVal = resolveSavedCatTarget(sec, repJobLabel, rep.repName, 'غير مصنف');
+          const fallbackVal = primaryVal !== 0 ? primaryVal : resolveSavedCatTarget(sec, 'مندوب مبيعات', rep.repName, 'غير مصنف');
+          const target = Number(fallbackVal.toFixed(2));
           allMatrixRows.push({
             targetKey,
             sectorName: sec,
@@ -3738,8 +4048,8 @@ export function getItemCategoriesAnalytics(
         const displayCat = secCatsMap.get(normCat) ?? activeDisplayCat ?? 'غير مصنف';
         const sales = Number(unlinkedBucket.sales.toFixed(2));
         const tax = Number(unlinkedBucket.tax.toFixed(2));
-        const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, 'فواتير بدون كود مندوب', displayCat);
-        const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+        const targetKey = buildItemCategoryTargetKey(sec, repJobLabel, 'فواتير بدون كود مندوب', displayCat, targetWritePeriod);
+        const target = Number(resolveSavedCatTarget(sec, repJobLabel, 'فواتير بدون كود مندوب', displayCat).toFixed(2));
         allMatrixRows.push({
           targetKey,
           sectorName: sec,
@@ -3971,8 +4281,8 @@ export function getItemCategoriesAnalytics(
         const sales = Number(st.sales.toFixed(2));
         const tax = Number(st.tax.toFixed(2));
         addBucket(renderedSumByCat, normCat, sales, tax);
-        const targetKey = buildItemCategoryTargetKey(staff.sectorName, staff.jobTitle, staff.employeeName, displayCat);
-        const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+        const targetKey = buildItemCategoryTargetKey(staff.sectorName, staff.jobTitle, staff.employeeName, displayCat, targetWritePeriod);
+        const target = Number(resolveSavedCatTarget(staff.sectorName, staff.jobTitle, staff.employeeName, displayCat).toFixed(2));
 
         allMatrixRows.push({
           targetKey,
@@ -4024,8 +4334,8 @@ export function getItemCategoriesAnalytics(
             ? 'فواتير غير مصنفة'
             : 'غير مسند لموظف';
         const jobTitleForRow = targetOwner ? targetOwner.jobTitle : grp.jobTitle;
-        const targetKey = buildItemCategoryTargetKey(sec, jobTitleForRow, employeeName, canonicalDisplay);
-        const target = Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+        const targetKey = buildItemCategoryTargetKey(sec, jobTitleForRow, employeeName, canonicalDisplay, targetWritePeriod);
+        const target = Number(resolveSavedCatTarget(sec, jobTitleForRow, employeeName, canonicalDisplay).toFixed(2));
 
         allMatrixRows.push({
           targetKey,
@@ -4047,21 +4357,30 @@ export function getItemCategoriesAnalytics(
     }
   }
 
-  // 6C. Compute Central Supply (`التوريد المركزي`) per-category waterfall auto-target for `رافت محمد`
+  // 6C. Compute per-sector, per-category waterfall auto-targets for any autoRollup=true department manager
   // Priority per category: `مدير قطاع` > `مشرف قطاع` > `مندوب مبيعات` (prevents multi-level double counting!)
-  const centralAutoTargetByCat = new Map<string, number>();
-  const centralCatSums = new Map<string, { secMgr: number; sup: number; rep: number }>();
+  const sectorAutoTargetByCat = new Map<string, Map<string, number>>();
+  const sectorCatSums = new Map<string, Map<string, { secMgr: number; sup: number; rep: number }>>();
   for (const row of allMatrixRows) {
-    if (row.sectorName !== 'التوريد المركزي') continue;
-    const entry = centralCatSums.get(row.normCat) ?? { secMgr: 0, sup: 0, rep: 0 };
+    if (row.roleTier === 'dept_mgr') continue;
+    let catMap = sectorCatSums.get(row.sectorName);
+    if (!catMap) {
+      catMap = new Map();
+      sectorCatSums.set(row.sectorName, catMap);
+    }
+    const entry = catMap.get(row.normCat) ?? { secMgr: 0, sup: 0, rep: 0 };
     if (row.roleTier === 'sec_mgr') entry.secMgr += row.target;
     else if (row.roleTier === 'sup') entry.sup += row.target;
     else if (row.roleTier === 'rep') entry.rep += row.target;
-    centralCatSums.set(row.normCat, entry);
+    catMap.set(row.normCat, entry);
   }
-  for (const [normCat, sums] of centralCatSums.entries()) {
-    const resolved = sums.secMgr > 0 ? sums.secMgr : sums.sup > 0 ? sums.sup : sums.rep;
-    centralAutoTargetByCat.set(normCat, Number(resolved.toFixed(2)));
+  for (const [sec, catMap] of sectorCatSums.entries()) {
+    const resolvedMap = new Map<string, number>();
+    for (const [normCat, sums] of catMap.entries()) {
+      const resolved = sums.secMgr > 0 ? sums.secMgr : sums.sup > 0 ? sums.sup : sums.rep;
+      resolvedMap.set(normCat, Number(resolved.toFixed(2)));
+    }
+    sectorAutoTargetByCat.set(sec, resolvedMap);
   }
 
   // 6D. Department Managers (`مدير إدارة` / `مدير ادارة`)
@@ -4071,8 +4390,7 @@ export function getItemCategoriesAnalytics(
     employeeName: string;
     managedSectors: string[];
     sectorLabel: string;
-    isRafat: boolean;
-    isAbdelSattar: boolean;
+    autoRollup: boolean;
     assignedCategories: Map<string, string>;
     hasExplicitCategories: boolean;
   }
@@ -4089,14 +4407,13 @@ export function getItemCategoriesAnalytics(
     if (!noSpace) return;
     let dm = deptMgrMap.get(noSpace);
     if (!dm) {
-      const managedSectors = resolveDepartmentManagerSectors(cleanName, rawSectorName);
-      const isRafat = isRafatMohamedName(cleanName);
-      const isAbdelSattar = isAbdelSattarName(cleanName);
-      const sectorLabel = isRafat
-        ? 'التوريد المركزي'
-        : isAbdelSattar
-          ? ABDEL_SATTAR_SECTOR_LABEL
-          : managedSectors.join(' + ');
+      const { sectors: managedSectors, matchedRule } = resolveDepartmentManagerSectorsWithRules(
+        cleanName,
+        rawSectorName,
+        deptRules
+      );
+      const autoRollup = matchedRule ? Boolean(matchedRule.autoRollup) : false;
+      const sectorLabel = matchedRule?.sectorLabel || managedSectors.join(' + ');
 
       dm = {
         jobTitle: rawJobTitle.trim() || 'مدير إدارة',
@@ -4104,8 +4421,7 @@ export function getItemCategoriesAnalytics(
         employeeName: cleanName,
         managedSectors,
         sectorLabel,
-        isRafat,
-        isAbdelSattar,
+        autoRollup,
         assignedCategories: new Map<string, string>(),
         hasExplicitCategories: false,
       };
@@ -4117,8 +4433,8 @@ export function getItemCategoriesAnalytics(
         dm.hasExplicitCategories = true;
         if (!dm.assignedCategories.has(normCat)) {
           const canonicalDisplay =
-            (dm.isRafat
-              ? sectorCategoriesMap.get('التوريد المركزي')?.get(normCat)
+            (dm.managedSectors.length === 1
+              ? sectorCategoriesMap.get(dm.managedSectors[0])?.get(normCat)
               : undefined) ??
             allChainsCategoriesMap.get(normCat) ??
             categoryName;
@@ -4134,7 +4450,7 @@ export function getItemCategoriesAnalytics(
     }
   }
 
-  // Fallback: ensure `رافت محمد` & `عبدالستار مصطفى` exist whenever their managed sectors exist in active batch
+  // Fallback: ensure configured department manager rules appear whenever their managed sectors exist in active batch
   const batchSectorsRows = db
     .prepare(`SELECT sector_name FROM sectors WHERE batch_id = ?`)
     .all(activeBatch.id) as Array<{ sector_name: string }>;
@@ -4144,20 +4460,14 @@ export function getItemCategoriesAnalytics(
     ...Array.from(activeRepsBySector.keys()),
   ]);
 
-  if (
-    !Array.from(deptMgrMap.values()).some((d) => d.isRafat) &&
-    activeSectorsPresent.has('التوريد المركزي') &&
-    authSectorSet.has('التوريد المركزي')
-  ) {
-    registerDeptMgr('رافت محمد', '', 'مدير إدارة', 'التوريد المركزي');
-  }
-  if (
-    !Array.from(deptMgrMap.values()).some((d) => d.isAbdelSattar) &&
-    ['التوريد المباشر', 'الجيش', 'التوب ريتيل'].some(
-      (s) => activeSectorsPresent.has(s) && authSectorSet.has(s)
-    )
-  ) {
-    registerDeptMgr('عبدالستار مصطفى', '', 'مدير إدارة', ABDEL_SATTAR_SECTOR_LABEL);
+  for (const rule of deptRules) {
+    const alreadyRegistered = Array.from(deptMgrMap.values()).some(
+      (d) => matchDepartmentManagerRule([rule], d.employeeName) !== null
+    );
+    if (alreadyRegistered) continue;
+    if (rule.sectors.some((s) => activeSectorsPresent.has(s) && authSectorSet.has(s))) {
+      registerDeptMgr(rule.defaultDisplayName, '', 'مدير إدارة', rule.sectorLabel);
+    }
   }
 
   for (const dm of deptMgrMap.values()) {
@@ -4167,9 +4477,10 @@ export function getItemCategoriesAnalytics(
     const authManaged = dm.managedSectors;
     if (authManaged.length === 0) continue;
 
-    const fallbackCats = dm.isRafat
-      ? sectorCategoriesMap.get('التوريد المركزي') ?? allChainsCategoriesMap
-      : allChainsCategoriesMap;
+    const fallbackCats =
+      dm.managedSectors.length === 1
+        ? sectorCategoriesMap.get(dm.managedSectors[0]) ?? allChainsCategoriesMap
+        : allChainsCategoriesMap;
     const catsMap = dm.hasExplicitCategories ? dm.assignedCategories : fallbackCats;
 
     for (const [normCat, displayCat] of catsMap.entries()) {
@@ -4184,12 +4495,17 @@ export function getItemCategoriesAnalytics(
       }
       const sales = Number(totalSales.toFixed(2));
       const tax = Number(totalTax.toFixed(2));
-      const targetKey = buildItemCategoryTargetKey(dm.sectorLabel, dm.jobTitle, dm.employeeName, displayCat);
+      const targetKey = buildItemCategoryTargetKey(dm.sectorLabel, dm.jobTitle, dm.employeeName, displayCat, targetWritePeriod);
 
-      // `رافت محمد` auto-computes from Central Supply; `عبدالستار مصطفى` (and any other dept mgr) is strictly manual!
-      const target = dm.isRafat
-        ? centralAutoTargetByCat.get(normCat) ?? 0
-        : Number((savedTargetMap.get(targetKey) ?? 0).toFixed(2));
+      let target = 0;
+      if (dm.autoRollup) {
+        for (const sec of authManaged) {
+          target += sectorAutoTargetByCat.get(sec)?.get(normCat) ?? 0;
+        }
+        target = Number(target.toFixed(2));
+      } else {
+        target = Number(resolveSavedCatTarget(dm.sectorLabel, dm.jobTitle, dm.employeeName, displayCat).toFixed(2));
+      }
 
       allMatrixRows.push({
         targetKey,
@@ -4205,7 +4521,7 @@ export function getItemCategoriesAnalytics(
         sales,
         tax,
         target,
-        isAutoTarget: dm.isRafat,
+        isAutoTarget: dm.autoRollup,
       });
     }
   }
@@ -5004,7 +5320,8 @@ export function getCommissionsAnalytics(
         COALESCE(chain_name, '') AS chain_name,
         COALESCE(supervisor_name, '') AS supervisor_name,
         COALESCE(rep_code, '') AS rep_code,
-        COALESCE(rep_name, '') AS rep_name
+        COALESCE(rep_name, '') AS rep_name,
+        COALESCE(period_key, '') AS period_key
        FROM branches
        WHERE batch_id = ?`
     )
@@ -5018,6 +5335,7 @@ export function getCommissionsAnalytics(
     supervisor_name: string;
     rep_code: string;
     rep_name: string;
+    period_key: string;
   }>;
 
   const chainRows = db
@@ -5058,6 +5376,61 @@ export function getCommissionsAnalytics(
     monthly_target: number;
   }>;
 
+  const periodIdx = loadEntityPeriodIndex(db, activeBatch.id);
+  const commScopeEndMonth = extractValidMonthKey(params.endDate);
+  const commBranchSectorMaxPeriod = new Map<string, string>();
+  const commBranchGlobalMaxPeriod = new Map<string, string>();
+  const recordCommBranchPeriod = (canonB: string, sec: string, pKey: string) => {
+    if (!canonB || !sec || !/^\d{4}-\d{2}$/.test(pKey)) return;
+    if (commScopeEndMonth && pKey > commScopeEndMonth) return;
+    const prevSec = commBranchSectorMaxPeriod.get(`${canonB}::${sec}`) || '';
+    if (pKey > prevSec) commBranchSectorMaxPeriod.set(`${canonB}::${sec}`, pKey);
+    const prevGlob = commBranchGlobalMaxPeriod.get(canonB) || '';
+    if (pKey > prevGlob) commBranchGlobalMaxPeriod.set(canonB, pKey);
+  };
+  for (const h of periodIdx.entries) {
+    if (h.entityType !== 'branch') continue;
+    const canonB = canonicalCompareCode(h.entityCode);
+    const sec = canonicalizeSectorName(h.sectorName);
+    const pKey = String(h.periodKey || (h.effectiveFrom ? h.effectiveFrom.slice(0, 7) : '')).trim();
+    recordCommBranchPeriod(canonB, sec, pKey);
+  }
+  for (const b of branchRows) {
+    const canonB = canonicalCompareCode(b.branch_code);
+    const sec = canonicalizeSectorName(b.sector_name);
+    const pKey = String(b.period_key || '').trim();
+    recordCommBranchPeriod(canonB, sec, pKey);
+  }
+
+  // Deduplicate branchRows by (branch_code, sector_name) picking the latest in-scope period_key row
+  // and zeroing superseded historical targets (matching getBranchesAnalytics & getRepsAnalytics)
+  const pickedCommBranchRowsMap = new Map<string, (typeof branchRows)[number] & { effectiveTarget: number }>();
+  for (const b of branchRows) {
+    const normB = normalizeCode(b.branch_code) || String(b.branch_code ?? '').trim();
+    const canonB = canonicalCompareCode(normB);
+    if (!normB || !canonB) continue;
+    const sec = canonicalizeSectorName(b.sector_name);
+    const key = `${canonB}::${sec}`;
+    const existing = pickedCommBranchRowsMap.get(key);
+    let chosen = b;
+    if (existing) {
+      const pCur = String(b.period_key || '').trim();
+      const pOld = String(existing.period_key || '').trim();
+      const curInScope = !commScopeEndMonth || !pCur || pCur <= commScopeEndMonth;
+      const oldInScope = !commScopeEndMonth || !pOld || pOld <= commScopeEndMonth;
+      if (!((curInScope && !oldInScope) || (curInScope === oldInScope && pCur >= pOld))) {
+        chosen = existing;
+      }
+    }
+    const secMaxPeriod = commBranchSectorMaxPeriod.get(`${canonB}::${sec}`) || '';
+    const globMaxPeriod = commBranchGlobalMaxPeriod.get(canonB) || '';
+    const isSupersededSector = Boolean(secMaxPeriod && globMaxPeriod && secMaxPeriod < globMaxPeriod);
+    const rawT = Number(chosen.branch_target);
+    const effectiveTarget = !isSupersededSector && Number.isFinite(rawT) && rawT > 0 ? rawT : 0;
+    pickedCommBranchRowsMap.set(key, { ...chosen, effectiveTarget });
+  }
+  const dedupedBranchRows = Array.from(pickedCommBranchRowsMap.values());
+
   const branchByExact = new Map<string, (typeof branchRows)[number]>();
   const branchByTrimmed = new Map<string, (typeof branchRows)[number]>();
   const branchBySecExact = new Map<string, (typeof branchRows)[number]>();
@@ -5065,7 +5438,7 @@ export function getCommissionsAnalytics(
   const repChainsMap = new Map<string, Set<string>>();
   const sectorChainsMap = new Map<string, Set<string>>();
 
-  for (const b of branchRows) {
+  for (const b of dedupedBranchRows) {
     const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
     const sec = canonicalizeSectorName(b.sector_name);
     if (exactB) {
@@ -5087,9 +5460,10 @@ export function getCommissionsAnalytics(
     }
     const rk = canonicalCompareCode(b.rep_code);
     if (rk && ch && ch !== 'غير محدد') {
-      const rSet = repChainsMap.get(rk) ?? new Set<string>();
+      const repChainKey = sec ? `${sec}::${rk}` : rk;
+      const rSet = repChainsMap.get(repChainKey) ?? new Set<string>();
       rSet.add(ch);
-      repChainsMap.set(rk, rSet);
+      repChainsMap.set(repChainKey, rSet);
     }
   }
 
@@ -5140,8 +5514,6 @@ export function getCommissionsAnalytics(
     if (!exact) return undefined;
     return repDefByExact.get(exact) ?? repDefByTrimmed.get(stripLeadingZeros(exact));
   };
-
-  const periodIdx = loadEntityPeriodIndex(db, activeBatch.id);
 
   // Query all scoped sales records (across all authorized sectors in date/source scope)
   const fullAuthScope = buildScopeFilter(user, { ...params, sector: 'ALL' }, activeBatch.id);
@@ -5228,9 +5600,10 @@ export function getCommissionsAnalytics(
     const chName = (r.chain_name || effPeriodBranch?.chainName || effPeriodChain?.chainName || branchDef?.chain_name || chainDef?.chain_name || '').trim();
     const rk = canonicalCompareCode(repDef?.rep_code || r.rep_code);
     if (rk && chName && chName !== 'غير محدد') {
-      const rSet = repChainsMap.get(rk) ?? new Set<string>();
+      const repChainKey = `${sec}::${rk}`;
+      const rSet = repChainsMap.get(repChainKey) ?? new Set<string>();
       rSet.add(chName);
-      repChainsMap.set(rk, rSet);
+      repChainsMap.set(repChainKey, rSet);
     }
 
     const matchSec = (rawS?: string) => !rawS || canonicalizeSectorName(rawS) === sec;
@@ -5285,7 +5658,8 @@ export function getCommissionsAnalytics(
     const target = Number(rep.target.toFixed(2));
     const netAfterTaxSales = Number((sales - tax).toFixed(2));
     const achievementPct = calculateAchievementPct(sales, target, tax);
-    const chainSet = repChainsMap.get(canonicalCompareCode(rep.repCode));
+    const canonRepLookup = canonicalCompareCode(rep.repCode);
+    const chainSet = (sec ? repChainsMap.get(`${sec}::${canonRepLookup}`) : undefined) ?? repChainsMap.get(canonRepLookup);
     const evaluated = evaluateCommissionForParticipant(
       {
         roleKind: 'sales_rep',
@@ -5337,13 +5711,7 @@ export function getCommissionsAnalytics(
     category_name: string;
   }>;
 
-  const savedCatTargetRows = db
-    .prepare(`SELECT target_key, target_value FROM item_category_targets`)
-    .all() as Array<{ target_key: string; target_value: number }>;
-  const savedCatTargetMap = new Map<string, number>();
-  for (const r of savedCatTargetRows) {
-    savedCatTargetMap.set(r.target_key, Number(r.target_value || 0));
-  }
+  const resolveSavedCatTarget = loadScopedItemCategoryTargetResolver(db, activeBatch.id, params);
 
   // 2. Supervisors (`مشرف`)
   interface SupEntry {
@@ -5382,16 +5750,17 @@ export function getCommissionsAnalytics(
   };
 
   const seenSupBranches = new Set<string>();
-  for (const b of branchRows) {
+  for (const b of dedupedBranchRows) {
     const sec = canonicalizeSectorName(b.sector_name);
     const entry = ensureSup(sec, b.supervisor_name);
     if (!entry) continue;
     const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
-    if (!exactB || seenSupBranches.has(exactB)) continue;
-    seenSupBranches.add(exactB);
+    const supBranchKey = `${sec}::${exactB}`;
+    if (!exactB || seenSupBranches.has(supBranchKey)) continue;
+    seenSupBranches.add(supBranchKey);
     const normBName = normalizeArabic(b.branch_name || exactB);
     const grpKey = `${sec}::${normalizeArabic(entry.supervisorName)}::${normBName || exactB}`;
-    const tVal = Number.isFinite(Number(b.branch_target)) && Number(b.branch_target) > 0 ? Number(b.branch_target) : 0;
+    const tVal = b.effectiveTarget;
     entry.branchGroups.set(grpKey, (entry.branchGroups.get(grpKey) ?? 0) + tVal);
     if (b.chain_name && b.chain_name.trim() && b.chain_name.trim() !== 'غير محدد') {
       entry.chainNames.add(b.chain_name.trim());
@@ -5429,8 +5798,7 @@ export function getCommissionsAnalytics(
       entry.employeeCode = code;
     }
     if (ct.category_name) {
-      const tKey = buildItemCategoryTargetKey(sec, ct.job_title, ct.employee_name, ct.category_name);
-      entry.catTargetSum += savedCatTargetMap.get(tKey) ?? 0;
+      entry.catTargetSum += resolveSavedCatTarget(sec, ct.job_title, ct.employee_name, ct.category_name);
     }
   }
 
@@ -5496,38 +5864,38 @@ export function getCommissionsAnalytics(
     });
   }
 
-  // 3. Department Managers (`مدير إدارة`) including multi-sector managers like `عبدالستار مصطفى`
+  // 3. Department Managers (`مدير إدارة`) including multi-sector managers
+  const scopedSectorTargets = resolveSectorTargetsForScope(db, activeBatch.id, params);
   const dbSectorTargetMap = new Map<string, number>();
-  const dbSectorRows = db
-    .prepare(`SELECT sector_name, COALESCE(monthly_target, 0) AS monthly_target FROM sectors WHERE batch_id = ?`)
-    .all(activeBatch.id) as Array<{ sector_name: string; monthly_target: number }>;
-  for (const s of dbSectorRows) {
-    const canon = canonicalizeSectorName(s.sector_name);
-    if (canon) dbSectorTargetMap.set(canon, Number(s.monthly_target || 0));
+  for (const [secName, info] of scopedSectorTargets.entries()) {
+    const canon = canonicalizeSectorName(secName);
+    if (canon) dbSectorTargetMap.set(canon, Number(info.target || 0));
   }
+  const dbSectorRows = db
+    .prepare(`SELECT sector_name FROM sectors WHERE batch_id = ?`)
+    .all(activeBatch.id) as Array<{ sector_name: string }>;
 
   const branchTargetBySector = new Map<string, number>();
   const seenDeptBranches = new Set<string>();
-  for (const b of branchRows) {
+  for (const b of dedupedBranchRows) {
     const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
-    if (!exactB || seenDeptBranches.has(exactB)) continue;
-    seenDeptBranches.add(exactB);
     const sec = canonicalizeSectorName(b.sector_name);
-    if (!sec) continue;
-    const tVal = Number(b.branch_target);
-    if (Number.isFinite(tVal) && tVal > 0) {
+    const deptBranchKey = `${sec}::${exactB}`;
+    if (!exactB || !sec || seenDeptBranches.has(deptBranchKey)) continue;
+    seenDeptBranches.add(deptBranchKey);
+    const tVal = b.effectiveTarget;
+    if (tVal > 0) {
       branchTargetBySector.set(sec, (branchTargetBySector.get(sec) ?? 0) + tVal);
     }
   }
 
+  const commDeptRules = getDepartmentManagerRules(db);
   interface DeptMgrEntry {
     employeeCode: string;
     employeeName: string;
     jobTitle: string;
     managedSectors: string[];
     sectorLabel: string;
-    isRafat: boolean;
-    isAbdelSattar: boolean;
     catTargetSum: number;
     seenCatKeys: Set<string>;
   }
@@ -5539,22 +5907,18 @@ export function getCommissionsAnalytics(
     if (!noSpace) return;
     let entry = deptMgrMap.get(noSpace);
     if (!entry) {
-      const managedSectors = resolveDepartmentManagerSectors(cleanName, rawSec);
-      const isRafat = isRafatMohamedName(cleanName);
-      const isAbdelSattar = isAbdelSattarName(cleanName);
-      const sectorLabel = isRafat
-        ? 'التوريد المركزي'
-        : isAbdelSattar
-          ? ABDEL_SATTAR_SECTOR_LABEL
-          : managedSectors.join(' + ');
+      const { sectors: managedSectors, matchedRule } = resolveDepartmentManagerSectorsWithRules(
+        cleanName,
+        rawSec,
+        commDeptRules
+      );
+      const sectorLabel = matchedRule?.sectorLabel || managedSectors.join(' + ');
       entry = {
         employeeCode: normalizeCode(rawCode) || '-',
         employeeName: cleanName,
         jobTitle: rawJob.trim() || 'مدير إدارة',
         managedSectors,
         sectorLabel,
-        isRafat,
-        isAbdelSattar,
         catTargetSum: 0,
         seenCatKeys: new Set<string>(),
       };
@@ -5566,7 +5930,7 @@ export function getCommissionsAnalytics(
       const tKey = buildItemCategoryTargetKey(entry.sectorLabel, entry.jobTitle, entry.employeeName, catName);
       if (!entry.seenCatKeys.has(tKey)) {
         entry.seenCatKeys.add(tKey);
-        entry.catTargetSum += savedCatTargetMap.get(tKey) ?? 0;
+        entry.catTargetSum += resolveSavedCatTarget(entry.sectorLabel, entry.jobTitle, entry.employeeName, catName);
       }
     }
   };
@@ -5582,18 +5946,14 @@ export function getCommissionsAnalytics(
     ...Array.from(sectorSalesMap.keys()),
   ]);
 
-  if (
-    !Array.from(deptMgrMap.values()).some((d) => d.isRafat) &&
-    presentSectors.has('التوريد المركزي') &&
-    authSet.has('التوريد المركزي')
-  ) {
-    registerDeptMgr('رافت محمد', '', 'مدير إدارة', 'التوريد المركزي');
-  }
-  if (
-    !Array.from(deptMgrMap.values()).some((d) => d.isAbdelSattar) &&
-    ['التوريد المباشر', 'الجيش', 'التوب ريتيل'].some((s) => presentSectors.has(s) && authSet.has(s))
-  ) {
-    registerDeptMgr('عبدالستار مصطفى', '', 'مدير إدارة', ABDEL_SATTAR_SECTOR_LABEL);
+  for (const rule of commDeptRules) {
+    const alreadyRegistered = Array.from(deptMgrMap.values()).some(
+      (d) => matchDepartmentManagerRule([rule], d.employeeName) !== null
+    );
+    if (alreadyRegistered) continue;
+    if (rule.sectors.some((s) => presentSectors.has(s) && authSet.has(s))) {
+      registerDeptMgr(rule.defaultDisplayName, '', 'مدير إدارة', rule.sectorLabel);
+    }
   }
 
   for (const [key, dm] of deptMgrMap.entries()) {

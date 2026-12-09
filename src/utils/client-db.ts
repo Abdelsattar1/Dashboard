@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import initSqlJs, { type Database as SqlJsDatabase, type SqlValue } from 'sql.js';
 import sqlWasmUrl from 'sql.js/dist/sql-wasm-browser.wasm?url';
+import { createDefaultDepartmentManagerRules, DEPARTMENT_MANAGER_RULES_KEY } from './dept-manager-rules.ts';
 
 const IDB_NAME = 'fmcg_bi_client_store';
 const IDB_STORE = 'sqlite_snapshots';
@@ -51,6 +52,15 @@ const SCHEMA_SQL = `
     sector_name TEXT NOT NULL,
     monthly_target REAL NOT NULL DEFAULT 0,
     is_original_sector INTEGER NOT NULL DEFAULT 1
+  );
+
+  CREATE TABLE IF NOT EXISTS sector_period_targets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+    sector_name TEXT NOT NULL,
+    period_key TEXT NOT NULL DEFAULT '',
+    monthly_target REAL NOT NULL DEFAULT 0,
+    UNIQUE(batch_id, sector_name, period_key)
   );
 
   CREATE TABLE IF NOT EXISTS departments_chains (
@@ -152,17 +162,20 @@ const SCHEMA_SQL = `
     job_title TEXT NOT NULL,
     employee_name TEXT NOT NULL,
     category_name TEXT NOT NULL,
+    period_key TEXT NOT NULL DEFAULT '',
     target_value REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS rep_manual_targets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    rep_code TEXT UNIQUE NOT NULL,
+    rep_code TEXT NOT NULL,
+    period_key TEXT NOT NULL DEFAULT '',
     rep_name TEXT NOT NULL DEFAULT '',
     sector_name TEXT NOT NULL DEFAULT '',
     target_value REAL NOT NULL DEFAULT 0,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(rep_code, period_key)
   );
 
   CREATE TABLE IF NOT EXISTS app_settings (
@@ -266,19 +279,15 @@ const SCHEMA_SQL = `
     monthly_target REAL NOT NULL DEFAULT 0
   );
 
-  CREATE INDEX IF NOT EXISTS idx_sales_batch_source ON sales_records(batch_id, source_type);
   CREATE INDEX IF NOT EXISTS idx_sales_sector ON sales_records(batch_id, source_type, resolved_sector);
   CREATE INDEX IF NOT EXISTS idx_sales_branch ON sales_records(batch_id, source_type, resolved_branch_code);
   CREATE INDEX IF NOT EXISTS idx_sales_date ON sales_records(batch_id, source_type, billing_date);
   CREATE INDEX IF NOT EXISTS idx_branches_batch ON branches(batch_id, branch_code);
   CREATE INDEX IF NOT EXISTS idx_chains_batch ON departments_chains(batch_id, chain_code);
   CREATE INDEX IF NOT EXISTS idx_cat_targets_batch ON category_targets(batch_id, sector_name, job_title);
+  CREATE INDEX IF NOT EXISTS idx_sector_period_targets_batch ON sector_period_targets(batch_id, period_key, sector_name);
   CREATE INDEX IF NOT EXISTS idx_entity_period_sectors_lookup ON entity_period_sectors(batch_id, entity_type, entity_code, period_key);
-  CREATE INDEX IF NOT EXISTS idx_comp_items_comp ON competition_items(competition_id);
   CREATE INDEX IF NOT EXISTS idx_comp_targets_comp ON competition_targets(competition_id);
-  CREATE INDEX IF NOT EXISTS idx_item_cat_targets_key ON item_category_targets(target_key);
-  CREATE INDEX IF NOT EXISTS idx_rep_manual_targets_code ON rep_manual_targets(rep_code);
-  CREATE INDEX IF NOT EXISTS idx_app_settings_key ON app_settings(setting_key);
   CREATE INDEX IF NOT EXISTS idx_runtime_errors_resolved ON runtime_error_logs(resolved, occurred_at);
   CREATE INDEX IF NOT EXISTS idx_audit_runs_created ON audit_runs(created_at);
   CREATE INDEX IF NOT EXISTS idx_audit_backups_created ON audit_fix_backups(created_at);
@@ -557,7 +566,6 @@ export async function getClientDb(): Promise<Database.Database> {
             ORDER BY id DESC;
             DROP TABLE competition_items;
             ALTER TABLE competition_items_migrated RENAME TO competition_items;
-            CREATE INDEX IF NOT EXISTS idx_comp_items_comp ON competition_items(competition_id);
           `);
         });
         migrateCompItems();
@@ -567,7 +575,72 @@ export async function getClientDb(): Promise<Database.Database> {
     } else if (compItemsSchemaSql && !hasCompItemGroup) {
       raw.exec(`ALTER TABLE competition_items ADD COLUMN item_group INTEGER NOT NULL DEFAULT 0;`);
     }
-    raw.exec(`CREATE INDEX IF NOT EXISTS idx_comp_items_comp_sector ON competition_items(competition_id, sector);`);
+    raw.exec(`
+      DROP INDEX IF EXISTS idx_sales_batch_source;
+      DROP INDEX IF EXISTS idx_comp_items_comp;
+      DROP INDEX IF EXISTS idx_comp_items_comp_sector;
+      DROP INDEX IF EXISTS idx_item_cat_targets_key;
+      DROP INDEX IF EXISTS idx_app_settings_key;
+      DROP INDEX IF EXISTS idx_rep_manual_targets_code;
+      DROP INDEX IF EXISTS idx_rep_manual_targets_code_period;
+    `);
+
+    // Idempotent migration for cached IndexedDB snapshots: add period_key on item_category_targets
+    const itemCatCols = clientDbAdapter.prepare(`PRAGMA table_info(item_category_targets)`).all() as Array<{ name: string }>;
+    if (!itemCatCols.some((c) => c.name === 'period_key')) {
+      raw.exec(`ALTER TABLE item_category_targets ADD COLUMN period_key TEXT NOT NULL DEFAULT '';`);
+    }
+    raw.exec(`CREATE INDEX IF NOT EXISTS idx_item_cat_targets_period ON item_category_targets(period_key, target_key);`);
+
+    // Idempotent migration for cached IndexedDB snapshots: upgrade rep_manual_targets to UNIQUE(rep_code, period_key)
+    const repManualCols = clientDbAdapter.prepare(`PRAGMA table_info(rep_manual_targets)`).all() as Array<{ name: string }>;
+    const hasRepManualPeriod = repManualCols.some((c) => c.name === 'period_key');
+    const repManualSchemaRow = clientDbAdapter
+      .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rep_manual_targets'`)
+      .get() as { sql?: string } | undefined;
+    const repManualSchemaSql = repManualSchemaRow?.sql ?? '';
+    const hasRepManualPeriodUnique = /UNIQUE\s*\(\s*rep_code\s*,\s*period_key\s*\)/i.test(repManualSchemaSql);
+    if (repManualSchemaSql && (!hasRepManualPeriod || !hasRepManualPeriodUnique)) {
+      const migrateRepManual = clientDbAdapter.transaction(() => {
+        const periodExpr = hasRepManualPeriod ? `COALESCE(trim(period_key), '')` : `''`;
+        raw.exec(`
+          CREATE TABLE rep_manual_targets_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rep_code TEXT NOT NULL,
+            period_key TEXT NOT NULL DEFAULT '',
+            rep_name TEXT NOT NULL DEFAULT '',
+            sector_name TEXT NOT NULL DEFAULT '',
+            target_value REAL NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            UNIQUE(rep_code, period_key)
+          );
+          INSERT OR IGNORE INTO rep_manual_targets_migrated (
+            id, rep_code, period_key, rep_name, sector_name, target_value, updated_at
+          )
+          SELECT
+            id,
+            rep_code,
+            ${periodExpr},
+            COALESCE(rep_name, ''),
+            COALESCE(sector_name, ''),
+            COALESCE(target_value, 0),
+            updated_at
+          FROM rep_manual_targets
+          ORDER BY id DESC;
+          DROP TABLE rep_manual_targets;
+          ALTER TABLE rep_manual_targets_migrated RENAME TO rep_manual_targets;
+        `);
+      });
+      migrateRepManual();
+    }
+
+    clientDbAdapter
+      .prepare(`INSERT OR IGNORE INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)`)
+      .run(
+        DEPARTMENT_MANAGER_RULES_KEY,
+        JSON.stringify(createDefaultDepartmentManagerRules()),
+        new Date().toISOString()
+      );
 
     return clientDbAdapter;
   })();
@@ -575,7 +648,10 @@ export async function getClientDb(): Promise<Database.Database> {
   return initPromise;
 }
 
-export async function persistClientDb(): Promise<void> {
+let activePersistPromise: Promise<void> | null = null;
+let queuedPersistPromise: Promise<void> | null = null;
+
+async function flushClientDbSnapshot(): Promise<void> {
   if (!clientRawDb) return;
   const bytes = clientRawDb.export();
   await writeIdbSnapshot(bytes);
@@ -584,6 +660,31 @@ export async function persistClientDb(): Promise<void> {
   } catch {
     // ignore storage quota
   }
+}
+
+export function persistClientDb(): Promise<void> {
+  if (!clientRawDb) return Promise.resolve();
+  if (!activePersistPromise) {
+    activePersistPromise = (async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      await flushClientDbSnapshot();
+    })().finally(() => {
+      activePersistPromise = null;
+    });
+    return activePersistPromise;
+  }
+  if (!queuedPersistPromise) {
+    queuedPersistPromise = activePersistPromise
+      .catch(() => undefined)
+      .then(async () => {
+        if (!clientRawDb) return;
+        await flushClientDbSnapshot();
+      })
+      .finally(() => {
+        queuedPersistPromise = null;
+      });
+  }
+  return queuedPersistPromise;
 }
 
 export function exportClientDbBytes(): Uint8Array | null {

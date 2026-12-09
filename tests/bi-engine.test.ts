@@ -5,6 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import * as XLSX from 'xlsx';
 import {
+  buildItemCategoryTargetKey,
   calculateAchievementPct,
   computeMeanAndMedian,
   getBranchesAnalytics,
@@ -71,6 +72,8 @@ import {
   parseSectorFilter,
   reconcileCascadingFilterValue,
 } from '../src/utils/sector-filter.ts';
+import { computeCommissionSummaryKpis } from '../src/utils/commissions.ts';
+import { getDepartmentManagerRules, saveDepartmentManagerRules } from '../src/utils/dept-manager-rules.ts';
 import { SUPABASE_SCHEMA_SQL } from '../src/utils/supabase-sql.ts';
 import { computeSalesDeltaPlan } from '../src/utils/supabase-sync.ts';
 
@@ -7650,7 +7653,284 @@ function runTests() {
   dmArmyDb.close();
   fs.rmSync(dmArmyTmpDir, { recursive: true, force: true });
 
-  console.log('All Sales BI Engine tests PASSED (54/54 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 55. Monthly Period Isolation (`YYYY-MM`) for Sector, Category & Rep Targets
+  //     (Month 11 vs Month 12 never overwrite or bleed into each other, and `الهدف الشهري` is never parsed as a period!)
+  // ------------------------------------------------------------------
+  const isoDb = createSeededTestDb();
+  const buildMonthWb = (
+    monthPrefix: string,
+    directTarget: number,
+    centralTarget: number,
+    catTarget: number,
+    repTarget: number
+  ): Buffer => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الموظف', 'الاسم', 'كود المجموعه', 'اسم المجموعه', 'النوع', 'كود القطاع', 'القطاع'],
+        ['51', 'مدير مباشر', '61', 'م1', 'مدير قطاع', 'S1', 'التوريد المباشر'],
+        ['52', 'مدير مركزي', '62', 'م2', 'مدير قطاع', 'S2', 'التوريد المركزي'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف الشهري'],
+        ['التوريد المباشر', directTarget],
+        ['التوريد المركزي', centralTarget],
+        ['التوب ريتيل', 0],
+        ['الجيش', 0],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'القطاع', 'اسم المشرف'],
+        ['00910001', 'سلسلة مباشر', 'إدارة مباشر', 'التوريد المباشر', 'مشرف مباشر'],
+        ['00920001', 'سلسلة مركزي', 'إدارة مركزي', 'التوريد المركزي', 'مشرف مركزي'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'القطاع', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+        ['9901', 'فرع مباشر', 'التوريد المباشر', '00910001', 'سلسلة مباشر', 'R91', 'مندوب مباشر', 'مشرف مباشر', directTarget],
+        ['9902', 'فرع مركزي', 'التوريد المركزي', '00920001', 'سلسلة مركزي', 'R92', 'مندوب مركزي', 'مشرف مركزي', centralTarget],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف الشهري'],
+        ['R91', 'مندوب مباشر', 'التوريد المباشر', 'مشرف مباشر', repTarget],
+        ['R92', 'مندوب مركزي', 'التوريد المركزي', 'مشرف مركزي', centralTarget],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'اسم الصنف', 'تصنيف السلاسل', 'تصنيف A'],
+        ['SKU-ISO', 'صنف عزل', 'مقرمشات', 'صناعى'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الوظيفة', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مندوب مبيعات', 'R91', 'مندوب مباشر', 'مقرمشات', catTarget],
+      ]),
+      'اهداف الفئات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['admin', 'الكل']]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+        [`DOC-${monthPrefix}-1`, '00910001', '9901', `${monthPrefix}-10`, 'R91', 'SKU-ISO', 10, 140, 5000, 4860],
+        [`DOC-${monthPrefix}-2`, '00920001', '9902', `${monthPrefix}-10`, 'R92', 'SKU-ISO', 20, 280, 10000, 9720],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+        [`ZDOC-${monthPrefix}-1`, `${monthPrefix}-10`, '00910001', 'SKU-ISO', 'R91', 10, 140, 5000, 4860],
+        [`ZDOC-${monthPrefix}-2`, `${monthPrefix}-10`, '00920001', 'SKU-ISO', 'R92', 20, 280, 10000, 9720],
+      ]),
+      'Zsales_Price (2)'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  const repM11 = validateExcelBuffer(buildMonthWb('2026-11', 10000, 20000, 3000, 11000), 'M11.xlsx', [], isoDb);
+  assert.equal(repM11.canCommit, true);
+  commitValidatedImport(isoDb, repM11.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const repM12 = validateExcelBuffer(buildMonthWb('2026-12', 15000, 25000, 4500, 16000), 'M12.xlsx', [], isoDb);
+  assert.equal(repM12.canCommit, true);
+  commitValidatedImport(isoDb, repM12.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  const secPeriods = isoDb
+    .prepare(`SELECT sector_name, period_key, monthly_target FROM sector_period_targets ORDER BY period_key, sector_name`)
+    .all() as Array<{ sector_name: string; period_key: string; monthly_target: number }>;
+  assert.equal(
+    secPeriods.every((p) => p.period_key === '2026-11' || p.period_key === '2026-12'),
+    true,
+    `No phantom period from 'الهدف الشهري' allowed: ${JSON.stringify(secPeriods)}`
+  );
+
+  const dashNov = getDashboardSummary(isoDb, adminUser, { source: 'VF05N', startDate: '2026-11-01', endDate: '2026-11-30' });
+  const dashDec = getDashboardSummary(isoDb, adminUser, { source: 'VF05N', startDate: '2026-12-01', endDate: '2026-12-31' });
+  const dashBoth = getDashboardSummary(isoDb, adminUser, { source: 'VF05N' });
+  assert.equal(dashNov.sectors.find((s) => s.sectorName === 'التوريد المباشر')!.target, 10000);
+  assert.equal(dashNov.sectors.find((s) => s.sectorName === 'التوريد المركزي')!.target, 20000);
+  assert.equal(dashDec.sectors.find((s) => s.sectorName === 'التوريد المباشر')!.target, 15000);
+  assert.equal(dashDec.sectors.find((s) => s.sectorName === 'التوريد المركزي')!.target, 25000);
+  assert.equal(dashBoth.sectors.find((s) => s.sectorName === 'التوريد المباشر')!.target, 25000);
+  assert.equal(dashBoth.sectors.find((s) => s.sectorName === 'التوريد المركزي')!.target, 45000);
+
+  // Manual rep target isolation by period (2026-11 vs 2026-12)
+  saveRepTargetMode(isoDb, 'manual', adminUser);
+  saveRepManualTargets(
+    isoDb,
+    [{ repCode: 'R91', repName: 'مندوب مباشر', sectorName: 'التوريد المباشر', targetValue: 12345 }],
+    adminUser,
+    { periodKey: '2026-11' }
+  );
+  saveRepManualTargets(
+    isoDb,
+    [{ repCode: 'R91', repName: 'مندوب مباشر', sectorName: 'التوريد المباشر', targetValue: 67890 }],
+    adminUser,
+    { periodKey: '2026-12' }
+  );
+  const repsNov = getRepsAnalytics(isoDb, adminUser, { source: 'VF05N', startDate: '2026-11-01', endDate: '2026-11-30', targetMode: 'manual' });
+  const repsDec = getRepsAnalytics(isoDb, adminUser, { source: 'VF05N', startDate: '2026-12-01', endDate: '2026-12-31', targetMode: 'manual' });
+  assert.equal(repsNov.find((r) => r.repCode === 'R91')!.target, 12345);
+  assert.equal(repsDec.find((r) => r.repCode === 'R91')!.target, 67890);
+
+  // Category target isolation by period (2026-11 vs 2026-12)
+  saveItemCategoryTargets(
+    isoDb,
+    [{ sectorName: 'التوريد المباشر', jobTitle: 'مندوب مبيعات', employeeName: 'مندوب مباشر', categoryName: 'مقرمشات', targetValue: 3333, periodKey: '2026-11' }],
+    adminUser
+  );
+  saveItemCategoryTargets(
+    isoDb,
+    [{ sectorName: 'التوريد المباشر', jobTitle: 'مندوب مبيعات', employeeName: 'مندوب مباشر', categoryName: 'مقرمشات', targetValue: 7777, periodKey: '2026-12' }],
+    adminUser
+  );
+  const catsNov = getItemCategoriesAnalytics(isoDb, adminUser, { source: 'VF05N', startDate: '2026-11-01', endDate: '2026-11-30' });
+  const catsDec = getItemCategoriesAnalytics(isoDb, adminUser, { source: 'VF05N', startDate: '2026-12-01', endDate: '2026-12-31' });
+  assert.equal(catsNov.rows.find((r) => r.employeeName === 'مندوب مباشر')!.target, 3333);
+  assert.equal(catsDec.rows.find((r) => r.employeeName === 'مندوب مباشر')!.target, 7777);
+
+  // ------------------------------------------------------------------
+  // 56. Space-Preserving Category Target Key & Zero Collision (`أ ب` vs `أب`)
+  // ------------------------------------------------------------------
+  assert.notEqual(
+    buildItemCategoryTargetKey('التوريد المباشر', 'مندوب مبيعات', 'مندوب', 'أ ب', '2026-11'),
+    buildItemCategoryTargetKey('التوريد المباشر', 'مندوب مبيعات', 'مندوب', 'أب', '2026-11'),
+    'Spaces must be preserved in item_category_targets keys to prevent collision'
+  );
+
+  // ------------------------------------------------------------------
+  // 57. Commissions Summary Deduplication Helper (`ALL` vs filtered role) & Branch Dedup
+  // ------------------------------------------------------------------
+  const commRes = getCommissionsAnalytics(isoDb, adminUser, { source: 'VF05N', startDate: '2026-12-01', endDate: '2026-12-31' });
+  const kpisAll = computeCommissionSummaryKpis(commRes.participants, 'ALL');
+  const kpisRepOnly = computeCommissionSummaryKpis(
+    commRes.participants.filter((p) => p.roleKind === 'sales_rep'),
+    'sales_rep'
+  );
+  assert.equal(kpisAll.isDeduplicated, true);
+  assert.equal(kpisRepOnly.isDeduplicated, false);
+  // Deduplicated target in 'ALL' must never sum dept_mgr + sec_mgr + sup + rep all together
+  const rawParticipantTargetSum = commRes.participants.reduce((s, p) => s + p.target, 0);
+  assert.ok(kpisAll.totalTarget < rawParticipantTargetSum || commRes.participants.length <= 1);
+
+  // ------------------------------------------------------------------
+  // 58. Competition Legacy `sector = ''` Exclusion When Explicit Sector Items Exist
+  // ------------------------------------------------------------------
+  const legComp = createCompetition(
+    isoDb,
+    { id: 1 },
+    {
+      name: 'مسابقة عزل الأصناف الموروثة',
+      items: [
+        { sector: 'التوريد المباشر', itemCode: 'SKU-ISO', itemName: 'صنف عزل', equivalentFactor: 1, itemGroup: 1 },
+      ],
+    }
+  );
+  // Inject a legacy fallback item with sector = '' on the same competition
+  isoDb
+    .prepare(
+      `INSERT INTO competition_items (competition_id, sector, item_code, item_name, equivalent_factor, item_group)
+       VALUES (?, '', 'SKU-ISO', 'صنف موروث', 5, 2)`
+    )
+    .run(legComp.id);
+  const legResAll = getCompetitionAnalytics(isoDb, adminUser, legComp.id, {
+    sector: 'ALL',
+    startDate: '2026-12-01',
+    endDate: '2026-12-31',
+  });
+  const directRepLeg = legResAll.participants.find((p) => p.employeeCode === 'R91');
+  assert.ok(directRepLeg);
+  // Must ONLY count the explicit sector item (group 1: 10*1 = 10) and NEVER double-count legacy sector = '' item in group 2!
+  assert.equal(directRepLeg!.industrialSoldQty, 10);
+  assert.equal(directRepLeg!.commercialSoldQty, 0);
+
+  // ------------------------------------------------------------------
+  // 59. Dynamic `department_manager_rules` & `autoRollup: false` Manual Overrides
+  // ------------------------------------------------------------------
+  saveDepartmentManagerRules(
+    isoDb,
+    [
+      ...getDepartmentManagerRules(isoDb),
+      {
+        matchNames: ['مدير مخصص'],
+        defaultDisplayName: 'مدير مخصص',
+        sectors: ['التوريد المباشر'],
+        sectorLabel: 'التوريد المباشر',
+        autoRollup: false,
+      },
+    ],
+    adminUser
+  );
+  const savedRules = getDepartmentManagerRules(isoDb);
+  assert.equal(savedRules.some((r) => r.defaultDisplayName === 'مدير مخصص' && r.autoRollup === false), true);
+  saveItemCategoryTargets(
+    isoDb,
+    [
+      {
+        sectorName: 'التوريد المباشر',
+        jobTitle: 'مدير إدارة',
+        employeeName: 'مدير مخصص',
+        categoryName: 'مقرمشات',
+        targetValue: 9191,
+        periodKey: '2026-12',
+      },
+    ],
+    adminUser
+  );
+  const catsCustomMgr = getItemCategoriesAnalytics(isoDb, adminUser, {
+    source: 'VF05N',
+    startDate: '2026-12-01',
+    endDate: '2026-12-31',
+  });
+  const customMgrRow = catsCustomMgr.rows.find((r) => r.employeeName === 'مدير مخصص');
+  assert.ok(customMgrRow, 'Dynamic custom department manager rule must emit analytics row');
+  assert.equal(customMgrRow!.isAutoTarget, false);
+  assert.equal(customMgrRow!.target, 9191);
+
+  isoDb.close();
+
+  // ------------------------------------------------------------------
+  // 60. Supabase Schema Parity, Atomic RPC & Hardened Security Checks
+  // ------------------------------------------------------------------
+  const schemaSqlDisk = fs.readFileSync(path.join(process.cwd(), 'supabase', 'schema.sql'), 'utf8');
+  assert.equal(schemaSqlDisk, SUPABASE_SCHEMA_SQL, 'supabase/schema.sql and supabase-sql.ts must be byte-for-byte identical');
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE OR REPLACE FUNCTION public.replace_competition_items'), true);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE POLICY "allow_app_access"'), false);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('GRANT ALL PRIVILEGES'), false);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('1522186'), false);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('sales_period'), false);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE INDEX IF NOT EXISTS idx_sales_batch_source'), false);
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE INDEX IF NOT EXISTS idx_comp_items_comp '), false);
+
+  console.log('All Sales BI Engine tests PASSED (60/60 assertion groups verified).');
 }
 
 runTests();

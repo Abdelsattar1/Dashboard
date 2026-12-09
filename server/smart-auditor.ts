@@ -102,67 +102,78 @@ export async function enrichAuditWithGemini(
     })),
   };
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: `حلل نتائج الفحص الذكي وأخطاء التشغيل التالية لنظام تحليلات مبيعات FMCG، وقدّم ملخصاً تنفيذياً واضحاً بالعربية مع توصيات عملية وتحليل لكل خطأ مسجل:\n${JSON.stringify(conciseInput, null, 2)}`,
-    config: {
-      systemInstruction:
-        'أنت مهندس جودة وموثوقية أنظمة React + TypeScript + SQLite. قدّم إجابة دقيقة ومباشرة باللغة العربية بصيغة JSON مطابقة للـ schema بدون إضافة أسرار أو أوامر تخريبية.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          executiveSummary: {
-            type: Type.STRING,
-            description: 'ملخص تنفيذي واضح بالعربية لحالة النظام وأهم الأولويات (2-4 جمل).',
-          },
-          errorInsights: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                errorId: { type: Type.INTEGER },
-                diagnosis: { type: Type.STRING },
-                repairPrompt: { type: Type.STRING },
+  const modelName = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+
+  try {
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: `حلل نتائج الفحص الذكي وأخطاء التشغيل التالية لنظام تحليلات مبيعات FMCG، وقدّم ملخصاً تنفيذياً واضحاً بالعربية مع توصيات عملية وتحليل لكل خطأ مسجل:\n${JSON.stringify(conciseInput, null, 2)}`,
+      config: {
+        systemInstruction:
+          'أنت مهندس جودة وموثوقية أنظمة React + TypeScript + SQLite. قدّم إجابة دقيقة ومباشرة باللغة العربية بصيغة JSON مطابقة للـ schema بدون إضافة أسرار أو أوامر تخريبية.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            executiveSummary: {
+              type: Type.STRING,
+              description: 'ملخص تنفيذي واضح بالعربية لحالة النظام وأهم الأولويات (2-4 جمل).',
+            },
+            errorInsights: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  errorId: { type: Type.INTEGER },
+                  diagnosis: { type: Type.STRING },
+                  repairPrompt: { type: Type.STRING },
+                },
               },
             },
           },
         },
       },
-    },
-  });
+    });
 
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as {
-    executiveSummary?: string;
-    errorInsights?: Array<{ errorId?: number; diagnosis?: string; repairPrompt?: string }>;
-  };
+    const rawText = (response.text ?? '{}').trim();
+    const parsed = JSON.parse(rawText) as {
+      executiveSummary?: string;
+      errorInsights?: Array<{ errorId?: number; diagnosis?: string; repairPrompt?: string }>;
+    };
 
-  const aiSummary = parsed.executiveSummary?.trim() || report.aiSummary;
+    const aiSummary = parsed.executiveSummary?.trim() || report.aiSummary;
 
-  const tx = db.transaction(() => {
-    db.prepare(`UPDATE audit_runs SET ai_summary = ? WHERE id = ?`).run(aiSummary, report.runId);
-    if (Array.isArray(parsed.errorInsights)) {
-      for (const item of parsed.errorInsights) {
-        if (typeof item.errorId === 'number' && item.diagnosis) {
-          db.prepare(`UPDATE runtime_error_logs SET ai_analysis = ? WHERE id = ?`).run(
-            item.diagnosis.trim(),
-            item.errorId
-          );
-          const matchingFinding = report.findings.find((f) => f.id === `RUNTIME_ERR_${item.errorId}`);
-          if (matchingFinding) {
-            matchingFinding.aiInsight = item.diagnosis.trim();
-            if (item.repairPrompt?.trim()) {
-              matchingFinding.readyPrompt = item.repairPrompt.trim();
+    const tx = db.transaction(() => {
+      db.prepare(`UPDATE audit_runs SET ai_summary = ? WHERE id = ?`).run(aiSummary, report.runId);
+      if (Array.isArray(parsed.errorInsights)) {
+        for (const item of parsed.errorInsights) {
+          if (typeof item.errorId === 'number' && item.diagnosis) {
+            db.prepare(`UPDATE runtime_error_logs SET ai_analysis = ? WHERE id = ?`).run(
+              item.diagnosis.trim(),
+              item.errorId
+            );
+            const matchingFinding = report.findings.find((f) => f.id === `RUNTIME_ERR_${item.errorId}`);
+            if (matchingFinding) {
+              matchingFinding.aiInsight = item.diagnosis.trim();
+              if (item.repairPrompt?.trim()) {
+                matchingFinding.readyPrompt = item.repairPrompt.trim();
+              }
             }
           }
         }
       }
-    }
-  });
-  tx();
+    });
+    tx();
 
-  report.aiSummary = aiSummary;
-  report.runtimeErrors = listRuntimeErrorLogs(db, false);
-  return { usedAi: true, aiSummary, report };
+    report.aiSummary = aiSummary;
+    report.runtimeErrors = listRuntimeErrorLogs(db, false);
+    return { usedAi: true, aiSummary, report };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'تعذر الاتصال بخدمة التحليل الذكي';
+    return {
+      usedAi: false,
+      aiSummary: `تعذر إتمام التحليل الإضافي بالذكاء الاصطناعي (${errMsg})؛ يواصل المحرك المحلي عرض النتائج كاملة.`,
+      report,
+    };
+  }
 }

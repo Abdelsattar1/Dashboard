@@ -301,7 +301,7 @@ export const RepsView: React.FC<RepsViewProps> = ({
       try {
         await apiRequest('/api/analytics/reps/manual-targets', {
           method: 'PUT',
-          body: JSON.stringify({ targets: payload }),
+          body: JSON.stringify({ targets: payload, startDate, endDate }),
         });
 
         setSavedManualOverrides((prev) => {
@@ -340,7 +340,7 @@ export const RepsView: React.FC<RepsViewProps> = ({
         setSavingTargets(false);
       }
     },
-    [canEditTargets, reps, canEditRepRow, getPersistedManualValue, onRefresh]
+    [canEditTargets, reps, canEditRepRow, getPersistedManualValue, onRefresh, startDate, endDate]
   );
 
   const handleManualDraftChange = (repCode: string, nextValue: string) => {

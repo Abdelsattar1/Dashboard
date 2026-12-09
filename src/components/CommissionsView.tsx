@@ -11,6 +11,7 @@ import type {
 import { apiRequest } from '../utils/api';
 import {
   COMMISSION_ROLE_ORDER,
+  computeCommissionSummaryKpis,
   createDefaultCommissionRules,
   evaluateCommissionForParticipant,
   sanitizeCommissionRules,
@@ -23,6 +24,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatPctOneDecimal } from '../utils/format';
+import { canonicalCompareCode, normalizeArabic as normalizeText } from '../utils/normalize';
 import { parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';
@@ -44,26 +46,10 @@ type RoleFilter = 'ALL' | CommissionRoleKind;
 type EligibilityFilter = 'ALL' | 'eligible' | 'ineligible';
 type SortKey = 'employeeCode' | 'employeeName' | 'roleLabel' | 'sectorName' | 'target' | 'sales' | 'achievementPct' | 'commissionAmount';
 
-function normalizeText(input: string): string {
-  return String(input || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
-    .trim()
-    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
-}
-
 function normalizeCodeCmp(code: string): string {
-  const cleaned = String(code || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
-    .trim()
-    .replace(/^'+/, '')
-    .trim();
-  if (!cleaned || cleaned === '-') return '';
-  return /^0+$/.test(cleaned) ? '0' : cleaned.replace(/^0+/, '').toUpperCase();
+  const trimmed = String(code || '').trim();
+  if (!trimmed || trimmed === '-') return '';
+  return canonicalCompareCode(trimmed);
 }
 
 export const CommissionsView: React.FC<CommissionsViewProps> = ({
@@ -265,41 +251,10 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
     return arr;
   }, [filteredParticipants, sortKey, sortAsc]);
 
-  const kpis = useMemo(() => {
-    let totalTarget = 0;
-    let totalSales = 0;
-    let totalTax = 0;
-    let totalCommission = 0;
-    let eligibleCount = 0;
-    let ineligibleCount = 0;
-    let withTargetCount = 0;
-
-    for (const p of sortedParticipants) {
-      totalTarget += p.target;
-      totalSales += p.sales;
-      totalTax += p.tax;
-      totalCommission += p.commissionAmount;
-      if (p.target > 0) withTargetCount += 1;
-      if (p.eligible) eligibleCount += 1;
-      else ineligibleCount += 1;
-    }
-
-    const denom = totalTarget - totalTax;
-    const overallAchievementPct = denom > 0 ? Number(((totalSales / denom) * 100).toFixed(2)) : null;
-    const commissionToSalesPct = totalSales > 0 ? Number(((totalCommission / totalSales) * 100).toFixed(2)) : null;
-
-    return {
-      totalTarget: Number(totalTarget.toFixed(2)),
-      totalSales: Number(totalSales.toFixed(2)),
-      totalTax: Number(totalTax.toFixed(2)),
-      totalCommission: Number(totalCommission.toFixed(2)),
-      overallAchievementPct,
-      commissionToSalesPct,
-      eligibleCount,
-      ineligibleCount,
-      withTargetCount,
-    };
-  }, [sortedParticipants]);
+  const kpis = useMemo(
+    () => computeCommissionSummaryKpis(sortedParticipants, roleFilter),
+    [sortedParticipants, roleFilter]
+  );
 
   const updateRoleRule = <K extends keyof CommissionRulesConfig['roles'][CommissionRoleKind]>(
     roleKind: CommissionRoleKind,
@@ -434,7 +389,9 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
         {
           name: 'تحضير العمولات',
           title: 'كشف تحضير العمولات — لوحة أداء المبيعات FMCG',
-          subtitle: summary.join(' | '),
+          subtitle: kpis.isDeduplicated
+            ? `${summary.join(' | ')} | بدون تكرار المبيعات والتارجت بين الأدوار`
+            : summary.join(' | '),
           summaryPairs: [
             { label: 'إجمالي التارجت المستهدف (EGP)', value: kpis.totalTarget, type: 'currency' },
             { label: 'إجمالي المبيعات المحققة (EGP)', value: kpis.totalSales, type: 'currency' },
@@ -459,7 +416,9 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
             commissionAmount: p.commissionAmount,
           })),
           totalRow: {
-            employeeCode: `الإجمالي (${sortedParticipants.length})`,
+            employeeCode: kpis.isDeduplicated
+              ? `الإجمالي (${sortedParticipants.length} - بدون تكرار الأدوار)`
+              : `الإجمالي (${sortedParticipants.length})`,
             employeeName: '',
             roleLabel: '',
             sectorName: '',
@@ -556,7 +515,12 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
       {/* Top 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs font-semibold text-slate-700 mb-1.5">إجمالي التارجت المستهدف</div>
+          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 mb-1.5">
+            <span>إجمالي التارجت المستهدف</span>
+            {kpis.isDeduplicated && (
+              <span className="text-[10px] font-semibold text-teal-700">بدون تكرار الأدوار</span>
+            )}
+          </div>
           <div className="text-xl font-bold text-slate-900 font-num tabular-nums" dir="ltr">
             {formatEGP(kpis.totalTarget)}
           </div>
@@ -578,7 +542,7 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
             {formatEGP(kpis.totalSales)}
           </div>
           <div className="mt-1.5 text-[11px] text-slate-500">
-            الضريبة المخصومة في معادلة التارجت:{' '}
+            {kpis.isDeduplicated ? 'مجمّع من مستوى قطاعي واحد منعاً للازدواج — الضريبة: ' : 'الضريبة المخصومة في معادلة التارجت: '}
             <strong className="font-num tabular-nums text-slate-700" dir="ltr">
               {formatEGP(kpis.totalTax)}
             </strong>
@@ -1058,6 +1022,11 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
                 <tr>
                   <td colSpan={4} className="py-2.5 px-3">
                     الإجمالي ({sortedParticipants.length} موظف)
+                    {kpis.isDeduplicated && (
+                      <span className="mr-2 text-[10px] font-semibold text-teal-700">
+                        (التارجت والمبيعات بدون تكرار الأدوار)
+                      </span>
+                    )}
                   </td>
                   <td className="py-2.5 px-3 text-center font-num tabular-nums" dir="ltr">
                     {formatEGP(kpis.totalTarget)}

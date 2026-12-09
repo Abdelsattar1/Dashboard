@@ -14,6 +14,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
+import { canonicalCompareCode, normalizeArabic as normalizeText } from '../utils/normalize';
 import { parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';
@@ -61,26 +62,10 @@ interface TopBreakdownRow {
   sharePct: number;
 }
 
-function normalizeText(input: string): string {
-  return String(input || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
-    .trim()
-    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
-}
-
 function normalizeCodeCmp(code: string): string {
-  const cleaned = String(code || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
-    .trim()
-    .replace(/^'+/, '')
-    .trim();
-  if (!cleaned || cleaned === '-') return '';
-  return /^0+$/.test(cleaned) ? '0' : cleaned.replace(/^0+/, '').toUpperCase();
+  const trimmed = String(code || '').trim();
+  if (!trimmed || trimmed === '-') return '';
+  return canonicalCompareCode(trimmed);
 }
 
 const PAGE_SIZE = 50;
@@ -702,13 +687,21 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
       { header: 'التأثير (%)', key: 'impactPct', type: 'percent' },
     ];
 
-    const totalQty = sortedRows.reduce((s, r) => s + r.quantity, 0);
-    const totalEffectiveValue = sortedRows.reduce((s, r) => s + r.effectiveDisplayValue, 0);
+    const PDF_MAX_ROWS = 400;
+    const pdfRows = sortedRows.slice(0, PDF_MAX_ROWS);
+    const isTruncated = sortedRows.length > PDF_MAX_ROWS;
+    const pdfTotalQty = pdfRows.reduce((s, r) => s + r.quantity, 0);
+    const pdfTotalEffectiveValue = pdfRows.reduce((s, r) => s + r.effectiveDisplayValue, 0);
+    const pdfImpactPct =
+      kpis.grossSales > 0 ? Number(((pdfTotalEffectiveValue / kpis.grossSales) * 100).toFixed(2)) : 0;
+    const pdfFiltersSummary = isTruncated
+      ? [...summary, `تنبيه PDF: يعرض أول ${pdfRows.length} من أصل ${sortedRows.length} حركة (استخدم Excel لتصدير الكل)`]
+      : summary;
 
     await exportToPdf({
       filename: buildExportFilename('تحليل_المرتجعات_والبونص', fileTags, 'pdf'),
       tabTitle: 'تحليل المرتجعات والبونص',
-      filtersSummary: summary,
+      filtersSummary: pdfFiltersSummary,
       orientation: 'landscape',
       kpis: [
         {
@@ -737,9 +730,11 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
       ],
       tables: [
         {
-          title: 'تفاصيل حركات المرتجعات والبونص',
+          title: isTruncated
+            ? `تفاصيل حركات المرتجعات والبونص (أول ${pdfRows.length} من أصل ${sortedRows.length} سجل)`
+            : 'تفاصيل حركات المرتجعات والبونص',
           columns,
-          rows: sortedRows.slice(0, 400).map((r) => ({
+          rows: pdfRows.map((r) => ({
             dateDoc: `${r.billingDate} · ${r.docNumber}`,
             sectorChain: `${r.sectorName} · ${r.chainName}`,
             branchName: `${r.branchName} (${r.branchCode})`,
@@ -751,18 +746,17 @@ export const ReturnsBonusView: React.FC<ReturnsBonusViewProps> = ({
             impactPct: r.impactPct,
           })),
           totalRow: {
-            dateDoc: `الإجمالي (${sortedRows.length})`,
+            dateDoc: isTruncated
+              ? `إجمالي المعروض (${pdfRows.length} من ${sortedRows.length})`
+              : `الإجمالي (${pdfRows.length})`,
             sectorChain: '',
             branchName: '',
             repName: '',
             itemCat: '',
-            quantity: Number(totalQty.toFixed(3)),
-            effectiveDisplayValue: Number(totalEffectiveValue.toFixed(2)),
+            quantity: Number(pdfTotalQty.toFixed(3)),
+            effectiveDisplayValue: Number(pdfTotalEffectiveValue.toFixed(2)),
             movementLabel: '',
-            impactPct:
-              kpis.grossSales > 0
-                ? Number((((kpis.returnValue + kpis.bonusValue) / kpis.grossSales) * 100).toFixed(2))
-                : 0,
+            impactPct: pdfImpactPct,
           },
         },
       ],

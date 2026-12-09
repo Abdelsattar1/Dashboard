@@ -1,6 +1,10 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import {
+  createDefaultDepartmentManagerRules,
+  DEPARTMENT_MANAGER_RULES_KEY,
+} from '../src/utils/dept-manager-rules.ts';
 
 let dbInstance: Database.Database | null = null;
 
@@ -72,6 +76,15 @@ export function initDatabase(customPath?: string): Database.Database {
       sector_name TEXT NOT NULL,
       monthly_target REAL NOT NULL DEFAULT 0,
       is_original_sector INTEGER NOT NULL DEFAULT 1
+    );
+
+    CREATE TABLE IF NOT EXISTS sector_period_targets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL REFERENCES import_batches(id) ON DELETE CASCADE,
+      sector_name TEXT NOT NULL,
+      period_key TEXT NOT NULL DEFAULT '',
+      monthly_target REAL NOT NULL DEFAULT 0,
+      UNIQUE(batch_id, sector_name, period_key)
     );
 
     CREATE TABLE IF NOT EXISTS departments_chains (
@@ -173,17 +186,20 @@ export function initDatabase(customPath?: string): Database.Database {
       job_title TEXT NOT NULL,
       employee_name TEXT NOT NULL,
       category_name TEXT NOT NULL,
+      period_key TEXT NOT NULL DEFAULT '',
       target_value REAL NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS rep_manual_targets (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      rep_code TEXT UNIQUE NOT NULL,
+      rep_code TEXT NOT NULL,
+      period_key TEXT NOT NULL DEFAULT '',
       rep_name TEXT NOT NULL DEFAULT '',
       sector_name TEXT NOT NULL DEFAULT '',
       target_value REAL NOT NULL DEFAULT 0,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      UNIQUE(rep_code, period_key)
     );
 
     CREATE TABLE IF NOT EXISTS app_settings (
@@ -287,23 +303,27 @@ export function initDatabase(customPath?: string): Database.Database {
       monthly_target REAL NOT NULL DEFAULT 0
     );
 
-    CREATE INDEX IF NOT EXISTS idx_sales_batch_source ON sales_records(batch_id, source_type);
     CREATE INDEX IF NOT EXISTS idx_sales_sector ON sales_records(batch_id, source_type, resolved_sector);
     CREATE INDEX IF NOT EXISTS idx_sales_branch ON sales_records(batch_id, source_type, resolved_branch_code);
     CREATE INDEX IF NOT EXISTS idx_sales_date ON sales_records(batch_id, source_type, billing_date);
     CREATE INDEX IF NOT EXISTS idx_branches_batch ON branches(batch_id, branch_code);
     CREATE INDEX IF NOT EXISTS idx_chains_batch ON departments_chains(batch_id, chain_code);
     CREATE INDEX IF NOT EXISTS idx_cat_targets_batch ON category_targets(batch_id, sector_name, job_title);
+    CREATE INDEX IF NOT EXISTS idx_sector_period_targets_batch ON sector_period_targets(batch_id, period_key, sector_name);
     CREATE INDEX IF NOT EXISTS idx_entity_period_sectors_lookup ON entity_period_sectors(batch_id, entity_type, entity_code, period_key);
-    CREATE INDEX IF NOT EXISTS idx_comp_items_comp ON competition_items(competition_id);
     CREATE INDEX IF NOT EXISTS idx_comp_targets_comp ON competition_targets(competition_id);
-    CREATE INDEX IF NOT EXISTS idx_item_cat_targets_key ON item_category_targets(target_key);
-    CREATE INDEX IF NOT EXISTS idx_rep_manual_targets_code ON rep_manual_targets(rep_code);
-    CREATE INDEX IF NOT EXISTS idx_app_settings_key ON app_settings(setting_key);
     CREATE INDEX IF NOT EXISTS idx_runtime_errors_resolved ON runtime_error_logs(resolved, occurred_at);
     CREATE INDEX IF NOT EXISTS idx_audit_runs_created ON audit_runs(created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_backups_created ON audit_fix_backups(created_at);
   `);
+
+  db.prepare(
+    `INSERT OR IGNORE INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?)`
+  ).run(
+    DEPARTMENT_MANAGER_RULES_KEY,
+    JSON.stringify(createDefaultDepartmentManagerRules()),
+    new Date().toISOString()
+  );
 
   // Idempotent migration for existing SQLite databases missing supervisor_name on departments_chains
   const chainCols = db.prepare(`PRAGMA table_info(departments_chains)`).all() as Array<{ name: string }>;
@@ -440,7 +460,6 @@ export function initDatabase(customPath?: string): Database.Database {
           ORDER BY id DESC;
           DROP TABLE competition_items;
           ALTER TABLE competition_items_migrated RENAME TO competition_items;
-          CREATE INDEX IF NOT EXISTS idx_comp_items_comp ON competition_items(competition_id);
         `);
       });
       migrateCompItems();
@@ -450,7 +469,63 @@ export function initDatabase(customPath?: string): Database.Database {
   } else if (compItemsSchemaSql && !hasCompItemGroup) {
     db.exec(`ALTER TABLE competition_items ADD COLUMN item_group INTEGER NOT NULL DEFAULT 0`);
   }
-  db.exec(`CREATE INDEX IF NOT EXISTS idx_comp_items_comp_sector ON competition_items(competition_id, sector);`);
+  db.exec(`
+    DROP INDEX IF EXISTS idx_sales_batch_source;
+    DROP INDEX IF EXISTS idx_comp_items_comp;
+    DROP INDEX IF EXISTS idx_comp_items_comp_sector;
+    DROP INDEX IF EXISTS idx_item_cat_targets_key;
+    DROP INDEX IF EXISTS idx_app_settings_key;
+    DROP INDEX IF EXISTS idx_rep_manual_targets_code;
+  `);
+
+  // Idempotent migration: add period_key on item_category_targets
+  const itemCatCols = db.prepare(`PRAGMA table_info(item_category_targets)`).all() as Array<{ name: string }>;
+  if (!itemCatCols.some((c) => c.name === 'period_key')) {
+    db.exec(`ALTER TABLE item_category_targets ADD COLUMN period_key TEXT NOT NULL DEFAULT ''`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_item_cat_targets_period ON item_category_targets(period_key, target_key);`);
+
+  // Idempotent migration: upgrade rep_manual_targets to include period_key and UNIQUE(rep_code, period_key)
+  const repManualCols = db.prepare(`PRAGMA table_info(rep_manual_targets)`).all() as Array<{ name: string }>;
+  const hasRepManualPeriod = repManualCols.some((c) => c.name === 'period_key');
+  const repManualSchemaRow = db
+    .prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rep_manual_targets'`)
+    .get() as { sql?: string } | undefined;
+  const repManualSchemaSql = repManualSchemaRow?.sql ?? '';
+  const hasRepManualPeriodUnique = /UNIQUE\s*\(\s*rep_code\s*,\s*period_key\s*\)/i.test(repManualSchemaSql);
+  if (repManualSchemaSql && (!hasRepManualPeriod || !hasRepManualPeriodUnique)) {
+    const migrateRepManual = db.transaction(() => {
+      const periodExpr = hasRepManualPeriod ? `COALESCE(trim(period_key), '')` : `''`;
+      db.exec(`
+        CREATE TABLE rep_manual_targets_migrated (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          rep_code TEXT NOT NULL,
+          period_key TEXT NOT NULL DEFAULT '',
+          rep_name TEXT NOT NULL DEFAULT '',
+          sector_name TEXT NOT NULL DEFAULT '',
+          target_value REAL NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          UNIQUE(rep_code, period_key)
+        );
+        INSERT OR IGNORE INTO rep_manual_targets_migrated (
+          id, rep_code, period_key, rep_name, sector_name, target_value, updated_at
+        )
+        SELECT
+          id,
+          rep_code,
+          ${periodExpr},
+          COALESCE(rep_name, ''),
+          COALESCE(sector_name, ''),
+          COALESCE(target_value, 0),
+          updated_at
+        FROM rep_manual_targets
+        ORDER BY id DESC;
+        DROP TABLE rep_manual_targets;
+        ALTER TABLE rep_manual_targets_migrated RENAME TO rep_manual_targets;
+      `);
+    });
+    migrateRepManual();
+  }
 
   // Idempotent migration: upgrade users table CHECK constraint to ('admin', 'sector_manager', 'standard_user')
   const usersSchemaRow = db

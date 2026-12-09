@@ -22,7 +22,8 @@ import {
   exportToPdf,
   type ExportColumn,
 } from '../utils/exporters';
-import { formatEGP, formatNum } from '../utils/format';
+import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
+import { normalizeArabicCompact } from '../utils/normalize';
 import { formatSectorFilterSummary, parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 
@@ -43,25 +44,6 @@ interface ItemsViewProps {
 }
 
 type SortKey = 'default' | 'sales' | 'tax' | 'target' | 'achievementPct';
-
-function formatCategoryAchievement(pct: number | null | undefined): string {
-  if (pct === null || pct === undefined || !Number.isFinite(pct)) {
-    return '—';
-  }
-  return `${pct.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
-}
-
-function normalizeArabicCompact(input: string): string {
-  return String(input || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
-    .trim()
-    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, '')
-    .toLowerCase();
-}
 
 function computeAchievementPct(sales: number, target: number, tax: number): number | null {
   const denom = target - tax;
@@ -144,7 +126,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
     }
   }, [empDropdownOpen]);
 
-  // Compute live target values (including live Central Supply waterfall rollup for رافت محمد)
+  // Compute live target values (including live sector waterfall rollup for autoRollup department managers)
   const liveRows = useMemo(() => {
     const parseDraftTarget = (row: ItemCategoryAnalysisRow): number => {
       if (row.isAutoTarget) return row.target;
@@ -156,39 +138,57 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
       return Number.isFinite(parsed) && parsed >= 0 ? parsed : row.target;
     };
 
-    const centralSubordinateRows = rows.filter(
-      (r) => !r.isAutoTarget && normalizeArabicCompact(r.sectorName) === 'التوريدالمركزي'
-    );
-    const hasCentralSubordinates = centralSubordinateRows.length > 0;
-
-    const centralWaterfallByCat = new Map<string, number>();
-    if (hasCentralSubordinates) {
-      const catBuckets = new Map<string, { secMgr: number; sup: number; rep: number }>();
-      for (const cr of centralSubordinateRows) {
-        const normCat = normalizeArabicCompact(cr.categoryName);
-        const b = catBuckets.get(normCat) ?? { secMgr: 0, sup: 0, rep: 0 };
-        const val = parseDraftTarget(cr);
-        const normJob = normalizeArabicCompact(cr.jobTitle);
-        if (normJob.includes('مندوب')) {
-          b.rep += val;
-        } else if (normJob.includes('مشرف')) {
-          b.sup += val;
-        } else {
-          b.secMgr += val;
-        }
-        catBuckets.set(normCat, b);
+    const waterfallBySectorCat = new Map<string, Map<string, number>>();
+    const sectorCatBuckets = new Map<string, Map<string, { secMgr: number; sup: number; rep: number }>>();
+    for (const r of rows) {
+      if (r.isAutoTarget) continue;
+      const normSec = normalizeArabicCompact(r.sectorName);
+      if (!normSec) continue;
+      let catMap = sectorCatBuckets.get(normSec);
+      if (!catMap) {
+        catMap = new Map();
+        sectorCatBuckets.set(normSec, catMap);
       }
-      for (const [normCat, b] of catBuckets.entries()) {
+      const normCat = normalizeArabicCompact(r.categoryName);
+      const b = catMap.get(normCat) ?? { secMgr: 0, sup: 0, rep: 0 };
+      const val = parseDraftTarget(r);
+      const normJob = normalizeArabicCompact(r.jobTitle);
+      if (normJob.includes('مندوب')) {
+        b.rep += val;
+      } else if (normJob.includes('مشرف')) {
+        b.sup += val;
+      } else {
+        b.secMgr += val;
+      }
+      catMap.set(normCat, b);
+    }
+    for (const [normSec, catMap] of sectorCatBuckets.entries()) {
+      const resolvedMap = new Map<string, number>();
+      for (const [normCat, b] of catMap.entries()) {
         const resolved = b.secMgr > 0 ? b.secMgr : b.sup > 0 ? b.sup : b.rep;
-        centralWaterfallByCat.set(normCat, Number(resolved.toFixed(2)));
+        resolvedMap.set(normCat, Number(resolved.toFixed(2)));
       }
+      waterfallBySectorCat.set(normSec, resolvedMap);
     }
 
     return rows.map((r) => {
-      const nextTarget =
-        r.isAutoTarget && hasCentralSubordinates
-          ? centralWaterfallByCat.get(normalizeArabicCompact(r.categoryName)) ?? 0
-          : parseDraftTarget(r);
+      let nextTarget = r.target;
+      if (r.isAutoTarget) {
+        const managedSectors = r.sectorName
+          .split('+')
+          .map((s) => normalizeArabicCompact(s))
+          .filter(Boolean);
+        const normCat = normalizeArabicCompact(r.categoryName);
+        const hasAnySectorData = managedSectors.some((s) => waterfallBySectorCat.has(s));
+        if (hasAnySectorData) {
+          nextTarget = managedSectors.reduce(
+            (sum, sec) => sum + (waterfallBySectorCat.get(sec)?.get(normCat) ?? 0),
+            0
+          );
+        }
+      } else {
+        nextTarget = parseDraftTarget(r);
+      }
       return {
         ...r,
         target: Number(nextTarget.toFixed(2)),
@@ -496,7 +496,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
     try {
       await apiRequest('/api/analytics/item-category-targets', {
         method: 'PUT',
-        body: JSON.stringify({ targets: payload }),
+        body: JSON.stringify({ targets: payload, startDate, endDate }),
       });
       setDrafts((prev) => {
         const next = { ...prev };
@@ -1011,7 +1011,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                         }`}
                         dir="ltr"
                       >
-                        {formatCategoryAchievement(r.achievementPct)}
+                        {formatPctOneDecimal(r.achievementPct, '—')}
                       </td>
                     </tr>
                   );
@@ -1036,7 +1036,7 @@ export const ItemsView: React.FC<ItemsViewProps> = ({
                     {formatEGP(totals.target)}
                   </td>
                   <td className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
-                    {formatCategoryAchievement(totals.achievementPct)}
+                    {formatPctOneDecimal(totals.achievementPct, '—')}
                   </td>
                 </tr>
               </tfoot>

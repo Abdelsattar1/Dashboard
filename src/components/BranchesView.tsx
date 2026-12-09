@@ -9,6 +9,11 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
+import {
+  canonicalCompareCode as normalizeRepKey,
+  normalizeArabic as normalizeArabicText,
+  normalizeCode as normalizeRepDisplayCode,
+} from '../utils/normalize';
 import { formatSectorFilterSummary, parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';
@@ -30,43 +35,6 @@ interface BranchesViewProps {
 }
 
 type SortKey = 'default' | 'chainName' | 'branchName' | 'sales' | 'netSales' | 'tax' | 'target' | 'achievementPct';
-
-function normalizeArabicText(input: string): string {
-  return String(input || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
-    .trim()
-    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
-}
-
-function normalizeRepDisplayCode(code: string): string {
-  let cleaned = String(code || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
-    .trim()
-    .replace(/^'+/, '')
-    .trim();
-  if (!cleaned) return '';
-  if (/^\d{1,3}(?:,\d{3})+(?:\.0+)?$/.test(cleaned)) {
-    return cleaned.replace(/,/g, '').replace(/\.0+$/, '');
-  }
-  if (/^\d+\.0+$/.test(cleaned)) {
-    return cleaned.replace(/\.0+$/, '');
-  }
-  return cleaned;
-}
-
-function normalizeRepKey(code: string): string {
-  const disp = normalizeRepDisplayCode(code);
-  if (!disp) return '';
-  const stripped = /^0+$/.test(disp) ? '0' : disp.replace(/^0+/, '');
-  return stripped.replace(/\s+/g, ' ').toUpperCase();
-}
 
 function resolveBranchRepsForExport(b: BranchMetricRow): { repCode: string; repName: string } {
   const displayCode = normalizeRepDisplayCode(b.assignedRepCode);

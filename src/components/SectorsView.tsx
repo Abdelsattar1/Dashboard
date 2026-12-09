@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { AggregationMetricRow, DepartmentChainRow, SalesSource, SectorMetricRow } from '../types/bi';
 import { formatEGP, formatNum, formatPct, formatPctOneDecimal } from '../utils/format';
+import { normalizeArabic as normalizeArabicText } from '../utils/normalize';
 import {
   encodeSectorFilter,
   formatSectorFilterSummary,
@@ -38,18 +39,6 @@ interface SupervisorGroup {
   salesTotal: number;
   netSalesTotal: number;
   taxTotal: number;
-}
-
-function normalizeArabicText(input: string): string {
-  return String(input || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ')
-    .trim()
-    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ى/g, 'ي')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
 }
 
 export const SectorsView: React.FC<SectorsViewProps> = ({

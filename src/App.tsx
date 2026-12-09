@@ -111,9 +111,6 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.FC<{ classNa
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
-  const [clientMode, setClientMode] = useState(false);
-  const [defaultAdminAvailable, setDefaultAdminAvailable] = useState(false);
-  const [supabaseConfigured, setSupabaseConfigured] = useState(false);
   const [supabaseSetupError, setSupabaseSetupError] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [tempLoginPassword, setTempLoginPassword] = useState('');
@@ -277,9 +274,6 @@ export default function App() {
     try {
       const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
       setNeedsSetup(status.needsSetup);
-      setClientMode(Boolean(status.clientMode));
-      setDefaultAdminAvailable(Boolean(status.defaultAdminAvailable));
-      setSupabaseConfigured(Boolean(status.supabaseConfigured));
       setSupabaseSetupError(status.supabaseSetupError || null);
     } catch {
       setNeedsSetup(false);
@@ -432,7 +426,6 @@ export default function App() {
       });
       setPwSuccess('تم تحديث كلمة المرور بنجاح.');
       if (user?.username === 'admin') {
-        setDefaultAdminAvailable(false);
         setUser((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
       }
       setCurrentPw('');
@@ -457,9 +450,6 @@ export default function App() {
     return (
       <LoginView
         needsSetup={needsSetup}
-        clientMode={clientMode}
-        defaultAdminAvailable={defaultAdminAvailable}
-        supabaseConfigured={supabaseConfigured}
         supabaseSetupError={supabaseSetupError}
         onAuthenticated={(loggedInUser, usedPassword) => {
           const userSectors = resolveUserSectors(loggedInUser);
@@ -487,9 +477,6 @@ export default function App() {
         onCompleted={(updatedUser) => {
           setTempLoginPassword('');
           setUser({ ...updatedUser, mustChangePassword: false });
-          if (updatedUser.username === 'admin') {
-            setDefaultAdminAvailable(false);
-          }
           setRefreshTick((t) => t + 1);
         }}
         onLogout={handleLogout}

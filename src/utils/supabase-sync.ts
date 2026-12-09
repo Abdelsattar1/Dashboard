@@ -1,6 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type Database from 'better-sqlite3';
-import { ORIGINAL_SECTORS } from '../../server/excel-engine.ts';
 import type {
   CommissionRulesConfig,
   ImportBatchHistoryItem,
@@ -10,12 +9,8 @@ import type {
   UserProfile,
   UserRole,
 } from '../types/bi.ts';
-import {
-  CLIENT_DEFAULT_ADMIN_SEED,
-  CLIENT_DEFAULT_ADMIN_USERNAME,
-  hashPasswordClient,
-  normalizeRoleClient,
-} from './client-auth.ts';
+import type { DepartmentManagerRule } from './dept-manager-rules.ts';
+import { normalizeRoleClient } from './client-auth.ts';
 
 let cachedSupabase: SupabaseClient | null = null;
 
@@ -312,36 +307,17 @@ export async function supabaseTestConnection(): Promise<{ ok: boolean; userCount
   };
 }
 
-export async function supabaseEnsureDefaultAdmin(): Promise<{ seededNow: boolean; defaultAdminPendingChange: boolean }> {
+export async function supabaseCheckNeedsSetup(): Promise<{ needsSetup: boolean }> {
   const sb = getSupabaseClient();
   const { data: admins, error } = await sb
     .from('app_users')
-    .select('id, username, must_change_password, is_active')
-    .eq('role', 'admin');
+    .select('id')
+    .eq('role', 'admin')
+    .limit(1);
 
   if (error) throw formatSupabaseError(error, 'تعذر التحقق من حساب المدير في Supabase');
-
-  if (!admins || admins.length === 0) {
-    const hash = await hashPasswordClient(CLIENT_DEFAULT_ADMIN_SEED);
-    const { error: insErr } = await sb.from('app_users').insert({
-      username: CLIENT_DEFAULT_ADMIN_USERNAME,
-      full_name: 'مدير النظام',
-      email: null,
-      role: 'admin',
-      allowed_sectors: [...ORIGINAL_SECTORS],
-      password_hash: hash,
-      must_change_password: true,
-      is_active: true,
-      created_at: new Date().toISOString(),
-    });
-    if (insErr) throw formatSupabaseError(insErr, 'تعذر إنشاء حساب الأدمن الافتراضي في Supabase');
-    return { seededNow: true, defaultAdminPendingChange: true };
-  }
-
-  const defaultAdmin = admins.find((a) => String(a.username).toLowerCase() === 'admin' && a.is_active);
   return {
-    seededNow: false,
-    defaultAdminPendingChange: Boolean(defaultAdmin && defaultAdmin.must_change_password),
+    needsSetup: !admins || admins.length === 0,
   };
 }
 
@@ -557,12 +533,14 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       job_title: string;
       employee_name: string;
       category_name: string;
+      period_key?: string | null;
       target_value: number;
       updated_at: string;
     }>('item_category_targets'),
     fetchOptionalPaged<{
       id: number;
       rep_code: string;
+      period_key?: string | null;
       rep_name: string;
       sector_name: string;
       target_value: number;
@@ -636,6 +614,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   const shouldClearBatch = Boolean(!remoteBatch && localActiveBatch);
 
   let batchSectors: Array<{ id: number; batch_id: number; sector_code: string; sector_name: string; monthly_target: number; is_original_sector: boolean }> = [];
+  let batchSectorPeriodTargets: Array<{ id: number; batch_id: number; sector_name: string; period_key: string; monthly_target: number }> = [];
   let batchChains: Array<{ id: number; batch_id: number; chain_code: string; chain_name: string; department_name: string; sector_name: string; supervisor_name: string }> = [];
   let batchBranches: Array<{
     id: number;
@@ -724,8 +703,9 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   }> = [];
 
   if (shouldHydrateBatch && remoteBatch) {
-    const [rawSectors, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawEntityPeriods, rawSales] = await Promise.all([
+    const [rawSectors, rawSecPeriodTargets, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawEntityPeriods, rawSales] = await Promise.all([
       fetchAllPaged<(typeof batchSectors)[number]>('sectors'),
+      fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets'),
       fetchAllPaged<(typeof batchChains)[number]>('departments_chains'),
       fetchAllPaged<(typeof batchBranches)[number]>('branches'),
       fetchAllPaged<(typeof batchReps)[number]>('sales_reps'),
@@ -753,6 +733,12 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     };
 
     batchSectors = activeOnlyOrMerged(rawSectors, (s) => s.sector_name);
+    batchSectorPeriodTargets = rawSecPeriodTargets.ok
+      ? dedupeByKey(
+          byBatchAsc(rawSecPeriodTargets.rows.filter((sp) => sp.batch_id === remoteBatch.id)),
+          (sp) => `${sp.sector_name}::${sp.period_key || ''}`
+        )
+      : [];
     batchChains = activeOnlyOrMerged(rawChains, (c) => c.chain_code);
     batchBranches = activeOnlyOrMerged(
       rawBranches,
@@ -837,22 +823,40 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       // 2. Sync item_category_targets
       db.prepare(`DELETE FROM item_category_targets`).run();
       const insCatT = db.prepare(
-        `INSERT INTO item_category_targets (id, target_key, sector_name, job_title, employee_name, category_name, target_value, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO item_category_targets (id, target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const ct of catTargetsRes) {
-        insCatT.run(ct.id, ct.target_key, ct.sector_name, ct.job_title, ct.employee_name, ct.category_name, ct.target_value, ct.updated_at);
+        insCatT.run(
+          ct.id,
+          ct.target_key,
+          ct.sector_name,
+          ct.job_title,
+          ct.employee_name,
+          ct.category_name,
+          String(ct.period_key || '').trim(),
+          ct.target_value,
+          ct.updated_at
+        );
       }
 
       // 2b. Sync rep_manual_targets & app_settings (if tables exist in Supabase)
       if (repManualTargetsRes.ok) {
         db.prepare(`DELETE FROM rep_manual_targets`).run();
         const insRepManual = db.prepare(
-          `INSERT INTO rep_manual_targets (id, rep_code, rep_name, sector_name, target_value, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`
+          `INSERT INTO rep_manual_targets (id, rep_code, period_key, rep_name, sector_name, target_value, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
         );
         for (const rm of repManualTargetsRes.rows) {
-          insRepManual.run(rm.id, rm.rep_code, rm.rep_name, rm.sector_name, rm.target_value, rm.updated_at);
+          insRepManual.run(
+            rm.id,
+            rm.rep_code,
+            String(rm.period_key || '').trim(),
+            rm.rep_name,
+            rm.sector_name,
+            rm.target_value,
+            rm.updated_at
+          );
         }
       }
       if (!appSettingsRes.error) {
@@ -998,6 +1002,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
         db.prepare(`DELETE FROM sales_reps`).run();
         db.prepare(`DELETE FROM branches`).run();
         db.prepare(`DELETE FROM departments_chains`).run();
+        db.prepare(`DELETE FROM sector_period_targets`).run();
         db.prepare(`DELETE FROM sectors`).run();
         db.prepare(`DELETE FROM import_batches`).run();
       }
@@ -1039,6 +1044,13 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
         );
         for (const s of batchSectors) {
           insSec.run(s.id, remoteBatch.id, s.sector_code, s.sector_name, s.monthly_target, s.is_original_sector ? 1 : 0);
+        }
+
+        const insSecPeriodTarget = db.prepare(
+          `INSERT INTO sector_period_targets (id, batch_id, sector_name, period_key, monthly_target) VALUES (?, ?, ?, ?, ?)`
+        );
+        for (const sp of batchSectorPeriodTargets) {
+          insSecPeriodTarget.run(sp.id, remoteBatch.id, sp.sector_name, String(sp.period_key || '').trim(), sp.monthly_target);
         }
 
         const insCh = db.prepare(
@@ -1282,6 +1294,13 @@ export async function supabasePushCommittedBatch(
     monthly_target: number;
     is_original_sector: number;
   }>;
+  const sectorPeriodTargets = db
+    .prepare(`SELECT sector_name, period_key, monthly_target FROM sector_period_targets WHERE batch_id = ?`)
+    .all(localBatchId) as Array<{
+    sector_name: string;
+    period_key: string;
+    monthly_target: number;
+  }>;
   const chains = db
     .prepare(`SELECT chain_code, chain_name, department_name, sector_name, supervisor_name FROM departments_chains WHERE batch_id = ?`)
     .all(localBatchId) as Array<Record<string, unknown>>;
@@ -1374,6 +1393,24 @@ export async function supabasePushCommittedBatch(
     (s) => String(s.sector_name)
   );
   await upsertInChunks('sectors', upsertSectors, 'sector_name');
+
+  if (sectorPeriodTargets.length > 0) {
+    try {
+      const upsertSecPeriods = dedupeByKey(
+        sectorPeriodTargets.map((sp) => ({
+          batch_id: remoteBatchId,
+          sector_name: sp.sector_name,
+          period_key: String(sp.period_key || '').trim(),
+          monthly_target: sp.monthly_target,
+        })),
+        (sp) => `${sp.batch_id}::${sp.sector_name}::${sp.period_key}`
+      );
+      await upsertInChunks('sector_period_targets', upsertSecPeriods, 'batch_id,sector_name,period_key');
+    } catch (spErr) {
+      const msg = spErr instanceof Error ? spErr.message : '';
+      if (!msg.includes('جداول Supabase')) throw spErr;
+    }
+  }
 
   const upsertChains = dedupeByKey(
     chains.map((c): Record<string, unknown> => ({ ...c, batch_id: remoteBatchId })),
@@ -1791,13 +1828,14 @@ export async function supabaseRollbackToBatch(db: Database.Database, batchId: nu
 export async function supabaseSyncItemCategoryTargetsFromDb(db: Database.Database): Promise<void> {
   const sb = getSupabaseClient();
   const rows = db
-    .prepare(`SELECT target_key, sector_name, job_title, employee_name, category_name, target_value, updated_at FROM item_category_targets`)
+    .prepare(`SELECT target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at FROM item_category_targets`)
     .all() as Array<{
     target_key: string;
     sector_name: string;
     job_title: string;
     employee_name: string;
     category_name: string;
+    period_key: string;
     target_value: number;
     updated_at: string;
   }>;
@@ -1805,7 +1843,16 @@ export async function supabaseSyncItemCategoryTargetsFromDb(db: Database.Databas
   for (let i = 0; i < rows.length; i += 300) {
     const slice = rows.slice(i, i + 300);
     const { error } = await sb.from('item_category_targets').upsert(slice, { onConflict: 'target_key' });
-    if (error) throw formatSupabaseError(error, 'تعذر مزامنة أهداف الفئات مع Supabase');
+    if (error) {
+      const errMsg = String(error.message || '').toLowerCase();
+      if (errMsg.includes('period_key') || String((error as { code?: string }).code || '') === '42703') {
+        const legacySlice = slice.map(({ period_key: _pk, ...rest }) => rest);
+        const { error: legacyErr } = await sb.from('item_category_targets').upsert(legacySlice, { onConflict: 'target_key' });
+        if (legacyErr) throw formatSupabaseError(legacyErr, 'تعذر مزامنة أهداف الفئات مع Supabase');
+      } else {
+        throw formatSupabaseError(error, 'تعذر مزامنة أهداف الفئات مع Supabase');
+      }
+    }
   }
 }
 
@@ -1815,9 +1862,10 @@ export async function supabaseUpsertRepManualTargetsFromDb(
 ): Promise<void> {
   const sb = getSupabaseClient();
   const allRows = db
-    .prepare(`SELECT rep_code, rep_name, sector_name, target_value, updated_at FROM rep_manual_targets`)
+    .prepare(`SELECT rep_code, period_key, rep_name, sector_name, target_value, updated_at FROM rep_manual_targets`)
     .all() as Array<{
     rep_code: string;
+    period_key: string;
     rep_name: string;
     sector_name: string;
     target_value: number;
@@ -1828,8 +1876,18 @@ export async function supabaseUpsertRepManualTargetsFromDb(
   if (rows.length === 0) return;
   for (let i = 0; i < rows.length; i += 300) {
     const slice = rows.slice(i, i + 300);
-    const { error } = await sb.from('rep_manual_targets').upsert(slice, { onConflict: 'rep_code' });
-    if (error) throw formatSupabaseError(error, 'تعذر حفظ الأهداف اليدوية للمناديب في Supabase');
+    const { error } = await sb.from('rep_manual_targets').upsert(slice, { onConflict: 'rep_code,period_key' });
+    if (error) {
+      const errMsg = String(error.message || '').toLowerCase();
+      const errCode = String((error as { code?: string }).code || '');
+      if (errMsg.includes('period_key') || errMsg.includes('on conflict') || errCode === '42703' || errCode === '42P10') {
+        const legacySlice = slice.map(({ period_key: _pk, ...rest }) => rest);
+        const { error: legacyErr } = await sb.from('rep_manual_targets').upsert(legacySlice, { onConflict: 'rep_code' });
+        if (legacyErr) throw formatSupabaseError(legacyErr, 'تعذر حفظ الأهداف اليدوية للمناديب في Supabase');
+      } else {
+        throw formatSupabaseError(error, 'تعذر حفظ الأهداف اليدوية للمناديب في Supabase');
+      }
+    }
   }
 }
 
@@ -1857,6 +1915,19 @@ export async function supabaseSaveCommissionRules(rules: CommissionRulesConfig):
     { onConflict: 'setting_key' }
   );
   if (error) throw formatSupabaseError(error, 'تعذر حفظ قواعد العمولات في Supabase');
+}
+
+export async function supabaseSaveDepartmentManagerRules(rules: DepartmentManagerRule[]): Promise<void> {
+  const sb = getSupabaseClient();
+  const { error } = await sb.from('app_settings').upsert(
+    {
+      setting_key: 'department_manager_rules',
+      setting_value: JSON.stringify(rules),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'setting_key' }
+  );
+  if (error) throw formatSupabaseError(error, 'تعذر حفظ قواعد مديري الإدارات في Supabase');
 }
 
 export async function supabaseCreateCompetition(
@@ -1914,6 +1985,7 @@ export async function supabaseUpdateCompetition(
     group1Label?: string;
     group2Label?: string;
     sectorGroupLabels?: Record<string, { group1Label?: string; group2Label?: string }>;
+    sectorScope?: string;
     items?: Array<{ sector?: string; itemCode: string; itemName: string; equivalentFactor: number; itemGroup?: 0 | 1 | 2 }>;
   }
 ): Promise<void> {
@@ -1928,20 +2000,47 @@ export async function supabaseUpdateCompetition(
   if (error) throw formatSupabaseError(error, 'تعذر تحديث المسابقة في Supabase');
 
   if (patch.items !== undefined) {
-    const { error: delErr } = await sb.from('competition_items').delete().eq('competition_id', compId);
-    if (delErr) throw formatSupabaseError(delErr, 'تعذر تحديث أصناف المسابقة');
-    if (patch.items.length > 0) {
-      const { error: insErr } = await sb.from('competition_items').insert(
-        patch.items.map((it) => ({
-          competition_id: compId,
-          sector: String(it.sector || '').trim(),
-          item_code: it.itemCode,
-          item_name: it.itemName,
-          equivalent_factor: it.equivalentFactor,
-          item_group: it.itemGroup === 1 || it.itemGroup === 2 ? it.itemGroup : 0,
-        }))
-      );
-      if (insErr) throw formatSupabaseError(insErr, 'تعذر حفظ أصناف المسابقة الجديدة');
+    const hasScopedSector = patch.sectorScope !== undefined;
+    const pSector = hasScopedSector ? String(patch.sectorScope || '').trim() : null;
+    const rpcItems = patch.items.map((it) => ({
+      sector: hasScopedSector ? pSector : String(it.sector || '').trim(),
+      item_code: it.itemCode,
+      item_name: it.itemName,
+      equivalent_factor: it.equivalentFactor,
+      item_group: it.itemGroup === 1 || it.itemGroup === 2 ? it.itemGroup : 0,
+    }));
+
+    const { error: rpcErr } = await sb.rpc('replace_competition_items', {
+      p_comp_id: compId,
+      p_sector: pSector,
+      p_items: rpcItems,
+    });
+    if (rpcErr) {
+      const rpcCode = String((rpcErr as { code?: string }).code || '');
+      const rpcMsg = String(rpcErr.message || '').toLowerCase();
+      if (rpcCode === 'PGRST202' || rpcCode === '42883' || rpcMsg.includes('replace_competition_items')) {
+        let delQuery = sb.from('competition_items').delete().eq('competition_id', compId);
+        if (hasScopedSector) {
+          delQuery = delQuery.eq('sector', pSector!);
+        }
+        const { error: delErr } = await delQuery;
+        if (delErr) throw formatSupabaseError(delErr, 'تعذر تحديث أصناف المسابقة');
+        if (rpcItems.length > 0) {
+          const { error: insErr } = await sb.from('competition_items').insert(
+            rpcItems.map((it) => ({
+              competition_id: compId,
+              sector: String(it.sector || '').trim(),
+              item_code: it.item_code,
+              item_name: it.item_name,
+              equivalent_factor: it.equivalent_factor,
+              item_group: it.item_group,
+            }))
+          );
+          if (insErr) throw formatSupabaseError(insErr, 'تعذر حفظ أصناف المسابقة الجديدة');
+        }
+      } else {
+        throw formatSupabaseError(rpcErr, 'تعذر حفظ أصناف المسابقة في Supabase');
+      }
     }
   }
   await syncSupabaseToLocalDb(db);

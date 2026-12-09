@@ -17,6 +17,14 @@ import type {
   ValidationDiagnosticLevel,
   ValidationIssue,
 } from '../src/types/bi.ts';
+import {
+  canonicalCompareCode,
+  normalizeArabic,
+  normalizeCode,
+  stripLeadingZeros,
+} from '../src/utils/normalize.ts';
+
+export { canonicalCompareCode, normalizeArabic, normalizeCode, stripLeadingZeros };
 
 const XLSX = (
   (XLSXModule as unknown as { default?: typeof XLSXModule }).default &&
@@ -43,56 +51,6 @@ export const ORIGINAL_SECTORS = [
   'التوب ريتيل',
   'الجيش',
 ] as const;
-
-export function normalizeArabic(input: string): string {
-  return String(input || '')
-    .replace(/[\u00A0\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ')
-    .trim()
-    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
-    .replace(/[أإآٱ]/g, 'ا')
-    .replace(/[ىی]/g, 'ي')
-    .replace(/ک/g, 'ك')
-    .replace(/ة/g, 'ه')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
-}
-
-export function normalizeCode(raw: string): string {
-  let cleaned = String(raw || '')
-    .replace(/[\u00A0\u200B-\u200F\uFEFF]/g, '')
-    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
-    .trim()
-    .replace(/^'+/, '')
-    .trim();
-  if (!cleaned) return '';
-  if (/^\d{1,3}(?:,\d{3})+(?:\.0+)?$/.test(cleaned)) {
-    return cleaned.replace(/,/g, '').replace(/\.0+$/, '');
-  }
-  if (/^\d+\.0+$/.test(cleaned)) {
-    return cleaned.replace(/\.0+$/, '');
-  }
-  if (/^(?:\d+\.\d+[eE][+-]?\d+|\d+[eE]\+\d+)$/.test(cleaned)) {
-    const num = Number(cleaned);
-    if (Number.isFinite(num) && Number.isInteger(num) && num >= 0 && num <= Number.MAX_SAFE_INTEGER) {
-      return String(num);
-    }
-  }
-  return cleaned;
-}
-
-export function stripLeadingZeros(code: string): string {
-  const norm = normalizeCode(code);
-  if (!norm) return '';
-  if (/^0+$/.test(norm)) return '0';
-  return norm.replace(/^0+/, '');
-}
-
-export function canonicalCompareCode(raw: string): string {
-  const stripped = stripLeadingZeros(raw);
-  if (!stripped) return '';
-  return stripped.replace(/\s+/g, ' ').toUpperCase();
-}
 
 export function canonicalizeSectorName(raw: string): string {
   const trimmed = String(raw || '').replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ').trim();
@@ -535,6 +493,37 @@ function findColumnHeader(headers: string[], aliases: string[]): string | null {
     }
   }
   return null;
+}
+
+const NON_PERIOD_HEADER_KEYWORDS = ['هدف', 'مستهدف', 'target', 'قيمه', 'value', 'مبيعات', 'sales', 'ضريب', 'tax', 'كمي', 'qty', 'quantity'];
+
+function findPeriodColumnHeader(
+  headers: string[],
+  excludedHeaders: Array<string | null | undefined> = []
+): string | null {
+  const excludedSet = new Set(excludedHeaders.filter((h): h is string => Boolean(h)));
+  const candidates = headers.filter((h) => {
+    if (excludedSet.has(h)) return false;
+    const nh = normalizeHeader(h);
+    return !NON_PERIOD_HEADER_KEYWORDS.some((kw) => nh.includes(kw));
+  });
+  return findColumnHeader(candidates, [
+    'الفترة',
+    'الشهر',
+    'الشهر/السنة',
+    'الشهر والسنة',
+    'الشهر - السنة',
+    'تاريخ الفترة',
+    'Period',
+    'Month',
+    'Fiscal Period',
+    'Year-Month',
+    'Year Month',
+    'CalMonth',
+    'Billing Month',
+    'Billing Period',
+    'Posting Period',
+  ]);
 }
 
 function findSheetByName(wb: XLSXModule.WorkBook, targetName: string): { actualName: string; ws: XLSXModule.WorkSheet } | null {
@@ -2507,6 +2496,7 @@ interface StagedImportPayload {
   createdAtMs: number;
   report: ImportValidationReport;
   sectors: Array<{ sectorCode: string; sectorName: string; monthlyTarget: number; isOriginal: number }>;
+  sectorPeriodTargets: Array<{ sectorName: string; periodKey: string; monthlyTarget: number }>;
   chains: Array<{ chainCode: string; chainName: string; departmentName: string; sectorName: string; supervisorName: string }>;
   branches: Array<{
     branchCode: string;
@@ -2717,9 +2707,11 @@ export function validateExcelBuffer(
   }
 
   const sectorTargetsTable = sheetTables.get('اهداف القطاعات');
+  const explicitSectorPeriodTargetMap = new Map<string, { sectorName: string; periodKey: string; monthlyTarget: number }>();
   if (sectorTargetsTable) {
     const colSector = findColumnHeader(sectorTargetsTable.headers, ['القطاع', 'اسم القطاع', 'Sector']);
     const colTarget = findColumnHeader(sectorTargetsTable.headers, ['الهدف', 'المستهدف', 'الهدف الشهري', 'Target', 'Monthly Target']);
+    const colTargetPeriod = findPeriodColumnHeader(sectorTargetsTable.headers, [colSector, colTarget]);
     const missing: string[] = [];
     if (!colSector) missing.push('القطاع');
     if (!colTarget) missing.push('الهدف');
@@ -2744,7 +2736,17 @@ export function validateExcelBuffer(
             message: `قيمة هدف غير رقمية للقطاع "${sName}".`,
           });
         } else {
-          sectorTargetMap.set(sName, tVal);
+          const pKey = colTargetPeriod ? parseSalesPeriodFromCell(row[colTargetPeriod]) : '';
+          if (pKey) {
+            explicitSectorPeriodTargetMap.set(`${sName}::${pKey}`, {
+              sectorName: sName,
+              periodKey: pKey,
+              monthlyTarget: tVal,
+            });
+            sectorTargetMap.set(sName, tVal);
+          } else {
+            sectorTargetMap.set(sName, tVal);
+          }
         }
       }
     }
@@ -2763,18 +2765,7 @@ export function validateExcelBuffer(
 
   // Shared helper to detect optional Period & Effective-Date columns on master sheets
   const findPeriodEffectiveColumns = (headers: string[]) => ({
-    colPeriod: findColumnHeader(headers, [
-      'الفترة',
-      'الشهر',
-      'الشهر/السنة',
-      'الشهر والسنة',
-      'تاريخ الفترة',
-      'Period',
-      'Month',
-      'Year-Month',
-      'CalMonth',
-      'Billing Month',
-    ]),
+    colPeriod: findPeriodColumnHeader(headers),
     colEffectiveFrom: findColumnHeader(headers, [
       'تاريخ السريان',
       'سريان من',
@@ -3892,21 +3883,7 @@ export function validateExcelBuffer(
     const colDate = isZsales
       ? findColumnHeader(table.headers, ['Billing Dt.', 'Billing Dt', 'Billing Date', 'Document Date', 'Date', 'التاريخ', 'تاريخ الفاتورة'])
       : findColumnHeader(table.headers, ['Billing Date', 'Billing Dt.', 'Billing Dt', 'Document Date', 'Date', 'التاريخ', 'تاريخ الفاتورة']);
-    const colPeriod = findColumnHeader(table.headers, [
-      'الفترة',
-      'الشهر',
-      'الشهر/السنة',
-      'الشهر والسنة',
-      'الشهر - السنة',
-      'تاريخ الفترة',
-      'Period',
-      'Month',
-      'Fiscal Period',
-      'Year-Month',
-      'Year Month',
-      'CalMonth',
-      'Billing Month',
-    ]);
+    const colPeriod = findPeriodColumnHeader(table.headers, [colDate]);
     const colDoc = findColumnHeader(table.headers, [
       'Billing Document',
       'Billing Doc.',
@@ -5111,6 +5088,7 @@ export function validateExcelBuffer(
       createdAtMs: Date.now(),
       report,
       sectors: sectorsList,
+      sectorPeriodTargets: Array.from(explicitSectorPeriodTargetMap.values()),
       chains: chainsList,
       branches: branchesList,
       reps: repsList,
@@ -5970,6 +5948,106 @@ export function commitValidatedImport(
     );
     for (const s of mergedSectors) {
       insertSector.run(batchId, s.sectorCode, s.sectorName, s.monthlyTarget, s.isOriginal);
+    }
+
+    // Store per-period sector targets (`sector_period_targets`) isolated by month (`YYYY-MM`)
+    const sectorPeriodTargetMap = new Map<string, { sectorName: string; periodKey: string; monthlyTarget: number }>();
+    if (prevBatch) {
+      const prevSecPeriodRows = db
+        .prepare(`SELECT sector_name, period_key, monthly_target FROM sector_period_targets WHERE batch_id = ?`)
+        .all(prevBatch.id) as Array<{ sector_name: string; period_key: string; monthly_target: number }>;
+      if (prevSecPeriodRows.length > 0) {
+        for (const sp of prevSecPeriodRows) {
+          const sName = canonicalizeSectorName(sp.sector_name);
+          const pKey = String(sp.period_key || '').trim();
+          if (!sName || !pKey || incomingPeriodSet.has(pKey)) continue;
+          sectorPeriodTargetMap.set(`${sName}::${pKey}`, {
+            sectorName: sName,
+            periodKey: pKey,
+            monthlyTarget: Number(sp.monthly_target || 0),
+          });
+        }
+      } else {
+        const prevRealPeriods = Array.from(prevPeriodSet).filter((p) => p && p !== 'UNSPECIFIED' && !incomingPeriodSet.has(p));
+        const prevSecRows = db
+          .prepare(`SELECT sector_name, monthly_target FROM sectors WHERE batch_id = ?`)
+          .all(prevBatch.id) as Array<{ sector_name: string; monthly_target: number }>;
+        for (const pKey of prevRealPeriods) {
+          for (const ps of prevSecRows) {
+            const sName = canonicalizeSectorName(ps.sector_name);
+            if (!sName) continue;
+            sectorPeriodTargetMap.set(`${sName}::${pKey}`, {
+              sectorName: sName,
+              periodKey: pKey,
+              monthlyTarget: Number(ps.monthly_target || 0),
+            });
+          }
+        }
+      }
+    }
+
+    const explicitSecPeriods = new Set<string>();
+    for (const sp of staged.sectorPeriodTargets ?? []) {
+      const sName = canonicalizeSectorName(sp.sectorName);
+      const pKey = String(sp.periodKey || '').trim();
+      if (!sName || !pKey) continue;
+      sectorPeriodTargetMap.set(`${sName}::${pKey}`, {
+        sectorName: sName,
+        periodKey: pKey,
+        monthlyTarget: Number(sp.monthlyTarget || 0),
+      });
+      explicitSecPeriods.add(`${sName}::${pKey}`);
+    }
+
+    if (incomingRealPeriods.length === 1) {
+      const pKey = incomingRealPeriods[0];
+      for (const s of mergedSectors) {
+        if (!explicitSecPeriods.has(`${s.sectorName}::${pKey}`)) {
+          const stagedSec = staged.sectors.find((ss) => canonicalizeSectorName(ss.sectorName) === s.sectorName);
+          const tVal = stagedSec ? stagedSec.monthlyTarget : s.monthlyTarget;
+          sectorPeriodTargetMap.set(`${s.sectorName}::${pKey}`, {
+            sectorName: s.sectorName,
+            periodKey: pKey,
+            monthlyTarget: Number(tVal || 0),
+          });
+        }
+      }
+    } else if (incomingRealPeriods.length > 1) {
+      const stagedPeriodsBySector = new Map<string, Set<string>>();
+      for (const rec of staged.salesRecords) {
+        const sec = rec.resolvedSector ? canonicalizeSectorName(rec.resolvedSector) : '';
+        const pKey = extractMonthKey(rec.billingDate);
+        if (!sec || !pKey || pKey === 'UNSPECIFIED') continue;
+        const set = stagedPeriodsBySector.get(sec) ?? new Set<string>();
+        set.add(pKey);
+        stagedPeriodsBySector.set(sec, set);
+      }
+      const latestIncomingPeriod = [...incomingRealPeriods].sort().pop()!;
+      for (const s of mergedSectors) {
+        const stagedSec = staged.sectors.find((ss) => canonicalizeSectorName(ss.sectorName) === s.sectorName);
+        if (!stagedSec) continue;
+        const activePeriodsForSec = stagedPeriodsBySector.get(s.sectorName);
+        const targetPeriods =
+          activePeriodsForSec && activePeriodsForSec.size > 0
+            ? Array.from(activePeriodsForSec)
+            : [latestIncomingPeriod];
+        for (const pKey of targetPeriods) {
+          if (!explicitSecPeriods.has(`${s.sectorName}::${pKey}`)) {
+            sectorPeriodTargetMap.set(`${s.sectorName}::${pKey}`, {
+              sectorName: s.sectorName,
+              periodKey: pKey,
+              monthlyTarget: Number(stagedSec.monthlyTarget || 0),
+            });
+          }
+        }
+      }
+    }
+
+    const insertSecPeriodTarget = db.prepare(
+      `INSERT INTO sector_period_targets (batch_id, sector_name, period_key, monthly_target) VALUES (?, ?, ?, ?)`
+    );
+    for (const sp of sectorPeriodTargetMap.values()) {
+      insertSecPeriodTarget.run(batchId, sp.sectorName, sp.periodKey, sp.monthlyTarget);
     }
 
     const insertChain = db.prepare(

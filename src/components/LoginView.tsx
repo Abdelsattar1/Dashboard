@@ -1,24 +1,17 @@
 import React, { useState } from 'react';
-import { BarChart3, Check, Cloud, Copy, KeyRound, Lock, ShieldCheck, User } from 'lucide-react';
+import { BarChart3, Check, Cloud, Copy, Lock, ShieldCheck, User } from 'lucide-react';
 import type { LoginResponse, UserProfile } from '../types/bi';
 import { apiRequest, setAuthToken } from '../utils/api';
-import { CLIENT_DEFAULT_ADMIN_SEED, CLIENT_DEFAULT_ADMIN_USERNAME } from '../utils/client-auth';
 import { SUPABASE_SCHEMA_SQL } from '../utils/supabase-sql';
 
 interface LoginViewProps {
   needsSetup: boolean;
-  clientMode?: boolean;
-  defaultAdminAvailable?: boolean;
-  supabaseConfigured?: boolean;
   supabaseSetupError?: string | null;
   onAuthenticated: (user: UserProfile, usedPassword: string) => void;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
   needsSetup,
-  clientMode = false,
-  defaultAdminAvailable = false,
-  supabaseConfigured = false,
   supabaseSetupError = null,
   onAuthenticated,
 }) => {
@@ -59,12 +52,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleFillDefaultAdmin = () => {
-    setUsername(CLIENT_DEFAULT_ADMIN_USERNAME);
-    setPassword(CLIENT_DEFAULT_ADMIN_SEED);
-    setError(null);
   };
 
   return (
@@ -119,43 +106,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedSql ? 'تم نسخ كود SQL!' : 'نسخ كود إنشاء الجداول (SQL)'}</span>
                 </button>
-              </div>
-            )}
-
-            {clientMode && defaultAdminAvailable && (
-              <div className="p-3.5 bg-teal-50/80 border border-teal-200 rounded-lg text-xs text-teal-950 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold flex items-center gap-1.5 text-teal-900">
-                    <KeyRound className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                    بيانات الدخول الافتراضية لمدير النظام
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleFillDefaultAdmin}
-                    className="px-2.5 py-1 bg-teal-700 hover:bg-teal-800 text-white rounded text-[11px] font-semibold transition-colors cursor-pointer shrink-0"
-                  >
-                    تعبئة تلقائية
-                  </button>
-                </div>
-                <div className="grid grid-cols-2 gap-2 bg-white border border-teal-100 rounded p-2 font-num">
-                  <div>
-                    <span className="text-slate-500">اسم المستخدم: </span>
-                    <span className="font-bold text-slate-900" dir="ltr">
-                      {CLIENT_DEFAULT_ADMIN_USERNAME}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-slate-500">كلمة المرور: </span>
-                    <span className="font-bold text-slate-900" dir="ltr">
-                      {CLIENT_DEFAULT_ADMIN_SEED}
-                    </span>
-                  </div>
-                </div>
-                <p className="text-[11px] text-teal-800 leading-relaxed">
-                  {supabaseConfigured
-                    ? 'النظام متصل بقاعدة بيانات Supabase السحابية المشتركة. سيُطلب تعيين كلمة مرور جديدة عند أول دخول.'
-                    : 'يعمل التطبيق داخل المتصفح مع حفظ المستخدمين والأهداف والبيانات تلقائياً. سيُطلب تعيين كلمة مرور جديدة عند أول دخول.'}
-                </p>
               </div>
             )}
           </div>

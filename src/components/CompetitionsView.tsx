@@ -426,16 +426,19 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   // Respect top-level selectedSector filter for KPI cards and exports
   const visibleSelectedDrafts = useMemo(() => {
     const parsed = parseSectorFilter(selectedSector);
-    if (parsed.mode === 'ALL') return selectedItemDrafts;
     if (parsed.mode === 'UNLINKED') return [];
-    const targetSet = new Set(parsed.sectors);
+    const visibleSectors = parsed.mode === 'ALL' ? availableSectors : parsed.sectors;
+    const targetSet = new Set(visibleSectors);
     const explicitSectors = new Set(selectedItemDrafts.map((d) => d.sector).filter(Boolean));
-    const hasUnconfiguredVisibleSector = parsed.sectors.some((sec) => !explicitSectors.has(sec));
+    const hasUnconfiguredVisibleSector =
+      visibleSectors.length === 0
+        ? explicitSectors.size === 0
+        : visibleSectors.some((sec) => !explicitSectors.has(sec));
     return selectedItemDrafts.filter((d) => {
       if (!d.sector) return hasUnconfiguredVisibleSector;
-      return targetSet.has(d.sector);
+      return parsed.mode === 'ALL' ? true : targetSet.has(d.sector);
     });
-  }, [selectedItemDrafts, selectedSector]);
+  }, [selectedItemDrafts, selectedSector, availableSectors]);
 
   const baseCompGroup1Label = useMemo(
     () => resolveGroupLabelText(compGroup1Draft, DEFAULT_GROUP1_LABEL),
@@ -507,6 +510,12 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   }, [extraGroupDefs, group1SectorSlots, group2SectorSlots]);
 
   const { displayGroup1Label, displayGroup2Label } = useMemo(() => {
+    if (!labelsDirty && data?.groupDefinitions) {
+      return {
+        displayGroup1Label: data.groupDefinitions.group1Label || baseCompGroup1Label,
+        displayGroup2Label: data.groupDefinitions.group2Label || baseCompGroup2Label,
+      };
+    }
     const parsed = parseSectorFilter(selectedSector);
     if (parsed.mode === 'MULTI' && parsed.sectors.length === 1) {
       const ov = sectorGroupLabelsDraft[parsed.sectors[0]];
@@ -516,12 +525,6 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           displayGroup2Label: resolveGroupLabelText(ov.group2Label, baseCompGroup2Label),
         };
       }
-    }
-    if (!labelsDirty && data?.groupDefinitions) {
-      return {
-        displayGroup1Label: data.groupDefinitions.group1Label || baseCompGroup1Label,
-        displayGroup2Label: data.groupDefinitions.group2Label || baseCompGroup2Label,
-      };
     }
     return {
       displayGroup1Label: baseCompGroup1Label,

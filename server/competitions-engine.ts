@@ -23,6 +23,10 @@ import {
 } from './excel-engine.ts';
 import { AuthorizationError } from '../src/utils/errors.ts';
 import { parseSectorFilter } from '../src/utils/sector-filter.ts';
+import {
+  getDepartmentManagerRules,
+  resolveDepartmentManagerSectorsWithRules,
+} from '../src/utils/dept-manager-rules.ts';
 
 export const DEFAULT_COMP_GROUP1_LABEL = 'أصناف الصناعى';
 export const DEFAULT_COMP_GROUP2_LABEL = 'الأصناف التجارى';
@@ -150,27 +154,6 @@ function getItemCategoryForSector(
     return item.topRetailCategory;
   }
   return item.chainsCategory || item.armyCategory || item.topRetailCategory;
-}
-
-function resolveDepartmentManagerSectors(employeeName: string, rawSectorName: string): string[] {
-  const noSpaceName = normalizeArabic(employeeName).replace(/\s+/g, '');
-  if (noSpaceName.includes('رافتمحمد')) {
-    return ['التوريد المركزي'];
-  }
-  if (noSpaceName.includes('عبدالستارمصطفي')) {
-    return ['التوريد المباشر', 'الجيش', 'التوب ريتيل'];
-  }
-  const normSec = normalizeArabic(rawSectorName);
-  const matched: string[] = [];
-  if (normSec.includes('مباشر')) matched.push('التوريد المباشر');
-  if (normSec.includes('مركزي')) matched.push('التوريد المركزي');
-  if ((normSec.includes('توب') && normSec.includes('ريتيل')) || (normSec.includes('تجزئ') && normSec.includes('مميز'))) {
-    matched.push('التوب ريتيل');
-  }
-  if (normSec.includes('جيش')) matched.push('الجيش');
-  if (matched.length > 0) return matched;
-  const canon = rawSectorName ? canonicalizeSectorName(rawSectorName) : '';
-  return canon ? [canon] : [...ORIGINAL_SECTORS];
 }
 
 function resolveAuthorizedSectors(user: UserProfile): string[] {
@@ -1887,6 +1870,7 @@ export function getCompetitionAnalytics(
     managedSectors: string[];
   }
   const deptMgrMap = new Map<string, InternalDeptMgr>();
+  const deptRules = getDepartmentManagerRules(db);
 
   const registerDeptMgr = (
     rawName: string,
@@ -1897,7 +1881,7 @@ export function getCompetitionAnalytics(
     const cleanName = rawName.trim() || normalizeCode(rawCode);
     const noSpace = normalizeArabic(cleanName).replace(/\s+/g, '');
     if (!noSpace) return;
-    const rowSectors = resolveDepartmentManagerSectors(cleanName, rawSector);
+    const rowSectors = resolveDepartmentManagerSectorsWithRules(cleanName, rawSector, deptRules).sectors;
     let dm = deptMgrMap.get(noSpace);
     if (!dm) {
       dm = {
@@ -1929,17 +1913,16 @@ export function getCompetitionAnalytics(
       registerDeptMgr(ct.employee_name, ct.employee_code, ct.job_title.trim(), ct.sector_name);
     }
   }
-  // Fallback: if workbook has no `اهداف الفئات` sheet, include standard department managers if their sectors exist
+  // Fallback: if workbook has no `اهداف الفئات` sheet, include configured department manager rules whose sectors exist
   if (deptMgrMap.size === 0) {
     const sectorsPresent = new Set<string>([
       ...allAuthReps.map((r) => r.sectorName),
       ...Array.from(sectorSplitMap.keys()),
     ]);
-    if (sectorsPresent.has('التوريد المركزي')) {
-      registerDeptMgr('رافت محمد', '', 'مدير إدارة', 'التوريد المركزي');
-    }
-    if (['التوريد المباشر', 'الجيش', 'التوب ريتيل'].some((s) => sectorsPresent.has(s))) {
-      registerDeptMgr('عبدالستار مصطفى', '', 'مدير إدارة', 'التوريد المباشر + الجيش + التوب ريتيل');
+    for (const rule of deptRules) {
+      if (rule.sectors.some((s) => sectorsPresent.has(s))) {
+        registerDeptMgr(rule.defaultDisplayName, '', 'مدير إدارة', rule.sectorLabel);
+      }
     }
   }
 
@@ -2676,10 +2659,14 @@ export function getCompetitionAnalytics(
 
   const visibleFallbackToLegacy = visibleSectors.some((sec) => !sectorsWithExplicitItems.has(sec));
   const filteredSelectedItems =
-    sectorFilter.mode === 'ALL'
-      ? selectedComp.items
-      : sectorFilter.mode === 'UNLINKED'
-        ? []
+    sectorFilter.mode === 'UNLINKED'
+      ? []
+      : sectorFilter.mode === 'ALL'
+        ? selectedComp.items.filter((ci) => {
+            const sec = normalizeCompetitionItemSector(ci.sector);
+            if (!sec) return visibleFallbackToLegacy;
+            return true;
+          })
         : selectedComp.items.filter((ci) => {
             const sec = normalizeCompetitionItemSector(ci.sector);
             if (!sec) return visibleFallbackToLegacy;

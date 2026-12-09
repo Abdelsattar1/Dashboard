@@ -57,7 +57,7 @@ import type {
   UserRole,
 } from '../types/bi.ts';
 import {
-  ensureDefaultAdminSeeded,
+  hasAnyAdminAccountClient,
   hashPasswordClient,
   issueClientSessionToken,
   mapClientUserRow,
@@ -66,14 +66,18 @@ import {
   type ClientDbUserRow,
 } from './client-auth.ts';
 import { exportClientDbBytes, getClientDb, persistClientDb } from './client-db.ts';
+import {
+  getDepartmentManagerRules,
+  saveDepartmentManagerRules,
+} from './dept-manager-rules.ts';
 import { AuthorizationError } from './errors.ts';
 import {
   isSupabaseConfigured,
+  supabaseCheckNeedsSetup,
   supabaseCreateCompetition,
   supabaseCreateUser,
   supabaseDeleteCompetition,
   supabaseDeleteUser,
-  supabaseEnsureDefaultAdmin,
   supabaseFindUserByUsername,
   supabaseInsertRuntimeError,
   supabaseListImportBatches,
@@ -81,6 +85,7 @@ import {
   supabasePushCommittedBatch,
   supabaseRollbackToBatch,
   supabaseSaveCommissionRules,
+  supabaseSaveDepartmentManagerRules,
   supabaseSaveRepTargetMode,
   supabaseSyncCompetitionTargetsFromDb,
   supabaseSyncItemCategoryTargetsFromDb,
@@ -161,13 +166,14 @@ function requireTargetEditorUser(user: UserProfile | null): UserProfile {
   return u;
 }
 
+const CLOUD_SYNC_THROTTLE_MS = 15_000;
 let lastCloudSyncAt = 0;
 let cloudSyncInFlight: Promise<void> | null = null;
 
 async function ensureCloudSynced(db: Database.Database, opts?: { force?: boolean; forceBatch?: boolean }): Promise<void> {
   if (!isSupabaseConfigured()) return;
   const now = Date.now();
-  if (!opts?.force && !opts?.forceBatch && now - lastCloudSyncAt < 4000) {
+  if (!opts?.force && !opts?.forceBatch && now - lastCloudSyncAt < CLOUD_SYNC_THROTTLE_MS) {
     return;
   }
   if (cloudSyncInFlight) {
@@ -206,12 +212,11 @@ export async function handleClientApiRequest<T>(
   if (pathname === '/api/auth/status' && method === 'GET') {
     if (useSupabase) {
       try {
-        const sbSeed = await supabaseEnsureDefaultAdmin();
+        const sbStatus = await supabaseCheckNeedsSetup();
         return {
-          needsSetup: false,
+          needsSetup: sbStatus.needsSetup,
           hasEnvPasscode: false,
           clientMode: true,
-          defaultAdminAvailable: sbSeed.defaultAdminPendingChange,
           supabaseConfigured: true,
         } as T;
       } catch (err) {
@@ -219,28 +224,90 @@ export async function handleClientApiRequest<T>(
           needsSetup: false,
           hasEnvPasscode: false,
           clientMode: true,
-          defaultAdminAvailable: false,
           supabaseConfigured: true,
           supabaseSetupError: err instanceof Error ? err.message : 'تعذر الاتصال بـ Supabase',
         } as T;
       }
     }
 
-    const seedInfo = await ensureDefaultAdminSeeded(db);
-    if (seedInfo.seededNow) {
-      await persistClientDb();
-    }
     return {
-      needsSetup: false,
+      needsSetup: !hasAnyAdminAccountClient(db),
       hasEnvPasscode: false,
       clientMode: true,
-      defaultAdminAvailable: seedInfo.defaultAdminPendingChange,
       supabaseConfigured: false,
     } as T;
   }
 
   if (pathname === '/api/auth/setup-admin' && method === 'POST') {
-    throw new ClientHttpError(403, 'حساب مدير النظام الافتراضي جاهز مسبقاً. يرجى تسجيل الدخول.');
+    const { username, fullName, email, password } = parseJsonBody<{
+      username?: string;
+      fullName?: string;
+      email?: string;
+      password?: string;
+    }>(options.body);
+
+    const cleanUsername = String(username || '').trim().toLowerCase();
+    const cleanName = String(fullName || '').trim();
+    const cleanPass = String(password || '');
+
+    if (!cleanUsername || cleanUsername.length < 3) {
+      throw new ClientHttpError(400, 'يجب أن يكون اسم المستخدم 3 أحرف على الأقل');
+    }
+    if (!cleanName) {
+      throw new ClientHttpError(400, 'يرجى إدخال الاسم الكامل');
+    }
+    if (cleanPass.length < 8) {
+      throw new ClientHttpError(400, 'يجب أن تكون كلمة المرور 8 أحرف على الأقل');
+    }
+
+    const pwHash = await hashPasswordClient(cleanPass);
+
+    if (useSupabase) {
+      const sbStatus = await supabaseCheckNeedsSetup();
+      if (!sbStatus.needsSetup) {
+        throw new ClientHttpError(403, 'تم إعداد حساب مدير النظام مسبقًا. يرجى تسجيل الدخول.');
+      }
+      const created = await supabaseCreateUser({
+        username: cleanUsername,
+        fullName: cleanName,
+        email: email ? String(email).trim() : null,
+        role: 'admin',
+        allowedSectors: [...ORIGINAL_SECTORS],
+        passwordHash: pwHash,
+        mustChangePassword: false,
+      });
+      await ensureCloudSynced(db, { force: true });
+      await persistClientDb();
+      const token = issueClientSessionToken(created.id);
+      return { token, user: created } as T;
+    }
+
+    if (hasAnyAdminAccountClient(db)) {
+      throw new ClientHttpError(403, 'تم إعداد حساب مدير النظام مسبقًا. يرجى تسجيل الدخول.');
+    }
+
+    const now = new Date().toISOString();
+    const resInsert = db
+      .prepare(
+        `INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
+         VALUES (?, ?, ?, 'admin', ?, ?, 0, 1, ?)`
+      )
+      .run(
+        cleanUsername,
+        cleanName,
+        email ? String(email).trim() : null,
+        JSON.stringify([...ORIGINAL_SECTORS]),
+        pwHash,
+        now
+      );
+
+    await persistClientDb();
+    const createdRow = db
+      .prepare('SELECT * FROM users WHERE id = ?')
+      .get(Number(resInsert.lastInsertRowid)) as ClientDbUserRow;
+    const profile = mapClientUserRow(createdRow);
+    const token = issueClientSessionToken(profile.id);
+    return { token, user: profile } as T;
   }
 
   if (pathname === '/api/auth/login' && method === 'POST') {
@@ -254,7 +321,6 @@ export async function handleClientApiRequest<T>(
 
     if (useSupabase) {
       try {
-        await supabaseEnsureDefaultAdmin();
         const remoteRow = await supabaseFindUserByUsername(cleanUsername);
         if (!remoteRow || !remoteRow.is_active) {
           throw new ClientHttpError(401, 'بيانات الدخول غير صحيحة أو الحساب غير مفعل');
@@ -284,13 +350,8 @@ export async function handleClientApiRequest<T>(
         return { token, user: profile } as T;
       } catch (err) {
         if (err instanceof ClientHttpError) throw err;
-        throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر تسجيل الدخول عبر Supabase');
+        throw new ClientHttpError(500, err instanceof Error ? err.message : 'تعذر تسجيل الدخول عبر Supabase');
       }
-    }
-
-    const seedInfo = await ensureDefaultAdminSeeded(db);
-    if (seedInfo.seededNow) {
-      await persistClientDb();
     }
 
     const row = db
@@ -311,12 +372,7 @@ export async function handleClientApiRequest<T>(
     return { token, user: profile } as T;
   }
 
-  if (!useSupabase) {
-    const seedInfo = await ensureDefaultAdminSeeded(db);
-    if (seedInfo.seededNow) {
-      await persistClientDb();
-    }
-  } else if (method === 'GET' && !pathname.startsWith('/api/admin/supabase-status')) {
+  if (useSupabase && method === 'GET' && !pathname.startsWith('/api/admin/supabase-status')) {
     await ensureCloudSynced(db);
   }
 
@@ -436,12 +492,17 @@ export async function handleClientApiRequest<T>(
 
   if (pathname === '/api/analytics/reps/manual-targets' && method === 'PUT') {
     const u = requireTargetEditorUser(currentUser);
-    const { targets } = parseJsonBody<{ targets?: RepManualTargetInput[] }>(options.body);
+    const { targets, startDate, endDate, periodKey } = parseJsonBody<{
+      targets?: RepManualTargetInput[];
+      startDate?: string;
+      endDate?: string;
+      periodKey?: string;
+    }>(options.body);
     if (!Array.isArray(targets)) {
       throw new ClientHttpError(400, 'صيغة أهداف المناديب غير صالحة');
     }
     try {
-      const savedCodes = saveRepManualTargets(db, targets, u);
+      const savedCodes = saveRepManualTargets(db, targets, u, { startDate, endDate, periodKey });
       if (useSupabase) {
         await supabaseUpsertRepManualTargetsFromDb(db, savedCodes);
         lastCloudSyncAt = Date.now();
@@ -470,12 +531,17 @@ export async function handleClientApiRequest<T>(
 
   if (pathname === '/api/analytics/item-category-targets' && method === 'PUT') {
     const u = requireTargetEditorUser(currentUser);
-    const { targets } = parseJsonBody<{ targets?: ItemCategoryTargetInput[] }>(options.body);
+    const { targets, startDate, endDate, periodKey } = parseJsonBody<{
+      targets?: ItemCategoryTargetInput[];
+      startDate?: string;
+      endDate?: string;
+      periodKey?: string;
+    }>(options.body);
     if (!Array.isArray(targets)) {
       throw new ClientHttpError(400, 'صيغة أهداف الفئات غير صالحة');
     }
     try {
-      saveItemCategoryTargets(db, targets, u);
+      saveItemCategoryTargets(db, targets, u, { startDate, endDate, periodKey });
       if (useSupabase) {
         await supabaseSyncItemCategoryTargetsFromDb(db);
         lastCloudSyncAt = Date.now();
@@ -563,10 +629,36 @@ export async function handleClientApiRequest<T>(
       await persistClientDb();
       return { success: true, rules: saved } as T;
     } catch (err) {
+      if (err instanceof ClientHttpError) throw err;
       if (err instanceof AuthorizationError) {
         throw new ClientHttpError(403, err.message);
       }
       throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ قواعد العمولات');
+    }
+  }
+
+  if (pathname === '/api/analytics/department-manager-rules' && method === 'GET') {
+    requireUser(currentUser);
+    return { rules: getDepartmentManagerRules(db) } as T;
+  }
+
+  if (pathname === '/api/analytics/department-manager-rules' && method === 'PUT') {
+    const u = requireTargetEditorUser(currentUser);
+    const body = parseJsonBody<{ rules?: unknown }>(options.body);
+    try {
+      const saved = saveDepartmentManagerRules(db, body?.rules ?? body, u);
+      if (useSupabase) {
+        await supabaseSaveDepartmentManagerRules(saved);
+        lastCloudSyncAt = Date.now();
+      }
+      await persistClientDb();
+      return { success: true, rules: saved } as T;
+    } catch (err) {
+      if (err instanceof ClientHttpError) throw err;
+      if (err instanceof AuthorizationError) {
+        throw new ClientHttpError(403, err.message);
+      }
+      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ قواعد مديري الإدارات');
     }
   }
 
@@ -629,6 +721,8 @@ export async function handleClientApiRequest<T>(
       await persistClientDb();
       return { competition: created } as T;
     } catch (err) {
+      if (err instanceof ClientHttpError) throw err;
+      if (err instanceof AuthorizationError) throw new ClientHttpError(403, err.message);
       throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر إنشاء المسابقة');
     }
   }
@@ -657,19 +751,29 @@ export async function handleClientApiRequest<T>(
         sectorGroupLabels,
       });
       if (useSupabase) {
+        const cleanScope = sectorScope !== undefined ? String(sectorScope || '').trim() : undefined;
+        const remoteItems =
+          items !== undefined
+            ? cleanScope !== undefined
+              ? updated.items.filter((it) => String(it.sector || '').trim() === cleanScope)
+              : updated.items
+            : undefined;
         await supabaseUpdateCompetition(db, compId, {
           name: updated.name,
           isActive: updated.isActive,
           group1Label: toStoredCompetitionGroupLabel(updated.group1Label, DEFAULT_COMP_GROUP1_LABEL),
           group2Label: toStoredCompetitionGroupLabel(updated.group2Label, DEFAULT_COMP_GROUP2_LABEL),
           sectorGroupLabels: updated.sectorGroupLabels ?? {},
-          items: updated.items,
+          sectorScope: cleanScope,
+          items: remoteItems,
         });
         lastCloudSyncAt = Date.now();
       }
       await persistClientDb();
       return { competition: updated } as T;
     } catch (err) {
+      if (err instanceof ClientHttpError) throw err;
+      if (err instanceof AuthorizationError) throw new ClientHttpError(403, err.message);
       throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر تحديث المسابقة');
     }
   }
@@ -686,6 +790,8 @@ export async function handleClientApiRequest<T>(
       await persistClientDb();
       return { success: true } as T;
     } catch (err) {
+      if (err instanceof ClientHttpError) throw err;
+      if (err instanceof AuthorizationError) throw new ClientHttpError(403, err.message);
       throw new ClientHttpError(404, err instanceof Error ? err.message : 'تعذر حذف المسابقة');
     }
   }
@@ -1151,7 +1257,6 @@ export async function handleClientDownload(
   authToken: string | null
 ): Promise<{ blob: Blob; filename: string }> {
   const db = await getClientDb();
-  await ensureDefaultAdminSeeded(db);
   const currentUser = resolveClientSessionUser(db, authToken);
   requireAdminUser(currentUser);
 

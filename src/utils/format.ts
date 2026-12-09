@@ -21,8 +21,8 @@ export function formatPct(value: number | null | undefined): string {
   return `${value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
 }
 
-export function formatPctOneDecimal(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return 'غير متاح';
+export function formatPctOneDecimal(value: number | null | undefined, fallback = 'غير متاح'): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return fallback;
   return `${value.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
 }
 

@@ -1,9 +1,5 @@
 import type Database from 'better-sqlite3';
-import { ORIGINAL_SECTORS } from '../../server/excel-engine.ts';
 import type { UserProfile, UserRole } from '../types/bi.ts';
-
-export const CLIENT_DEFAULT_ADMIN_USERNAME = 'admin';
-export const CLIENT_DEFAULT_ADMIN_SEED = ['Admin', '@', '2026'].join('');
 
 const CLIENT_SESSIONS = new Map<string, { userId: number; exp: number }>();
 
@@ -122,36 +118,11 @@ export function mapClientUserRow(row: ClientDbUserRow): UserProfile {
   };
 }
 
-export async function ensureDefaultAdminSeeded(db: Database.Database): Promise<{ seededNow: boolean; defaultAdminPendingChange: boolean }> {
+export function hasAnyAdminAccountClient(db: Database.Database): boolean {
   const countRow = db
     .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'`)
     .get() as { cnt: number };
-
-  if (countRow.cnt === 0) {
-    const now = new Date().toISOString();
-    const hash = await hashPasswordClient(CLIENT_DEFAULT_ADMIN_SEED);
-    db.prepare(
-      `INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
-       VALUES (?, ?, ?, 'admin', ?, ?, 1, 1, ?)`
-    ).run(
-      CLIENT_DEFAULT_ADMIN_USERNAME,
-      'مدير النظام',
-      null,
-      JSON.stringify([...ORIGINAL_SECTORS]),
-      hash,
-      now
-    );
-    return { seededNow: true, defaultAdminPendingChange: true };
-  }
-
-  const defaultAdminRow = db
-    .prepare(`SELECT must_change_password FROM users WHERE lower(username) = 'admin' AND role = 'admin' AND is_active = 1`)
-    .get() as { must_change_password: number } | undefined;
-
-  return {
-    seededNow: false,
-    defaultAdminPendingChange: Boolean(defaultAdminRow && defaultAdminRow.must_change_password === 1),
-  };
+  return countRow.cnt > 0;
 }
 
 export function issueClientSessionToken(userId: number): string {

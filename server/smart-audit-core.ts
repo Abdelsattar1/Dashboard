@@ -668,7 +668,7 @@ export function runSmartAudit(
 
   // 2f. Item category targets key canonicalization check
   const itemCatTargets = db
-    .prepare(`SELECT id, target_key, sector_name, job_title, employee_name, category_name FROM item_category_targets`)
+    .prepare(`SELECT id, target_key, sector_name, job_title, employee_name, category_name, COALESCE(period_key, '') AS period_key FROM item_category_targets`)
     .all() as Array<{
     id: number;
     target_key: string;
@@ -676,10 +676,11 @@ export function runSmartAudit(
     job_title: string;
     employee_name: string;
     category_name: string;
+    period_key: string;
   }>;
   const nonCanonKeys: string[] = [];
   for (const row of itemCatTargets) {
-    const expectedKey = buildItemCategoryTargetKey(row.sector_name, row.job_title, row.employee_name, row.category_name);
+    const expectedKey = buildItemCategoryTargetKey(row.sector_name, row.job_title, row.employee_name, row.category_name, row.period_key);
     if (expectedKey !== row.target_key) {
       nonCanonKeys.push(`${row.sector_name} / ${row.employee_name} / ${row.category_name}`);
     }
@@ -1309,7 +1310,8 @@ export function executeAutoFix(
       }
 
       for (const ct of catTargetsSnap) {
-        const expected = buildItemCategoryTargetKey(ct.sector_name, ct.job_title, ct.employee_name, ct.category_name);
+        const ctPeriod = String((ct as { period_key?: string }).period_key || '').trim();
+        const expected = buildItemCategoryTargetKey(ct.sector_name, ct.job_title, ct.employee_name, ct.category_name, ctPeriod);
         if (expected !== ct.target_key) {
           const conflict = db.prepare(`SELECT id FROM item_category_targets WHERE target_key = ?`).get(expected) as
             | { id: number }

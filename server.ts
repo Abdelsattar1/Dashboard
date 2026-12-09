@@ -39,6 +39,7 @@ import {
   type CompetitionTargetInput,
 } from './server/competitions-engine.ts';
 import {
+  assertProductionSessionSecret,
   AuthorizationError,
   createAuthMiddleware,
   hashPassword,
@@ -50,6 +51,10 @@ import {
   type AuthenticatedRequest,
   type DbUserRow,
 } from './server/auth.ts';
+import {
+  getDepartmentManagerRules,
+  saveDepartmentManagerRules,
+} from './src/utils/dept-manager-rules.ts';
 import { initDatabase } from './server/db.ts';
 import {
   canonicalizeSectorName,
@@ -92,6 +97,7 @@ function resolveServerPort(): number {
 const PORT = resolveServerPort();
 
 async function startServer() {
+  assertProductionSessionSecret();
   const db = initDatabase();
   const app = express();
   const httpServer = http.createServer(app);
@@ -311,13 +317,18 @@ async function startServer() {
   });
 
   app.put('/api/analytics/reps/manual-targets', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
-    const { targets } = req.body as { targets?: RepManualTargetInput[] };
+    const { targets, startDate, endDate, periodKey } = req.body as {
+      targets?: RepManualTargetInput[];
+      startDate?: string;
+      endDate?: string;
+      periodKey?: string;
+    };
     if (!Array.isArray(targets)) {
       res.status(400).json({ error: 'صيغة أهداف المناديب غير صالحة' });
       return;
     }
     try {
-      saveRepManualTargets(db, targets, req.user!);
+      saveRepManualTargets(db, targets, req.user!, { startDate, endDate, periodKey });
       res.json({ success: true });
     } catch (err) {
       if (err instanceof AuthorizationError) {
@@ -347,13 +358,18 @@ async function startServer() {
   });
 
   app.put('/api/analytics/item-category-targets', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
-    const { targets } = req.body as { targets?: ItemCategoryTargetInput[] };
+    const { targets, startDate, endDate, periodKey } = req.body as {
+      targets?: ItemCategoryTargetInput[];
+      startDate?: string;
+      endDate?: string;
+      periodKey?: string;
+    };
     if (!Array.isArray(targets)) {
       res.status(400).json({ error: 'صيغة أهداف الفئات غير صالحة' });
       return;
     }
     try {
-      saveItemCategoryTargets(db, targets, req.user!);
+      saveItemCategoryTargets(db, targets, req.user!, { startDate, endDate, periodKey });
       res.json({ success: true });
     } catch (err) {
       if (err instanceof AuthorizationError) {
@@ -361,6 +377,24 @@ async function startServer() {
         return;
       }
       res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ أهداف الفئات' });
+    }
+  });
+
+  app.get('/api/analytics/department-manager-rules', requireAuth, (_req, res) => {
+    res.json({ rules: getDepartmentManagerRules(db) });
+  });
+
+  app.put('/api/analytics/department-manager-rules', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body as { rules?: unknown };
+      const saved = saveDepartmentManagerRules(db, body?.rules ?? body, req.user!);
+      res.json({ success: true, rules: saved });
+    } catch (err) {
+      if (err instanceof AuthorizationError) {
+        res.status(403).json({ error: err.message });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ قواعد مديري الإدارات' });
     }
   });
 
@@ -1046,8 +1080,20 @@ async function startServer() {
 
   // Error handler for multer & API routes
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const msg = err instanceof Error ? err.message : 'حدث خطأ غير متوقع في الخادم';
-    res.status(400).json({ error: msg });
+    if (res.headersSent) return;
+    const errObj = err as { status?: number; statusCode?: number; name?: string; message?: string };
+    const isClientErr =
+      errObj?.name === 'MulterError' ||
+      errObj?.name === 'SyntaxError' ||
+      (typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status < 500) ||
+      (typeof errObj?.statusCode === 'number' && errObj.statusCode >= 400 && errObj.statusCode < 500);
+    const status = isClientErr ? Number(errObj?.status || errObj?.statusCode || 400) : 500;
+    const msg = isClientErr && errObj?.message
+      ? errObj.message
+      : status >= 500
+        ? 'حدث خطأ داخلي في الخادم'
+        : 'طلب غير صالح';
+    res.status(status).json({ error: msg });
   });
 
   // ==================== VITE / STATIC SERVING ====================

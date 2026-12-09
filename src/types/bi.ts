@@ -17,7 +17,6 @@ export interface AuthStatusResponse {
   needsSetup: boolean;
   hasEnvPasscode: boolean;
   clientMode?: boolean;
-  defaultAdminAvailable?: boolean;
   supabaseConfigured?: boolean;
   supabaseSetupError?: string;
 }

@@ -183,3 +183,102 @@ export function evaluateCommissionForParticipant(
     commissionAmount,
   };
 }
+
+export interface CommissionSummaryKpis {
+  totalTarget: number;
+  totalSales: number;
+  totalTax: number;
+  totalCommission: number;
+  overallAchievementPct: number | null;
+  commissionToSalesPct: number | null;
+  eligibleCount: number;
+  ineligibleCount: number;
+  withTargetCount: number;
+  isDeduplicated: boolean;
+}
+
+export function computeCommissionSummaryKpis(
+  participants: readonly CommissionParticipantRow[],
+  roleFilter: 'ALL' | CommissionRoleKind = 'ALL'
+): CommissionSummaryKpis {
+  const distinctRoles = new Set<CommissionRoleKind>();
+  for (const p of participants) {
+    distinctRoles.add(p.roleKind);
+  }
+  const isDeduplicated = roleFilter === 'ALL' && distinctRoles.size > 1;
+
+  let totalTarget = 0;
+  let totalSales = 0;
+  let totalTax = 0;
+  let totalCommission = 0;
+  let eligibleCount = 0;
+  let ineligibleCount = 0;
+  let withTargetCount = 0;
+
+  if (!isDeduplicated) {
+    for (const p of participants) {
+      totalTarget += p.target;
+      totalSales += p.sales;
+      totalTax += p.tax;
+      totalCommission += p.commissionAmount;
+      if (p.target > 0) withTargetCount += 1;
+      if (p.eligible) eligibleCount += 1;
+      else ineligibleCount += 1;
+    }
+  } else {
+    const coveredBySup = new Set<string>();
+    const coveredByRep = new Set<string>();
+    for (const p of participants) {
+      const sec = (p.sectorName || '').trim();
+      if (p.roleKind === 'supervisor' && sec) {
+        coveredBySup.add(sec);
+      } else if (p.roleKind === 'sales_rep' && sec) {
+        coveredByRep.add(sec);
+      }
+    }
+
+    for (const p of participants) {
+      totalCommission += p.commissionAmount;
+      if (p.target > 0) withTargetCount += 1;
+      if (p.eligible) eligibleCount += 1;
+      else ineligibleCount += 1;
+
+      const sec = (p.sectorName || '').trim();
+      let includeVolume = false;
+      if (p.roleKind === 'supervisor') {
+        includeVolume = true;
+      } else if (p.roleKind === 'sales_rep') {
+        includeVolume = !sec || !coveredBySup.has(sec);
+      } else {
+        const coveredSectors = p.managedSectors.length > 0 ? p.managedSectors : sec ? [sec] : [];
+        includeVolume =
+          coveredSectors.length === 0 ||
+          coveredSectors.every((s) => !coveredBySup.has(s) && !coveredByRep.has(s));
+      }
+
+      if (includeVolume) {
+        totalTarget += p.target;
+        totalSales += p.sales;
+        totalTax += p.tax;
+      }
+    }
+  }
+
+  const denom = totalTarget - totalTax;
+  const overallAchievementPct = denom > 0 ? Number(((totalSales / denom) * 100).toFixed(2)) : null;
+  const commissionToSalesPct = totalSales > 0 ? Number(((totalCommission / totalSales) * 100).toFixed(2)) : null;
+
+  return {
+    totalTarget: Number(totalTarget.toFixed(2)),
+    totalSales: Number(totalSales.toFixed(2)),
+    totalTax: Number(totalTax.toFixed(2)),
+    totalCommission: Number(totalCommission.toFixed(2)),
+    overallAchievementPct,
+    commissionToSalesPct,
+    eligibleCount,
+    ineligibleCount,
+    withTargetCount,
+    isDeduplicated,
+  };
+}
+
