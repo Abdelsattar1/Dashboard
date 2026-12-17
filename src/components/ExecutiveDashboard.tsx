@@ -224,11 +224,11 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   if (loading && !data) {
     return (
       <div className="space-y-5">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5 xl:gap-3 2xl:gap-3.5 items-stretch">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="h-28 bg-white border border-slate-200 rounded-lg p-4 animate-pulse">
-              <div className="h-3 w-28 bg-slate-200 rounded mb-4 mx-auto" />
-              <div className="h-6 w-24 bg-slate-200 rounded mx-auto" />
+            <div key={i} className="h-28 bg-white border border-slate-200 rounded-lg p-3.5 animate-pulse">
+              <div className="h-3 w-24 bg-slate-200 rounded mb-4 mx-auto" />
+              <div className="h-6 w-20 bg-slate-200 rounded mx-auto" />
             </div>
           ))}
         </div>
@@ -558,64 +558,64 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
         </div>
       )}
 
-      {/* Top Row: 6 Equal-Height KPI Cards (Right to Left in RTL) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3.5 items-stretch">
+      {/* Top Row: 6 Equal-Height KPI Cards in a Single Row on Large/Wide Screens (Right to Left in RTL) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5 xl:gap-3 2xl:gap-3.5 items-stretch">
         {/* Card 1: Total Private Markets / Filtered Sector Sales (Both Gross & Net) */}
-        <div className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]">
-          <span className="text-xs font-semibold text-slate-500">{primarySalesLabel}</span>
+        <div className="bg-white border border-slate-200 rounded-lg px-3 py-3 2xl:px-3.5 2xl:py-3.5 flex flex-col justify-between text-center min-h-[124px] min-w-0">
+          <span className="text-[11px] 2xl:text-xs font-semibold text-slate-500 leading-snug">{primarySalesLabel}</span>
           <div className="my-auto pt-1.5 space-y-1.5">
             <div title={formatEGP(primarySalesValue)}>
-              <div className="text-[11px] font-medium text-slate-500">إجمالي قيمة المبيعات</div>
-              <div className="text-xl font-bold text-slate-900 flex items-baseline justify-center gap-1">
+              <div className="text-[10px] 2xl:text-[11px] font-medium text-slate-500">إجمالي قيمة المبيعات</div>
+              <div className="text-lg 2xl:text-xl font-bold text-slate-900 flex items-baseline justify-center gap-1 whitespace-nowrap">
                 <span dir="ltr" className="font-num tabular-nums">
                   {salesCard.numText}
                 </span>
-                <span className="text-sm font-bold text-slate-800">{salesCard.unit}</span>
+                <span className="text-xs 2xl:text-sm font-bold text-slate-800">{salesCard.unit}</span>
               </div>
             </div>
             <div className="pt-1.5 border-t border-slate-100" title={formatEGP(primaryNetSalesValue)}>
-              <div className="text-[11px] font-medium text-teal-700">صافي قيمة المبيعات</div>
-              <div className="text-base font-bold text-teal-800 flex items-baseline justify-center gap-1">
+              <div className="text-[10px] 2xl:text-[11px] font-medium text-teal-700">صافي قيمة المبيعات</div>
+              <div className="text-sm 2xl:text-base font-bold text-teal-800 flex items-baseline justify-center gap-1 whitespace-nowrap">
                 <span dir="ltr" className="font-num tabular-nums">
                   {netSalesCard.numText}
                 </span>
-                <span className="text-xs font-bold text-teal-700">{netSalesCard.unit}</span>
+                <span className="text-[11px] 2xl:text-xs font-bold text-teal-700">{netSalesCard.unit}</span>
               </div>
             </div>
           </div>
         </div>
 
         {/* Card 2: Monthly Sales Mean & Median (Both Gross & Net, matching Card 1 split layout) */}
-        <div className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]">
+        <div className="bg-white border border-slate-200 rounded-lg px-2.5 py-3 2xl:px-3.5 2xl:py-3.5 flex flex-col justify-between text-center min-h-[124px] min-w-0">
           <div>
-            <span className="text-xs font-semibold text-slate-500 block">متوسط ووسيط المبيعات</span>
+            <span className="text-[11px] 2xl:text-xs font-semibold text-slate-500 block leading-snug">متوسط ووسيط المبيعات</span>
             <span className="text-[10px] font-medium text-slate-400 font-num">
               على مستوى الشهر{statsMonthCount > 0 ? ` (${formatNum(statsMonthCount)} شهر)` : ''}
             </span>
           </div>
           <div className="my-auto pt-1.5 space-y-1.5">
             <div>
-              <div className="text-[11px] font-medium text-slate-500 mb-1">إجمالي قيمة المبيعات</div>
-              <div className="grid grid-cols-2 gap-2">
-                <div title={salesStats.grossMean !== null ? formatEGP(salesStats.grossMean) : undefined}>
-                  <div className="text-[10px] font-medium text-slate-500">المتوسط (Mean)</div>
-                  <div className="text-base font-bold text-slate-900 flex items-baseline justify-center gap-0.5">
+              <div className="text-[10px] 2xl:text-[11px] font-medium text-slate-500 mb-0.5">إجمالي قيمة المبيعات</div>
+              <div className="grid grid-cols-2 gap-1 2xl:gap-2">
+                <div className="min-w-0" title={salesStats.grossMean !== null ? formatEGP(salesStats.grossMean) : undefined}>
+                  <div className="text-[9.5px] 2xl:text-[10px] font-medium text-slate-500 leading-tight">المتوسط (Mean)</div>
+                  <div className="text-[13px] 2xl:text-base font-bold text-slate-900 flex items-baseline justify-center gap-0.5 whitespace-nowrap">
                     <span dir="ltr" className="font-num tabular-nums">
                       {grossMeanCard.numText}
                     </span>
                     {grossMeanCard.unit && (
-                      <span className="text-xs font-bold text-slate-800">{grossMeanCard.unit}</span>
+                      <span className="text-[10px] 2xl:text-xs font-bold text-slate-800">{grossMeanCard.unit}</span>
                     )}
                   </div>
                 </div>
-                <div title={salesStats.grossMedian !== null ? formatEGP(salesStats.grossMedian) : undefined}>
-                  <div className="text-[10px] font-medium text-slate-500">الوسيط (Median)</div>
-                  <div className="text-base font-bold text-slate-900 flex items-baseline justify-center gap-0.5">
+                <div className="min-w-0" title={salesStats.grossMedian !== null ? formatEGP(salesStats.grossMedian) : undefined}>
+                  <div className="text-[9.5px] 2xl:text-[10px] font-medium text-slate-500 leading-tight">الوسيط (Median)</div>
+                  <div className="text-[13px] 2xl:text-base font-bold text-slate-900 flex items-baseline justify-center gap-0.5 whitespace-nowrap">
                     <span dir="ltr" className="font-num tabular-nums">
                       {grossMedianCard.numText}
                     </span>
                     {grossMedianCard.unit && (
-                      <span className="text-xs font-bold text-slate-800">{grossMedianCard.unit}</span>
+                      <span className="text-[10px] 2xl:text-xs font-bold text-slate-800">{grossMedianCard.unit}</span>
                     )}
                   </div>
                 </div>
@@ -623,27 +623,27 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
             </div>
 
             <div className="pt-1.5 border-t border-slate-100">
-              <div className="text-[11px] font-medium text-teal-700 mb-1">صافي قيمة المبيعات</div>
-              <div className="grid grid-cols-2 gap-2">
-                <div title={salesStats.netMean !== null ? formatEGP(salesStats.netMean) : undefined}>
-                  <div className="text-[10px] font-medium text-teal-700/80">المتوسط (Mean)</div>
-                  <div className="text-sm font-bold text-teal-800 flex items-baseline justify-center gap-0.5">
+              <div className="text-[10px] 2xl:text-[11px] font-medium text-teal-700 mb-0.5">صافي قيمة المبيعات</div>
+              <div className="grid grid-cols-2 gap-1 2xl:gap-2">
+                <div className="min-w-0" title={salesStats.netMean !== null ? formatEGP(salesStats.netMean) : undefined}>
+                  <div className="text-[9.5px] 2xl:text-[10px] font-medium text-teal-700/80 leading-tight">المتوسط (Mean)</div>
+                  <div className="text-xs 2xl:text-sm font-bold text-teal-800 flex items-baseline justify-center gap-0.5 whitespace-nowrap">
                     <span dir="ltr" className="font-num tabular-nums">
                       {netMeanCard.numText}
                     </span>
                     {netMeanCard.unit && (
-                      <span className="text-xs font-bold text-teal-700">{netMeanCard.unit}</span>
+                      <span className="text-[10px] 2xl:text-xs font-bold text-teal-700">{netMeanCard.unit}</span>
                     )}
                   </div>
                 </div>
-                <div title={salesStats.netMedian !== null ? formatEGP(salesStats.netMedian) : undefined}>
-                  <div className="text-[10px] font-medium text-teal-700/80">الوسيط (Median)</div>
-                  <div className="text-sm font-bold text-teal-800 flex items-baseline justify-center gap-0.5">
+                <div className="min-w-0" title={salesStats.netMedian !== null ? formatEGP(salesStats.netMedian) : undefined}>
+                  <div className="text-[9.5px] 2xl:text-[10px] font-medium text-teal-700/80 leading-tight">الوسيط (Median)</div>
+                  <div className="text-xs 2xl:text-sm font-bold text-teal-800 flex items-baseline justify-center gap-0.5 whitespace-nowrap">
                     <span dir="ltr" className="font-num tabular-nums">
                       {netMedianCard.numText}
                     </span>
                     {netMedianCard.unit && (
-                      <span className="text-xs font-bold text-teal-700">{netMedianCard.unit}</span>
+                      <span className="text-[10px] 2xl:text-xs font-bold text-teal-700">{netMedianCard.unit}</span>
                     )}
                   </div>
                 </div>
@@ -652,78 +652,78 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
           </div>
         </div>
 
-        {/* Card 2: Total Target */}
+        {/* Card 3: Total Target */}
         <div
-          className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]"
+          className="bg-white border border-slate-200 rounded-lg px-3 py-3 2xl:px-3.5 2xl:py-3.5 flex flex-col justify-between text-center min-h-[124px] min-w-0"
           title={formatEGP(kpis.privateMarketsTarget)}
         >
-          <span className="text-xs font-semibold text-slate-500">إجمالي الهدف</span>
-          <div className="text-2xl font-bold text-slate-900 flex items-baseline justify-center gap-1.5 my-auto pt-1">
+          <span className="text-[11px] 2xl:text-xs font-semibold text-slate-500 leading-snug">إجمالي الهدف</span>
+          <div className="text-xl 2xl:text-2xl font-bold text-slate-900 flex items-baseline justify-center gap-1 whitespace-nowrap my-auto pt-1">
             <span dir="ltr" className="font-num tabular-nums">
               {targetCard.numText}
             </span>
-            <span className="text-base font-bold text-slate-800">{targetCard.unit}</span>
+            <span className="text-sm 2xl:text-base font-bold text-slate-800">{targetCard.unit}</span>
           </div>
         </div>
 
-        {/* Card 3: Achievement Percentage */}
-        <div className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]">
-          <span className="text-xs font-semibold text-slate-500">نسبة التحقيق</span>
-          <div className="flex items-center justify-center gap-2.5 my-auto pt-1">
-            <span dir="ltr" className="text-2xl font-bold font-num tabular-nums text-slate-900">
+        {/* Card 4: Achievement Percentage */}
+        <div className="bg-white border border-slate-200 rounded-lg px-3 py-3 2xl:px-3.5 2xl:py-3.5 flex flex-col justify-between text-center min-h-[124px] min-w-0">
+          <span className="text-[11px] 2xl:text-xs font-semibold text-slate-500 leading-snug">نسبة التحقيق</span>
+          <div className="flex items-center justify-center gap-1.5 2xl:gap-2 my-auto pt-1 whitespace-nowrap">
+            <span dir="ltr" className="text-xl 2xl:text-2xl font-bold font-num tabular-nums text-slate-900">
               {formatPct(mainAch)}
             </span>
             {mainAch !== null &&
               (mainAchPositive ? (
-                <ArrowUp className="w-5 h-5 text-emerald-700 shrink-0" aria-label="فوق المستهدف" />
+                <ArrowUp className="w-4 h-4 2xl:w-5 2xl:h-5 text-emerald-700 shrink-0" aria-label="فوق المستهدف" />
               ) : (
-                <ArrowDown className="w-5 h-5 text-rose-700 shrink-0" aria-label="دون المستهدف" />
+                <ArrowDown className="w-4 h-4 2xl:w-5 2xl:h-5 text-rose-700 shrink-0" aria-label="دون المستهدف" />
               ))}
           </div>
         </div>
 
-        {/* Card 4: Variance from Target */}
+        {/* Card 5: Variance from Target */}
         <div
-          className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]"
+          className="bg-white border border-slate-200 rounded-lg px-3 py-3 2xl:px-3.5 2xl:py-3.5 flex flex-col justify-between text-center min-h-[124px] min-w-0"
           title={formatEGP(kpis.privateMarketsVariance)}
         >
-          <span className="text-xs font-semibold text-slate-500">الفرق عن الهدف</span>
+          <span className="text-[11px] 2xl:text-xs font-semibold text-slate-500 leading-snug">الفرق عن الهدف</span>
           <div
-            className={`text-2xl font-bold flex items-baseline justify-center gap-1.5 my-auto pt-1 ${
+            className={`text-xl 2xl:text-2xl font-bold flex items-baseline justify-center gap-1 whitespace-nowrap my-auto pt-1 ${
               variancePositive ? 'text-emerald-700' : 'text-rose-700'
             }`}
           >
             <span dir="ltr" className="font-num tabular-nums">
               {varianceCard.numText}
             </span>
-            <span className="text-base font-bold">{varianceCard.unit}</span>
+            <span className="text-sm 2xl:text-base font-bold">{varianceCard.unit}</span>
           </div>
         </div>
 
-        {/* Card 5: Direct Sales & Army (Both Gross & Net) */}
-        <div className="bg-white border border-slate-200 rounded-lg px-4 py-3.5 flex flex-col justify-between text-center min-h-[124px]">
-          <span className="text-xs font-semibold text-slate-500">مبيعات المباشر والجيش</span>
+        {/* Card 6: Direct Sales & Army (Both Gross & Net) */}
+        <div className="bg-white border border-slate-200 rounded-lg px-3 py-3 2xl:px-3.5 2xl:py-3.5 flex flex-col justify-between text-center min-h-[124px] min-w-0">
+          <span className="text-[11px] 2xl:text-xs font-semibold text-slate-500 leading-snug">مبيعات المباشر والجيش</span>
           <div className="my-auto pt-1 space-y-1">
             <div title={formatEGP(kpis.directAndArmySales)}>
-              <div className="text-[11px] font-medium text-slate-500">إجمالي قيمة المبيعات</div>
-              <div className="text-xl font-bold text-slate-900 flex items-baseline justify-center gap-1">
+              <div className="text-[10px] 2xl:text-[11px] font-medium text-slate-500">إجمالي قيمة المبيعات</div>
+              <div className="text-lg 2xl:text-xl font-bold text-slate-900 flex items-baseline justify-center gap-1 whitespace-nowrap">
                 <span dir="ltr" className="font-num tabular-nums">
                   {directArmyCard.numText}
                 </span>
-                <span className="text-sm font-bold text-slate-800">{directArmyCard.unit}</span>
+                <span className="text-xs 2xl:text-sm font-bold text-slate-800">{directArmyCard.unit}</span>
               </div>
             </div>
             <div className="pt-1 border-t border-slate-100" title={formatEGP(directAndArmyNetSalesValue)}>
-              <div className="text-[11px] font-medium text-teal-700">صافي قيمة المبيعات</div>
-              <div className="text-base font-bold text-teal-800 flex items-baseline justify-center gap-1">
+              <div className="text-[10px] 2xl:text-[11px] font-medium text-teal-700">صافي قيمة المبيعات</div>
+              <div className="text-sm 2xl:text-base font-bold text-teal-800 flex items-baseline justify-center gap-1 whitespace-nowrap">
                 <span dir="ltr" className="font-num tabular-nums">
                   {directArmyNetCard.numText}
                 </span>
-                <span className="text-xs font-bold text-teal-700">{directArmyNetCard.unit}</span>
+                <span className="text-[11px] 2xl:text-xs font-bold text-teal-700">{directArmyNetCard.unit}</span>
               </div>
             </div>
             <div
-              className={`pt-0.5 inline-flex items-center justify-center gap-1 text-xs font-semibold ${
+              className={`pt-0.5 inline-flex items-center justify-center gap-1 text-[11px] 2xl:text-xs font-semibold whitespace-nowrap ${
                 directArmyAch === null
                   ? 'text-slate-500'
                   : directArmyAchPositive
@@ -737,9 +737,9 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
               </span>
               {directArmyAch !== null &&
                 (directArmyAchPositive ? (
-                  <ArrowUp className="w-3.5 h-3.5" />
+                  <ArrowUp className="w-3.5 h-3.5 shrink-0" />
                 ) : (
-                  <ArrowDown className="w-3.5 h-3.5" />
+                  <ArrowDown className="w-3.5 h-3.5 shrink-0" />
                 ))}
             </div>
           </div>
