@@ -832,7 +832,7 @@ export async function handleClientApiRequest<T>(
     }
     try {
       if (useSupabase) {
-        await ensureCloudSynced(db);
+        await ensureCloudSynced(db, { force: true });
       }
       const existingPeriods = getActiveSalesPeriods(db);
       const arrBuf = await file.arrayBuffer();
@@ -850,7 +850,7 @@ export async function handleClientApiRequest<T>(
     }
     try {
       if (useSupabase) {
-        await ensureCloudSynced(db);
+        await ensureCloudSynced(db, { force: true });
       }
       const batch = commitValidatedImport(db, validationToken, { id: u.id, fullName: u.fullName });
       if (useSupabase) {

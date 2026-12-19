@@ -7930,7 +7930,157 @@ function runTests() {
   assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE INDEX IF NOT EXISTS idx_sales_batch_source'), false);
   assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE INDEX IF NOT EXISTS idx_comp_items_comp '), false);
 
-  console.log('All Sales BI Engine tests PASSED (60/60 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 61. Single Source of Truth: Approved Branch Definitions Reconcile Validator & Engines
+  // ------------------------------------------------------------------
+  const ssotDb = createSeededTestDb();
+  const buildSsotWb = (periodKey: string, brSector: string, brSup: string, includeUndefinedBranch = false): Buffer => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['S1', 'التوريد المركزي'],
+        ['S2', 'التوب ريتيل'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المركزي', 50000],
+        ['التوب ريتيل', 50000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+        ['CH-S1', 'سلسلة مركزي', 'إدارة مركزي', brSup, brSector],
+        ['CH-S2', 'سلسلة توب', 'إدارة توب', 'مشرف توب', 'التوب ريتيل'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    const brRows: Array<Array<string | number>> = [
+      ['الفترة', 'القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+      [periodKey, brSector, 'BR-SSOT-1', 'فرع المرجع', 'CH-S1', 'سلسلة مركزي', 'REP-S1', 'مندوب 1', brSup, periodKey === '2026-11' ? 12000 : 18000],
+      [periodKey, 'التوب ريتيل', 'BR-SSOT-2', 'فرع توب', 'CH-S2', 'سلسلة توب', 'REP-S2', 'مندوب 2', 'مشرف توب', 10000],
+    ];
+    if (includeUndefinedBranch) {
+      brRows.push([periodKey, 'التوريد المركزي', 'BR-NOSUP-X', 'فرع بدون مشرف', 'CH-S1', 'سلسلة مركزي', 'REP-S1', 'مندوب 1', '', 5000]);
+    }
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(brRows), 'تعريف الفروع و الاهداف');
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['REP-S1', 'مندوب 1', brSector, brSup, 12000],
+        ['REP-S2', 'مندوب 2', 'التوب ريتيل', 'مشرف توب', 10000],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف التوب ريتيل'],
+        ['IT-S1', 'صنف 1', 'صناعى', 'بسكويت', 'كيك + حلويات'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    const bDate = `${periodKey}-15`;
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['BR-SSOT-1', 'CH-S1', bDate, 'REP-S1', 100, 1000],
+        ['BR-SSOT-2', 'CH-S2', bDate, 'REP-S2', 50, 500],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        [bDate, 'CH-S1', 'IT-S1', 'REP-S1', 10, 100, 1000],
+        [bDate, 'CH-S2', 'IT-S1', 'REP-S2', 5, 50, 500],
+      ]),
+      'Zsales_Price (2)'
+    );
+    // Intentionally assign supervisor `مشرف مشترك` under `التوب ريتيل` in `category_targets`, while branch is defined in `التوريد المركزي`
+    XLSX.utils.book_append_sheet(
+      wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-SHARED', 'مشرف مشترك', 'كيك + حلويات', 0],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-T', 'مشرف توب', 'كيك + حلويات', 0],
+      ]),
+      'اهداف الفئات'
+    );
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  };
+
+  // Month 11 import: branch in `التوريد المركزي` supervised by `مشرف مشترك` while `category_targets` lists `التوب ريتيل`
+  const ssotRep1 = validateExcelBuffer(buildSsotWb('2026-11', 'التوريد المركزي', 'مشرف مشترك'), 'SSOT_Nov.xlsx', [], ssotDb);
+  assert.equal(ssotRep1.canCommit, true);
+  const ssotSup1 = ssotRep1.comprehensiveAudit!.levels.find((l) => l.key === 'supervision')!;
+  assert.equal(ssotSup1.hasIssues, false, 'Branch definition SSOT must auto-align category_targets mismatch without unresolved warning');
+  assert.equal(ssotSup1.affectedRecords, 0);
+  assert.ok((ssotSup1.resolvedCount ?? 0) > 0, 'Auto-aligned branch/chain items must be tracked in resolvedCount');
+  assert.ok(ssotSup1.resolvedExamples?.some((ex) => ex.issueType === 'مطابق بعد تطبيق تعريف الفروع' && ex.codeOrName.includes('BR-SSOT-1')));
+  commitValidatedImport(ssotDb, ssotRep1.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  // Re-validate Month 12 updating branch sector/supervisor -> stays clean & idempotent, never alters Month 11
+  const ssotRep2 = validateExcelBuffer(
+    buildSsotWb('2026-12', 'التوب ريتيل', 'مشرف توب'),
+    'SSOT_Dec.xlsx',
+    getActiveSalesPeriods(ssotDb),
+    ssotDb
+  );
+  assert.equal(ssotRep2.canCommit, true);
+  const ssotSup2 = ssotRep2.comprehensiveAudit!.levels.find((l) => l.key === 'supervision')!;
+  assert.equal(ssotSup2.hasIssues, false, 'Re-import for month 12 must not raise false conflict with month 11 branch rows');
+  commitValidatedImport(ssotDb, ssotRep2.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+  // Verify Month 11 branch definition & target remain completely isolated and untouched
+  const novBranches = getBranchesAnalytics(ssotDb, adminUser, {
+    source: 'VF05N',
+    startDate: '2026-11-01',
+    endDate: '2026-11-30',
+  });
+  const novRef = novBranches.branches.find((b) => b.branchCode === 'BR-SSOT-1');
+  assert.ok(novRef, 'Month 11 branch BR-SSOT-1 must still exist');
+  assert.equal(novRef!.sectorName, 'التوريد المركزي');
+  assert.equal(novRef!.supervisorName, 'مشرف مشترك');
+  assert.equal(novRef!.target, 12000);
+
+  // Verify Month 12 branch analytics reflects updated approved definition
+  const decBranches = getBranchesAnalytics(ssotDb, adminUser, {
+    source: 'VF05N',
+    startDate: '2026-12-01',
+    endDate: '2026-12-31',
+  });
+  const decRef = decBranches.branches.find((b) => b.branchCode === 'BR-SSOT-1' && b.sectorName === 'التوب ريتيل');
+  assert.ok(decRef, 'Month 12 branch BR-SSOT-1 must reflect updated sector التوب ريتيل');
+  assert.equal(decRef!.supervisorName, 'مشرف توب');
+  assert.equal(decRef!.target, 18000);
+
+  // Truly undefined supervisor on a branch must STILL raise a clear unresolved warning
+  const ssotRepUndef = validateExcelBuffer(
+    buildSsotWb('2026-12', 'التوب ريتيل', 'مشرف توب', true),
+    'SSOT_Dec_Undef.xlsx',
+    getActiveSalesPeriods(ssotDb),
+    ssotDb
+  );
+  const ssotSupUndef = ssotRepUndef.comprehensiveAudit!.levels.find((l) => l.key === 'supervision')!;
+  assert.equal(ssotSupUndef.hasIssues, true, 'Branch missing supervisor must still trigger an unresolved warning');
+  assert.ok(ssotSupUndef.examples.some((ex) => ex.codeOrName.includes('BR-NOSUP-X')));
+
+  ssotDb.close();
+
+  console.log('All Sales BI Engine tests PASSED (61/61 assertion groups verified).');
 }
 
 runTests();

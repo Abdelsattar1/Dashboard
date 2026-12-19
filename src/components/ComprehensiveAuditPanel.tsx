@@ -38,6 +38,7 @@ export const ComprehensiveAuditPanel: React.FC<ComprehensiveAuditPanelProps> = (
 }) => {
   const [panelOpen, setPanelOpen] = useState(defaultPanelOpen);
   const [expandedLevels, setExpandedLevels] = useState<Record<string, boolean>>({});
+  const [expandedResolved, setExpandedResolved] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setPanelOpen(defaultPanelOpen);
@@ -130,7 +131,10 @@ export const ComprehensiveAuditPanel: React.FC<ComprehensiveAuditPanelProps> = (
         <div className="grid grid-cols-1 gap-2.5">
           {audit.levels.map((lvl) => {
             const isExpanded = Boolean(expandedLevels[lvl.key]);
+            const isResolvedExpanded = Boolean(expandedResolved[lvl.key]);
             const sortedExamples = sortAuditExamples(lvl.examples);
+            const resolvedExamples = lvl.resolvedExamples ? sortAuditExamples(lvl.resolvedExamples) : [];
+            const resolvedCount = lvl.resolvedCount ?? 0;
             const levelTotalRecords = sortedExamples.reduce((s, ex) => s + ex.recordCount, 0);
             const levelTotalSales = sortedExamples.reduce((s, ex) => s + ex.salesValue, 0);
 
@@ -160,6 +164,11 @@ export const ComprehensiveAuditPanel: React.FC<ComprehensiveAuditPanelProps> = (
                         >
                           {lvl.hasIssues ? 'توجد سجلات غير معرفة / غير متطابقة' : 'سليم ومطابق'}
                         </span>
+                        {resolvedCount > 0 && (
+                          <span className="px-2 py-0.5 rounded text-[10px] font-bold border bg-sky-50 text-sky-800 border-sky-200">
+                            مطابق بعد تطبيق تعريف الفروع ({formatNum(resolvedCount)})
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-500 mt-0.5">{lvl.subtitle}</div>
                       <div
@@ -190,6 +199,29 @@ export const ComprehensiveAuditPanel: React.FC<ComprehensiveAuditPanelProps> = (
                         {lvl.affectedSalesValue !== 0 ? formatEGP(lvl.affectedSalesValue) : '—'}
                       </div>
                     </div>
+                    {resolvedExamples.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedResolved((prev) => ({
+                            ...prev,
+                            [lvl.key]: !prev[lvl.key],
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold border border-sky-300 bg-sky-50/70 hover:bg-sky-100 text-sky-900 rounded-md cursor-pointer"
+                      >
+                        <span>
+                          {isResolvedExpanded
+                            ? `إخفاء المواءمة (${formatNum(resolvedExamples.length)})`
+                            : `عرض المواءمة (${formatNum(resolvedExamples.length)})`}
+                        </span>
+                        {isResolvedExpanded ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    )}
                     {sortedExamples.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5">
                         <button
@@ -274,6 +306,42 @@ export const ComprehensiveAuditPanel: React.FC<ComprehensiveAuditPanelProps> = (
                             </td>
                           </tr>
                         </tfoot>
+                      </table>
+                    </div>
+                  </div>
+                )}
+                {isResolvedExpanded && resolvedExamples.length > 0 && (
+                  <div className="border-t border-sky-100 bg-sky-50/30">
+                    <div className="max-h-[300px] overflow-auto">
+                      <table className="w-full text-[11px] text-right border-collapse">
+                        <thead className="sticky top-0 z-10 bg-sky-50 text-sky-900 border-b border-sky-200">
+                          <tr>
+                            <th className="py-2 px-3">#</th>
+                            <th className="py-2 px-3">الكود / الاسم المحدد</th>
+                            <th className="py-2 px-3">الحالة</th>
+                            <th className="py-2 px-3">التفاصيل والمصدر المعتمد</th>
+                            <th className="py-2 px-2.5">عدد السجلات</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-sky-100 bg-white">
+                          {resolvedExamples.map((ex, idx) => (
+                            <tr key={`${lvl.key}-res-${idx}`} className="hover:bg-sky-50/40">
+                              <td className="py-2 px-3 font-num text-slate-400">{idx + 1}</td>
+                              <td className="py-2 px-3 font-bold font-num text-slate-900">
+                                {ex.codeOrName}
+                              </td>
+                              <td className="py-2 px-3">
+                                <span className="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-900 font-semibold text-[10px]">
+                                  {ex.issueType}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-slate-600">{ex.detail}</td>
+                              <td className="py-2 px-2.5 font-num font-semibold text-slate-800">
+                                {formatNum(ex.recordCount)}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
                       </table>
                     </div>
                   </div>

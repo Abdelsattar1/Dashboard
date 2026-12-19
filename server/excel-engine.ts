@@ -1236,12 +1236,14 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
     masterAffected: number;
     salesValue: number;
     examples: Map<string, DiagnosticIssueExample>;
+    resolvedExamples: Map<string, DiagnosticIssueExample>;
   }
   const createBucket = (): LevelBucket => ({
     salesAffected: 0,
     masterAffected: 0,
     salesValue: 0,
     examples: new Map(),
+    resolvedExamples: new Map(),
   });
   const addIssueExample = (
     bucket: LevelBucket,
@@ -1258,6 +1260,29 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
       existing.salesValue += salesDelta;
     } else {
       bucket.examples.set(key, {
+        codeOrName,
+        issueType,
+        detail,
+        recordCount: recordDelta,
+        salesValue: salesDelta,
+      });
+    }
+  };
+  const addResolvedExample = (
+    bucket: LevelBucket,
+    key: string,
+    codeOrName: string,
+    issueType: string,
+    detail: string,
+    recordDelta: number,
+    salesDelta: number
+  ) => {
+    const existing = bucket.resolvedExamples.get(key);
+    if (existing) {
+      existing.recordCount += recordDelta;
+      existing.salesValue += salesDelta;
+    } else {
+      bucket.resolvedExamples.set(key, {
         codeOrName,
         issueType,
         detail,
@@ -1841,6 +1866,18 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
     }
   }
 
+  // Build approved branch sector registry (Single Source of Truth from `تعريف الفروع و الاهداف` / `branches`)
+  const approvedBranchSectorsBySup = new Map<string, Set<string>>();
+  for (const b of effBranchesMap.values()) {
+    if (!isValidAuditSup(b.supervisorName)) continue;
+    const bSec = canonicalizeSectorName(b.sectorName);
+    const supN = normPersonKey(b.supervisorName);
+    if (!bSec || !supN || !effSectorsSet.has(bSec)) continue;
+    const set = approvedBranchSectorsBySup.get(supN) ?? new Set<string>();
+    set.add(bSec);
+    approvedBranchSectorsBySup.set(supN, set);
+  }
+
   for (const c of effChainsMap.values()) {
     if (!isValidAuditSup(c.supervisorName)) {
       supBucket.masterAffected++;
@@ -1858,16 +1895,29 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
       const ctSecs = supAssignedSectorsInCatTargets.get(supN);
       const cSec = canonicalizeSectorName(c.sectorName);
       if (ctSecs && cSec && !ctSecs.has(cSec)) {
-        supBucket.masterAffected++;
-        addIssueExample(
-          supBucket,
-          `SUP_CROSS_CHAIN::${supN}::${cSec}`,
-          `${c.supervisorName} (${c.chainName})`,
-          'تعارض قطاع المشرف مع أهداف الفئات',
-          `مسجل على سلسلة في ${cSec} بينما قطاعه في أهداف الفئات: ${Array.from(ctSecs).join('، ')}`,
-          1,
-          0
-        );
+        const branchBacked = approvedBranchSectorsBySup.get(supN)?.has(cSec) ?? false;
+        if (branchBacked) {
+          addResolvedExample(
+            supBucket,
+            `SUP_ALIGNED_CHAIN::${supN}::${cSec}`,
+            `${c.supervisorName} (${c.chainName})`,
+            'مطابق بعد تطبيق تعريف الفروع',
+            `تم اعتماد قطاع السلسلة (${cSec}) وفق تعريف الفروع المعتمد بدلاً من (${Array.from(ctSecs).join('، ')}) في أهداف الفئات`,
+            1,
+            0
+          );
+        } else {
+          supBucket.masterAffected++;
+          addIssueExample(
+            supBucket,
+            `SUP_CROSS_CHAIN::${supN}::${cSec}`,
+            `${c.supervisorName} (${c.chainName})`,
+            'تعارض قطاع المشرف مع أهداف الفئات',
+            `مسجل على سلسلة في ${cSec} بينما قطاعه في أهداف الفئات: ${Array.from(ctSecs).join('، ')}`,
+            1,
+            0
+          );
+        }
       }
     }
   }
@@ -1888,16 +1938,28 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
       const ctSecs = supAssignedSectorsInCatTargets.get(supN);
       const bSec = canonicalizeSectorName(b.sectorName);
       if (ctSecs && bSec && !ctSecs.has(bSec)) {
-        supBucket.masterAffected++;
-        addIssueExample(
-          supBucket,
-          `SUP_CROSS_BR::${supN}::${bSec}`,
-          `${b.supervisorName} (فرع ${b.branchCode})`,
-          'تعارض قطاع المشرف على الفرع مع أهداف الفئات',
-          `مسجل على فرع في ${bSec} بينما قطاعه في أهداف الفئات: ${Array.from(ctSecs).join('، ')}`,
-          1,
-          0
-        );
+        if (effSectorsSet.has(bSec)) {
+          addResolvedExample(
+            supBucket,
+            `SUP_ALIGNED_BR::${supN}::${bSec}`,
+            `${b.supervisorName} (فرع ${b.branchCode})`,
+            'مطابق بعد تطبيق تعريف الفروع',
+            `تم اعتماد ربط الفرع (${bSec} / ${b.supervisorName}) وفق تعريف الفروع المعتمد بدلاً من (${Array.from(ctSecs).join('، ')}) في أهداف الفئات`,
+            1,
+            0
+          );
+        } else {
+          supBucket.masterAffected++;
+          addIssueExample(
+            supBucket,
+            `SUP_CROSS_BR::${supN}::${bSec}`,
+            `${b.supervisorName} (فرع ${b.branchCode})`,
+            'تعارض قطاع المشرف على الفرع مع أهداف الفئات',
+            `مسجل على فرع في ${bSec} بينما قطاعه في أهداف الفئات: ${Array.from(ctSecs).join('، ')}`,
+            1,
+            0
+          );
+        }
       }
     }
   }
@@ -2113,17 +2175,28 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
         if (Math.abs(valDiff) > 0.01) return valDiff;
         return b.recordCount - a.recordCount;
       });
+    const resolvedArr = Array.from(bucket.resolvedExamples.values())
+      .map((ex) => ({
+        ...ex,
+        salesValue: Number(ex.salesValue.toFixed(2)),
+      }))
+      .sort((a, b) => b.recordCount - a.recordCount);
+    const resolvedCount = resolvedArr.reduce((acc, ex) => acc + ex.recordCount, 0);
     const affectedRecords = bucket.salesAffected + bucket.masterAffected;
     const affectedSalesValue = Number(bucket.salesValue.toFixed(2));
     const distinctIssueCount = examplesArr.length;
     const hasIssues = affectedRecords > 0 || distinctIssueCount > 0;
-    const summaryMessage = !hasIssues
+    const baseSummary = !hasIssues
       ? cleanSummary
       : bucket.salesAffected > 0 && bucket.masterAffected > 0
         ? `تم رصد ${bucket.salesAffected} سجل مبيعات متأثر و${bucket.masterAffected} تعريف مرجعي ناقص (${distinctIssueCount} حالة).`
         : bucket.salesAffected > 0
           ? `تم رصد ${bucket.salesAffected} سجل مبيعات متأثر موزعة على ${distinctIssueCount} قيمة/كود غير مطابق.`
           : `تم رصد ${bucket.masterAffected} سجل مرجعي ناقص أو غير مطابق (${distinctIssueCount} حالة).`;
+    const summaryMessage =
+      resolvedCount > 0
+        ? `${baseSummary} (تمت مواءمة ${resolvedCount} سجل تلقائياً وفق تعريف الفروع المعتمد).`
+        : baseSummary;
 
     return {
       key,
@@ -2137,6 +2210,7 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
       distinctIssueCount,
       summaryMessage,
       examples: examplesArr,
+      ...(resolvedCount > 0 ? { resolvedCount, resolvedExamples: resolvedArr } : {}),
     };
   };
 
@@ -2285,7 +2359,11 @@ export function buildActiveBatchComprehensiveAudit(
     supervisor_name: string;
     period_key: string;
   }>;
-  for (const b of branchRows) {
+  // Sort ascending by period_key so latest period always wins in flat/sector lookup maps
+  const sortedBranchRows = [...branchRows].sort((a, b) =>
+    String(a.period_key || '').trim().localeCompare(String(b.period_key || '').trim())
+  );
+  for (const b of sortedBranchRows) {
     const code = normalizeCode(b.branch_code);
     if (!code) continue;
     const sec = canonicalizeSectorName(b.sector_name);
@@ -4800,10 +4878,21 @@ export function validateExcelBuffer(
       const pKey = String(entry.periodKey || '').trim();
       effBranchesMap.set(`${canon}::${sec}::${pKey}`, entry);
       if (sec && canon) {
-        effBranchesBySectorCode.set(`${sec}::${canon}`, entry);
+        const prevSec = effBranchesBySectorCode.get(`${sec}::${canon}`);
+        if (!prevSec || pKey >= String(prevSec.periodKey || '').trim()) {
+          effBranchesBySectorCode.set(`${sec}::${canon}`, entry);
+        }
       }
-      effBranchesByCode.set(key, entry);
-      if (canon) effBranchesTrimmed.set(canon, entry);
+      const prevCode = effBranchesByCode.get(key);
+      if (!prevCode || pKey >= String(prevCode.periodKey || '').trim()) {
+        effBranchesByCode.set(key, entry);
+      }
+      if (canon) {
+        const prevTrim = effBranchesTrimmed.get(canon);
+        if (!prevTrim || pKey >= String(prevTrim.periodKey || '').trim()) {
+          effBranchesTrimmed.set(canon, entry);
+        }
+      }
     };
 
     const effRepsMap = new Map<string, AuditEffRep>();
@@ -4882,7 +4971,19 @@ export function validateExcelBuffer(
             supervisor_name: string;
             period_key: string;
           }>;
-          for (const b of prevBranches) {
+          const sortedPrevBranches = [...prevBranches].sort((a, b) =>
+            String(a.period_key || '').trim().localeCompare(String(b.period_key || '').trim())
+          );
+          const incomingMonthKeys = new Set(
+            periodsDetected.map((p) => p.period).filter((p) => /^\d{4}-\d{2}$/.test(p))
+          );
+          const maxIncomingMonth = Array.from(incomingMonthKeys).sort().pop() || '';
+          for (const b of sortedPrevBranches) {
+            const pKey = String(b.period_key || '').trim();
+            // Do not let future-period rows contaminate an earlier-period validation audit
+            if (maxIncomingMonth && /^\d{4}-\d{2}$/.test(pKey) && pKey > maxIncomingMonth) {
+              continue;
+            }
             addEffBranch({
               branchCode: normalizeCode(b.branch_code),
               branchName: b.branch_name || b.branch_code,
@@ -4893,7 +4994,7 @@ export function validateExcelBuffer(
               repCode: normalizeCode(b.rep_code || ''),
               repName: b.rep_name || '',
               supervisorName: b.supervisor_name || '',
-              periodKey: b.period_key || '',
+              periodKey: pKey,
             });
           }
 
@@ -5357,10 +5458,14 @@ export function commitValidatedImport(
     const branchExactLookup = new Map<string, StagedImportPayload['branches'][number]>();
     const branchTrimmedLookup = new Map<string, StagedImportPayload['branches'][number]>();
     const branchBySectorLookup = new Map<string, StagedImportPayload['branches'][number]>();
-    for (const b of mergedBranches) {
+    // Sort ascending by periodKey so latest period always wins in flat/sector branch lookups
+    const sortedMergedBranches = [...mergedBranches].sort((a, b) =>
+      String(a.periodKey || '').trim().localeCompare(String(b.periodKey || '').trim())
+    );
+    for (const b of sortedMergedBranches) {
       branchExactLookup.set(b.branchCode, b);
       const trimmed = canonicalCompareCode(b.branchCode);
-      if (trimmed && !branchTrimmedLookup.has(trimmed)) branchTrimmedLookup.set(trimmed, b);
+      if (trimmed) branchTrimmedLookup.set(trimmed, b);
       if (trimmed && b.sectorName) {
         branchBySectorLookup.set(`${canonicalizeSectorName(b.sectorName)}::${trimmed}`, b);
       }

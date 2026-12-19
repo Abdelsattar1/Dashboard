@@ -14,6 +14,7 @@ import type {
   UserProfile,
 } from '../src/types/bi.ts';
 import {
+  canonicalCompareCode,
   canonicalizeSectorName,
   loadEntityPeriodIndex,
   normalizeArabic,
@@ -1018,18 +1019,70 @@ export function getCompetitionAnalytics(
     }
   }
 
-  const branchRows = db
+  const rawBranchRows = db
     .prepare(
-      `SELECT sector_name, COALESCE(rep_code, '') AS rep_code, COALESCE(supervisor_name, '') AS supervisor_name
+      `SELECT COALESCE(branch_code, '') AS branch_code, sector_name, COALESCE(rep_code, '') AS rep_code, COALESCE(supervisor_name, '') AS supervisor_name, COALESCE(period_key, '') AS period_key
        FROM branches
        WHERE batch_id = ?`
     )
-    .all(batchId) as Array<{ sector_name: string; rep_code: string; supervisor_name: string }>;
+    .all(batchId) as Array<{
+    branch_code: string;
+    sector_name: string;
+    rep_code: string;
+    supervisor_name: string;
+    period_key: string;
+  }>;
 
+  const compScopeEndMonth =
+    params.endDate && /^\d{4}-\d{2}/.test(params.endDate.trim()) ? params.endDate.trim().slice(0, 7) : '';
+  const pickedCompBranchesMap = new Map<string, (typeof rawBranchRows)[number]>();
+  const branchRowsWithoutCode: Array<(typeof rawBranchRows)[number]> = [];
+  for (const b of rawBranchRows) {
+    const normB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    const canonB = canonicalCompareCode(normB);
+    const sec = canonicalizeSectorName(b.sector_name);
+    if (!canonB) {
+      branchRowsWithoutCode.push(b);
+      continue;
+    }
+    const key = `${canonB}::${sec}`;
+    const existing = pickedCompBranchesMap.get(key);
+    if (!existing) {
+      pickedCompBranchesMap.set(key, b);
+    } else {
+      const pCur = String(b.period_key || '').trim();
+      const pOld = String(existing.period_key || '').trim();
+      const curInScope = !compScopeEndMonth || !pCur || pCur <= compScopeEndMonth;
+      const oldInScope = !compScopeEndMonth || !pOld || pOld <= compScopeEndMonth;
+      if ((curInScope && !oldInScope) || (curInScope === oldInScope && pCur >= pOld)) {
+        pickedCompBranchesMap.set(key, b);
+      }
+    }
+  }
+  const branchRows = [...Array.from(pickedCompBranchesMap.values()), ...branchRowsWithoutCode].sort((a, b) =>
+    String(b.period_key || '').trim().localeCompare(String(a.period_key || '').trim())
+  );
+
+  const compBranchBySecExact = new Map<string, (typeof rawBranchRows)[number]>();
+  const compBranchBySecTrimmed = new Map<string, (typeof rawBranchRows)[number]>();
+  const compBranchByExact = new Map<string, (typeof rawBranchRows)[number]>();
+  const compBranchByTrimmed = new Map<string, (typeof rawBranchRows)[number]>();
   const branchSupRepsMap = new Map<string, Set<string>>();
   const branchSupByRepMap = new Map<string, string>();
   for (const b of branchRows) {
     const sec = canonicalizeSectorName(b.sector_name);
+    const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    if (exactB) {
+      const trimB = stripLeadingZeros(exactB);
+      if (!compBranchByExact.has(exactB)) compBranchByExact.set(exactB, b);
+      if (trimB && !compBranchByTrimmed.has(trimB)) compBranchByTrimmed.set(trimB, b);
+      if (sec) {
+        if (!compBranchBySecExact.has(`${sec}::${exactB}`)) compBranchBySecExact.set(`${sec}::${exactB}`, b);
+        if (trimB && !compBranchBySecTrimmed.has(`${sec}::${trimB}`)) {
+          compBranchBySecTrimmed.set(`${sec}::${trimB}`, b);
+        }
+      }
+    }
     const supClean = b.supervisor_name.trim();
     const supNorm = normalizeArabic(supClean);
     const repDef = resolveRep(b.rep_code, sec);
@@ -1087,6 +1140,22 @@ export function getCompetitionAnalytics(
     employee_name: string;
     category_name: string;
   }>;
+
+  // Track explicit supervisor sector assignments from `category_targets` so stale cross-sector branch rows never overwrite them
+  const preCatTargetSectorsBySupNorm = new Map<string, Set<string>>();
+  for (const ct of catTargetRoles) {
+    if (isSalesRepJobTitle(ct.job_title) || isDepartmentManagerJobTitle(ct.job_title) || !isSupervisorJobTitle(ct.job_title)) {
+      continue;
+    }
+    const cleanName = ct.employee_name.trim() || normalizeCode(ct.employee_code);
+    const normName = normalizeArabic(cleanName);
+    const explicitSec = ct.sector_name ? canonicalizeSectorName(ct.sector_name) : '';
+    if (explicitSec && normName && cleanName !== 'غير محدد') {
+      const set = preCatTargetSectorsBySupNorm.get(normName) ?? new Set<string>();
+      set.add(explicitSec);
+      preCatTargetSectorsBySupNorm.set(normName, set);
+    }
+  }
 
   // Build per-sector item equivalent factor lookup (with legacy sector='' fallback only for unconfigured sectors)
   interface SectorCompItemRule {
@@ -1298,6 +1367,30 @@ export function getCompetitionAnalytics(
     const chainDef =
       (normPayer ? chainByExact.get(normPayer) ?? chainByTrimmed.get(stripLeadingZeros(normPayer)) : undefined) ??
       (r.chain_name ? chainByNormName.get(normalizeArabic(r.chain_name)) : undefined);
+    const normBranchCode = normalizeCode(r.branch_code) || String(r.branch_code || '').trim();
+    const trimBranchCode = stripLeadingZeros(normBranchCode);
+    const branchDef = normBranchCode
+      ? compBranchBySecExact.get(`${sec}::${normBranchCode}`) ??
+        (trimBranchCode ? compBranchBySecTrimmed.get(`${sec}::${trimBranchCode}`) : undefined) ??
+        compBranchByExact.get(normBranchCode) ??
+        (trimBranchCode ? compBranchByTrimmed.get(trimBranchCode) : undefined)
+      : undefined;
+    const isSupConsistentWithSector = (name: string): boolean => {
+      const clean = name.trim();
+      if (!clean || clean === 'غير محدد') return false;
+      const supN = normalizeArabic(clean);
+      const ctSecs = preCatTargetSectorsBySupNorm.get(supN);
+      return !ctSecs || ctSecs.has(sec);
+    };
+    const rawBranchSup =
+      (effPeriodBranch?.supervisorName && isSupConsistentWithSector(effPeriodBranch.supervisorName)
+        ? effPeriodBranch.supervisorName
+        : '') ||
+      (branchDef &&
+      (!branchDef.sector_name || canonicalizeSectorName(branchDef.sector_name) === sec) &&
+      isSupConsistentWithSector(branchDef.supervisor_name)
+        ? branchDef.supervisor_name
+        : '');
     const rawChainSup =
       (effPeriodChain?.supervisorName && effPeriodChain.supervisorName.trim() !== 'غير محدد'
         ? effPeriodChain.supervisorName
@@ -1313,10 +1406,8 @@ export function getCompetitionAnalytics(
         ? repDef.supervisor_name
         : '');
     const resolvedSupName =
+      rawBranchSup ||
       rawChainSup ||
-      (effPeriodBranch?.supervisorName && effPeriodBranch.supervisorName.trim() !== 'غير محدد'
-        ? effPeriodBranch.supervisorName
-        : '') ||
       rawRepSup ||
       (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '') ||
       (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '');

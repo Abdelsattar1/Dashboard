@@ -488,6 +488,8 @@ export interface ValidationDiagnosticLevel {
   distinctIssueCount: number;
   summaryMessage: string;
   examples: DiagnosticIssueExample[];
+  resolvedCount?: number;
+  resolvedExamples?: DiagnosticIssueExample[];
 }
 
 export interface ComprehensiveAuditReport {

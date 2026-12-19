@@ -1350,7 +1350,17 @@ export function getBranchesAnalytics(
   const defBranchByTrimmed = new Map<string, (typeof definedBranches)[number]>();
   const defBranchBySecExact = new Map<string, (typeof definedBranches)[number]>();
   const defBranchBySecTrimmed = new Map<string, (typeof definedBranches)[number]>();
-  for (const b of definedBranches) {
+  const scopeEndMonthForLookup =
+    params.endDate && /^\d{4}-\d{2}/.test(params.endDate.trim()) ? params.endDate.trim().slice(0, 7) : '';
+  const sortedDefinedBranchesForLookup = [...definedBranches].sort((a, b) => {
+    const pA = String(a.period_key || '').trim();
+    const pB = String(b.period_key || '').trim();
+    const aInScope = !scopeEndMonthForLookup || !pA || pA <= scopeEndMonthForLookup;
+    const bInScope = !scopeEndMonthForLookup || !pB || pB <= scopeEndMonthForLookup;
+    if (aInScope !== bInScope) return aInScope ? -1 : 1;
+    return pB.localeCompare(pA);
+  });
+  for (const b of sortedDefinedBranchesForLookup) {
     const exact = normalizeCode(b.branch_code) || String(b.branch_code ?? '').trim();
     if (!exact) continue;
     const sec = canonicalizeSectorName(b.sector_name);
@@ -5438,7 +5448,10 @@ export function getCommissionsAnalytics(
   const repChainsMap = new Map<string, Set<string>>();
   const sectorChainsMap = new Map<string, Set<string>>();
 
-  for (const b of dedupedBranchRows) {
+  const sortedDedupedBranchRows = [...dedupedBranchRows].sort((a, b) =>
+    String(b.period_key || '').trim().localeCompare(String(a.period_key || '').trim())
+  );
+  for (const b of sortedDedupedBranchRows) {
     const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
     const sec = canonicalizeSectorName(b.sector_name);
     if (exactB) {
