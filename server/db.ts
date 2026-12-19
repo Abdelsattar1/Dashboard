@@ -303,6 +303,14 @@ export function initDatabase(customPath?: string): Database.Database {
       monthly_target REAL NOT NULL DEFAULT 0
     );
 
+    CREATE TABLE IF NOT EXISTS staged_imports (
+      validation_token TEXT PRIMARY KEY,
+      filename TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_sales_sector ON sales_records(batch_id, source_type, resolved_sector);
     CREATE INDEX IF NOT EXISTS idx_sales_branch ON sales_records(batch_id, source_type, resolved_branch_code);
     CREATE INDEX IF NOT EXISTS idx_sales_date ON sales_records(batch_id, source_type, billing_date);
@@ -315,6 +323,7 @@ export function initDatabase(customPath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_runtime_errors_resolved ON runtime_error_logs(resolved, occurred_at);
     CREATE INDEX IF NOT EXISTS idx_audit_runs_created ON audit_runs(created_at);
     CREATE INDEX IF NOT EXISTS idx_audit_backups_created ON audit_fix_backups(created_at);
+    CREATE INDEX IF NOT EXISTS idx_staged_imports_expires ON staged_imports(expires_at_ms);
   `);
 
   db.prepare(

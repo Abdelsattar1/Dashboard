@@ -454,7 +454,10 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
       filtersSummary: summary,
       orientation: 'landscape',
       kpis: [
-        { label: 'إجمالي التارجت المستهدف', value: formatEGP(kpis.totalTarget) },
+        {
+          label: kpis.isDeduplicated ? 'إجمالي التارجت المستهدف (بدون تكرار الأدوار)' : 'إجمالي التارجت المستهدف',
+          value: formatEGP(kpis.totalTarget),
+        },
         {
           label: 'إجمالي المبيعات المحققة',
           value: formatEGP(kpis.totalSales),
@@ -473,7 +476,9 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
       ],
       tables: [
         {
-          title: 'تفاصيل استحقاق العمولات حسب الدور الوظيفي',
+          title: kpis.isDeduplicated
+            ? 'تفاصيل استحقاق العمولات حسب الدور الوظيفي (الإجمالي بدون تكرار الأدوار)'
+            : 'تفاصيل استحقاق العمولات حسب الدور الوظيفي',
           columns,
           rows: sortedParticipants.map((p) => ({
             employeeCode: p.employeeCode,
@@ -487,7 +492,9 @@ export const CommissionsView: React.FC<CommissionsViewProps> = ({
             commissionAmount: p.commissionAmount,
           })),
           totalRow: {
-            employeeCode: `الإجمالي (${sortedParticipants.length})`,
+            employeeCode: kpis.isDeduplicated
+              ? `الإجمالي (${sortedParticipants.length} - بدون تكرار الأدوار)`
+              : `الإجمالي (${sortedParticipants.length})`,
             employeeName: '',
             roleLabel: '',
             sectorName: '',

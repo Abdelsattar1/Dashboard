@@ -228,12 +228,18 @@ export function computeCommissionSummaryKpis(
   } else {
     const coveredBySup = new Set<string>();
     const coveredByRep = new Set<string>();
+    const normSecKey = (v: string) => String(v || '').trim();
     for (const p of participants) {
-      const sec = (p.sectorName || '').trim();
-      if (p.roleKind === 'supervisor' && sec) {
-        coveredBySup.add(sec);
-      } else if (p.roleKind === 'sales_rep' && sec) {
-        coveredByRep.add(sec);
+      const secs =
+        p.managedSectors.length > 0
+          ? p.managedSectors.map(normSecKey).filter(Boolean)
+          : normSecKey(p.sectorName)
+            ? [normSecKey(p.sectorName)]
+            : [];
+      if (p.roleKind === 'supervisor') {
+        for (const s of secs) coveredBySup.add(s);
+      } else if (p.roleKind === 'sales_rep') {
+        for (const s of secs) coveredByRep.add(s);
       }
     }
 
@@ -243,14 +249,15 @@ export function computeCommissionSummaryKpis(
       if (p.eligible) eligibleCount += 1;
       else ineligibleCount += 1;
 
-      const sec = (p.sectorName || '').trim();
+      const sec = normSecKey(p.sectorName);
+      const coveredSectors =
+        p.managedSectors.length > 0 ? p.managedSectors.map(normSecKey).filter(Boolean) : sec ? [sec] : [];
       let includeVolume = false;
       if (p.roleKind === 'supervisor') {
         includeVolume = true;
       } else if (p.roleKind === 'sales_rep') {
-        includeVolume = !sec || !coveredBySup.has(sec);
+        includeVolume = coveredSectors.length === 0 || coveredSectors.every((s) => !coveredBySup.has(s));
       } else {
-        const coveredSectors = p.managedSectors.length > 0 ? p.managedSectors : sec ? [sec] : [];
         includeVolume =
           coveredSectors.length === 0 ||
           coveredSectors.every((s) => !coveredBySup.has(s) && !coveredByRep.has(s));

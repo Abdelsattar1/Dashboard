@@ -1397,15 +1397,19 @@ export async function supabasePushCommittedBatch(
   if (sectorPeriodTargets.length > 0) {
     try {
       const upsertSecPeriods = dedupeByKey(
-        sectorPeriodTargets.map((sp) => ({
-          batch_id: remoteBatchId,
-          sector_name: sp.sector_name,
-          period_key: String(sp.period_key || '').trim(),
-          monthly_target: sp.monthly_target,
-        })),
+        sectorPeriodTargets
+          .filter((sp) => /^\d{4}-\d{2}$/.test(String(sp.period_key || '').trim()))
+          .map((sp) => ({
+            batch_id: remoteBatchId,
+            sector_name: sp.sector_name,
+            period_key: String(sp.period_key || '').trim(),
+            monthly_target: sp.monthly_target,
+          })),
         (sp) => `${sp.batch_id}::${sp.sector_name}::${sp.period_key}`
       );
-      await upsertInChunks('sector_period_targets', upsertSecPeriods, 'batch_id,sector_name,period_key');
+      if (upsertSecPeriods.length > 0) {
+        await upsertInChunks('sector_period_targets', upsertSecPeriods, 'batch_id,sector_name,period_key');
+      }
     } catch (spErr) {
       const msg = spErr instanceof Error ? spErr.message : '';
       if (!msg.includes('جداول Supabase')) throw spErr;
@@ -1876,17 +1880,22 @@ export async function supabaseUpsertRepManualTargetsFromDb(
   if (rows.length === 0) return;
   for (let i = 0; i < rows.length; i += 300) {
     const slice = rows.slice(i, i + 300);
+    const missingPeriod = slice.find((r) => !/^\d{4}-\d{2}$/.test(String(r.period_key || '').trim()));
+    if (missingPeriod) {
+      throw new Error(
+        `لا يمكن مزامنة هدف المندوب (${missingPeriod.rep_code}) بدون تحديد شهر صريح (period_key بصيغة YYYY-MM).`
+      );
+    }
     const { error } = await sb.from('rep_manual_targets').upsert(slice, { onConflict: 'rep_code,period_key' });
     if (error) {
       const errMsg = String(error.message || '').toLowerCase();
       const errCode = String((error as { code?: string }).code || '');
       if (errMsg.includes('period_key') || errMsg.includes('on conflict') || errCode === '42703' || errCode === '42P10') {
-        const legacySlice = slice.map(({ period_key: _pk, ...rest }) => rest);
-        const { error: legacyErr } = await sb.from('rep_manual_targets').upsert(legacySlice, { onConflict: 'rep_code' });
-        if (legacyErr) throw formatSupabaseError(legacyErr, 'تعذر حفظ الأهداف اليدوية للمناديب في Supabase');
-      } else {
-        throw formatSupabaseError(error, 'تعذر حفظ الأهداف اليدوية للمناديب في Supabase');
+        throw new Error(
+          'تم إيقاف المسار القديم للمزامنة (onConflict: rep_code بدون period_key). يرجى تحديث مخطط قاعدة البيانات في Supabase لتفعيل العزل الشهري (UNIQUE(rep_code, period_key)).'
+        );
       }
+      throw formatSupabaseError(error, 'تعذر حفظ الأهداف اليدوية للمناديب في Supabase');
     }
   }
 }

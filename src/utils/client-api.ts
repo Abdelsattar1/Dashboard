@@ -836,7 +836,9 @@ export async function handleClientApiRequest<T>(
       }
       const existingPeriods = getActiveSalesPeriods(db);
       const arrBuf = await file.arrayBuffer();
-      return validateExcelBuffer(new Uint8Array(arrBuf), file.name, existingPeriods, db) as T;
+      const report = validateExcelBuffer(new Uint8Array(arrBuf), file.name, existingPeriods, db);
+      await persistClientDb();
+      return report as T;
     } catch (err) {
       throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر تحليل ملف Excel');
     }

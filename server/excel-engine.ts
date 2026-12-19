@@ -1308,14 +1308,46 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
       (code ? effChainsByName.get(normalizeArabic(code)) : undefined)
     );
   };
-  const lookupBranch = (soldToCode: string, sectorHint?: string): AuditEffBranch | undefined => {
+  const lookupBranch = (soldToCode: string, sectorHint?: string, periodHint?: string): AuditEffBranch | undefined => {
     const code = normalizeCode(soldToCode);
     if (!code) return undefined;
     const canon = canonicalCompareCode(code);
     const sec = sectorHint ? canonicalizeSectorName(sectorHint) : '';
+    const cleanHint = periodHint && /^\d{4}-\d{2}$/.test(periodHint) ? periodHint : '';
+    // Prefer exact (branch_code + sector_name + latest period_key <= periodHint) from effBranchesMap
+    if (canon) {
+      let bestMatch: AuditEffBranch | undefined;
+      let bestPeriod = '';
+      for (const candidate of effBranchesMap.values()) {
+        if (canonicalCompareCode(candidate.branchCode) !== canon) continue;
+        const candSec = canonicalizeSectorName(candidate.sectorName);
+        if (sec && candSec !== sec) continue;
+        const pKey = String(candidate.periodKey || '').trim();
+        if (cleanHint && /^\d{4}-\d{2}$/.test(pKey) && pKey > cleanHint) continue;
+        if (!bestMatch || pKey >= bestPeriod) {
+          bestMatch = candidate;
+          bestPeriod = pKey;
+        }
+      }
+      if (bestMatch) return bestMatch;
+    }
     if (sec && canon) {
       const secMatch = effBranchesBySectorCode.get(`${sec}::${canon}`);
       if (secMatch) return secMatch;
+    }
+    if (canon && cleanHint) {
+      let bestAnySec: AuditEffBranch | undefined;
+      let bestAnyPeriod = '';
+      for (const candidate of effBranchesMap.values()) {
+        if (canonicalCompareCode(candidate.branchCode) !== canon) continue;
+        const pKey = String(candidate.periodKey || '').trim();
+        if (/^\d{4}-\d{2}$/.test(pKey) && pKey > cleanHint) continue;
+        if (!bestAnySec || pKey >= bestAnyPeriod) {
+          bestAnySec = candidate;
+          bestAnyPeriod = pKey;
+        }
+      }
+      if (bestAnySec) return bestAnySec;
     }
     return effBranchesByCode.get(code) ?? (canon ? effBranchesTrimmed.get(canon) : undefined);
   };
@@ -1488,7 +1520,7 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
     const periodBranch = isVf
       ? workbookPeriodLookup.resolve('branch', r.soldToCode, r.soldToName, r.monthKey, r.billingDate, rowSecHint)
       : undefined;
-    const flatBranch = isVf ? lookupBranch(r.soldToCode, rowSecHint) : undefined;
+    const flatBranch = isVf ? lookupBranch(r.soldToCode, rowSecHint, r.monthKey) : undefined;
     const branchDef: AuditEffBranch | undefined = periodBranch
       ? {
           branchCode: periodBranch.entityCode,
@@ -1500,6 +1532,7 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
           repCode: periodBranch.repCode,
           repName: periodBranch.repName,
           supervisorName: periodBranch.supervisorName,
+          periodKey: periodBranch.periodKey,
         }
       : flatBranch;
 
@@ -1516,7 +1549,8 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
         }
       : flatRep;
 
-    const resolvedSec = canonicalizeSectorName(r.resolvedSector || chainDef?.sectorName || '');
+    // Prioritize Branches Definition tab (`branches` / `periodBranch`) as Single Source of Truth
+    const resolvedSec = canonicalizeSectorName(branchDef?.sectorName || r.resolvedSector || chainDef?.sectorName || '');
     if (resolvedSec) seenSectorsWithSales.add(resolvedSec);
 
     if (!resolvedSec) {
@@ -1573,9 +1607,10 @@ export function computeComprehensiveAuditReport(inputs: ComprehensiveAuditInputs
       );
     }
 
+    // Prioritize Branches Definition tab supervisor over chain/rep fallback
     const resolvedSup =
-      (isValidAuditSup(chainDef?.supervisorName) ? chainDef!.supervisorName.trim() : '') ||
       (isValidAuditSup(branchDef?.supervisorName) ? branchDef!.supervisorName.trim() : '') ||
+      (isValidAuditSup(chainDef?.supervisorName) ? chainDef!.supervisorName.trim() : '') ||
       (isValidAuditSup(repDef?.supervisorName) ? repDef!.supervisorName.trim() : '');
     if (!resolvedSup) {
       supBucket.salesAffected++;
@@ -2615,14 +2650,88 @@ interface StagedImportPayload {
   importedUsers: Array<{ username: string; fullName: string; email: string | null; role: UserRole; allowedSectors: string[] }>;
 }
 
-const stagedImports = new Map<string, StagedImportPayload>();
+const STAGED_IMPORT_TTL_MS = 1000 * 60 * 30;
+const stagedImportsFallback = new Map<string, StagedImportPayload>();
 
-function pruneExpiredStages() {
+function ensureStagedImportsTable(db: Database.Database): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS staged_imports (
+      validation_token TEXT PRIMARY KEY,
+      filename TEXT NOT NULL DEFAULT '',
+      payload_json TEXT NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_staged_imports_expires ON staged_imports(expires_at_ms);
+  `);
+}
+
+function pruneExpiredStages(db?: Database.Database): void {
   const now = Date.now();
-  for (const [k, v] of stagedImports.entries()) {
-    if (now - v.createdAtMs > 1000 * 60 * 30) {
-      stagedImports.delete(k);
+  for (const [k, v] of stagedImportsFallback.entries()) {
+    if (now - v.createdAtMs > STAGED_IMPORT_TTL_MS) {
+      stagedImportsFallback.delete(k);
     }
+  }
+  if (db) {
+    try {
+      ensureStagedImportsTable(db);
+      db.prepare(`DELETE FROM staged_imports WHERE expires_at_ms <= ?`).run(now);
+    } catch {
+      // Ignore prune failures on read-only handles
+    }
+  }
+}
+
+function saveStagedImport(db: Database.Database | undefined, payload: StagedImportPayload): void {
+  if (db) {
+    ensureStagedImportsTable(db);
+    const expiresAtMs = payload.createdAtMs + STAGED_IMPORT_TTL_MS;
+    db.prepare(
+      `INSERT OR REPLACE INTO staged_imports (validation_token, filename, payload_json, created_at_ms, expires_at_ms)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(
+      payload.validationToken,
+      payload.filename,
+      JSON.stringify(payload),
+      payload.createdAtMs,
+      expiresAtMs
+    );
+    return;
+  }
+  stagedImportsFallback.set(payload.validationToken, payload);
+}
+
+function loadStagedImport(db: Database.Database, validationToken: string): StagedImportPayload | null {
+  pruneExpiredStages(db);
+  const now = Date.now();
+  try {
+    ensureStagedImportsTable(db);
+    const row = db
+      .prepare(
+        `SELECT payload_json FROM staged_imports WHERE validation_token = ? AND expires_at_ms > ? LIMIT 1`
+      )
+      .get(validationToken, now) as { payload_json: string } | undefined;
+    if (row?.payload_json) {
+      return JSON.parse(row.payload_json) as StagedImportPayload;
+    }
+  } catch {
+    // Fall back to in-memory map if DB storage read fails
+  }
+  const mem = stagedImportsFallback.get(validationToken);
+  if (mem && now - mem.createdAtMs <= STAGED_IMPORT_TTL_MS) {
+    return mem;
+  }
+  return null;
+}
+
+function deleteStagedImport(db: Database.Database, validationToken: string): void {
+  stagedImportsFallback.delete(validationToken);
+  try {
+    ensureStagedImportsTable(db);
+    db.prepare(`DELETE FROM staged_imports WHERE validation_token = ?`).run(validationToken);
+  } catch {
+    // Ignore cleanup errors after commit
   }
 }
 
@@ -2632,7 +2741,7 @@ export function validateExcelBuffer(
   existingPeriods: string[] = [],
   db?: Database.Database
 ): ImportValidationReport {
-  pruneExpiredStages();
+  pruneExpiredStages(db);
 
   const errors: ValidationIssue[] = [];
   const warnings: ValidationIssue[] = [];
@@ -2786,6 +2895,7 @@ export function validateExcelBuffer(
 
   const sectorTargetsTable = sheetTables.get('اهداف القطاعات');
   const explicitSectorPeriodTargetMap = new Map<string, { sectorName: string; periodKey: string; monthlyTarget: number }>();
+  let sectorTargetMissingPeriodCount = 0;
   if (sectorTargetsTable) {
     const colSector = findColumnHeader(sectorTargetsTable.headers, ['القطاع', 'اسم القطاع', 'Sector']);
     const colTarget = findColumnHeader(sectorTargetsTable.headers, ['الهدف', 'المستهدف', 'الهدف الشهري', 'Target', 'Monthly Target']);
@@ -2815,7 +2925,7 @@ export function validateExcelBuffer(
           });
         } else {
           const pKey = colTargetPeriod ? parseSalesPeriodFromCell(row[colTargetPeriod]) : '';
-          if (pKey) {
+          if (pKey && /^\d{4}-\d{2}$/.test(pKey)) {
             explicitSectorPeriodTargetMap.set(`${sName}::${pKey}`, {
               sectorName: sName,
               periodKey: pKey,
@@ -2823,6 +2933,7 @@ export function validateExcelBuffer(
             });
             sectorTargetMap.set(sName, tVal);
           } else {
+            sectorTargetMissingPeriodCount += 1;
             sectorTargetMap.set(sName, tVal);
           }
         }
@@ -5182,8 +5293,20 @@ export function validateExcelBuffer(
     comprehensiveAudit,
   };
 
+  const distinctRealIncomingMonths = periodsDetected
+    .map((p) => p.period)
+    .filter((p) => /^\d{4}-\d{2}$/.test(p));
+  if (sectorTargetMissingPeriodCount > 0 && distinctRealIncomingMonths.length > 1) {
+    warnings.push({
+      severity: 'warning',
+      sheet: 'اهداف القطاعات',
+      code: 'SECTOR_TARGET_MISSING_PERIOD',
+      message: `تم رصد ${sectorTargetMissingPeriodCount} صف في «اهداف القطاعات» بدون تحديد عمود الفترة (YYYY-MM) رغم وجود أكثر من شهر في الملف (${distinctRealIncomingMonths.join('، ')}). يُنصح بتحديد الشهر صراحةً لكل هدف قطاع لضمان العزل الشهري التام.`,
+    });
+  }
+
   if (canCommit) {
-    stagedImports.set(validationToken, {
+    saveStagedImport(db, {
       validationToken,
       filename,
       createdAtMs: Date.now(),
@@ -5212,7 +5335,7 @@ export function commitValidatedImport(
   validationToken: string,
   user: { id: number; fullName: string }
 ): ImportBatchHistoryItem {
-  const staged = stagedImports.get(validationToken);
+  const staged = loadStagedImport(db, validationToken);
   if (!staged) {
     throw new Error('انتهت صلاحية جلسة الفحص أو الرمز غير صالح. يرجى إعادة فحص الملف.');
   }
@@ -6152,7 +6275,9 @@ export function commitValidatedImport(
       `INSERT INTO sector_period_targets (batch_id, sector_name, period_key, monthly_target) VALUES (?, ?, ?, ?)`
     );
     for (const sp of sectorPeriodTargetMap.values()) {
-      insertSecPeriodTarget.run(batchId, sp.sectorName, sp.periodKey, sp.monthlyTarget);
+      const cleanPeriod = String(sp.periodKey || '').trim();
+      if (!/^\d{4}-\d{2}$/.test(cleanPeriod)) continue;
+      insertSecPeriodTarget.run(batchId, sp.sectorName, cleanPeriod, sp.monthlyTarget);
     }
 
     const insertChain = db.prepare(
@@ -6302,7 +6427,7 @@ export function commitValidatedImport(
   });
 
   const batch = tx();
-  stagedImports.delete(validationToken);
+  deleteStagedImport(db, validationToken);
   return batch;
 }
 

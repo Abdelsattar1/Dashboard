@@ -20,6 +20,7 @@ import {
   getSavedCommissionRules,
   getSavedRepTargetMode,
   getTimelineSeries,
+  resolveTargetPeriodKeyForWrite,
   saveCommissionRules,
   saveItemCategoryTargets,
   saveRepManualTargets,
@@ -3164,13 +3165,15 @@ function runTests() {
   saveRepManualTargets(
     netDb,
     [{ repCode: '501', repName: 'مندوب مباشر', sectorName: 'التوريد المباشر', targetValue: 110000 }],
-    adminUser
+    adminUser,
+    { periodKey: '2026-12' }
   );
   // Update (Upsert) same rep_code with a revised value -> must overwrite cleanly with 1 row
   saveRepManualTargets(
     netDb,
     [{ repCode: '501', repName: 'مندوب مباشر', sectorName: 'التوريد المباشر', targetValue: 125000 }],
-    adminUser
+    adminUser,
+    { periodKey: '2026-12' }
   );
   const manualRowCount = (netDb.prepare(`SELECT COUNT(*) AS c FROM rep_manual_targets WHERE rep_code = '501'`).get() as { c: number }).c;
   assert.equal(manualRowCount, 1, 'Repeated manual target edit must Upsert cleanly without duplicates');
@@ -3239,7 +3242,8 @@ function runTests() {
   saveRepManualTargets(
     netDb,
     [{ repCode: '501', repName: 'مندوب مباشر', sectorName: 'التوريد المباشر', targetValue: 130000 }],
-    sectorMgrDirectUser
+    sectorMgrDirectUser,
+    { periodKey: '2026-12' }
   );
   assert.equal(
     getRepsAnalytics(netDb, adminUser, { source: 'VF05N' }).find((r) => r.repCode === '501')!.target,
@@ -8080,7 +8084,149 @@ function runTests() {
 
   ssotDb.close();
 
-  console.log('All Sales BI Engine tests PASSED (61/61 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 62. Step 1 Architectural Safeguards: Strict period_key, staged_imports TTL, dynamic DB sectors
+  // ------------------------------------------------------------------
+  const ttlDb = createSeededTestDb();
+  const ttlWb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود القطاع', 'القطاع'],
+      ['S1', 'التوريد المباشر'],
+      ['S-NEW', 'قطاع تجريبي مخصص'],
+    ]),
+    'القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['القطاع', 'الهدف', 'الفترة'],
+      ['التوريد المباشر', 50000, '2026-11'],
+      ['قطاع تجريبي مخصص', 12000, '2026-11'],
+    ]),
+    'اهداف القطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود العميل', 'اسم السلسلة', 'الإدارة', 'القطاع', 'المشرف'],
+      ['C1', 'سلسلة ١', 'إدارة ١', 'التوريد المباشر', 'مشرف ١'],
+    ]),
+    'تعريف الادارات والقطاعات'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الفرع', 'اسم الفرع', 'القطاع', 'الهدف', 'كود السلسلة', 'اسم السلسلة', 'كود المندوب', 'اسم المندوب', 'المشرف'],
+      ['B1', 'فرع ١', 'التوريد المباشر', 50000, 'C1', 'سلسلة ١', 'R1', 'مندوب ١', 'مشرف ١'],
+    ]),
+    'تعريف الفروع و الاهداف'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود المندوب', 'اسم المندوب', 'القطاع', 'المشرف', 'الهدف'],
+      ['R1', 'مندوب ١', 'التوريد المباشر', 'مشرف ١', 50000],
+    ]),
+    'تعريف مندوبى البيع'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Payer', 'Sold-to Party', 'Billing Dt.', 'Sales Emp.', 'Material', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'New Net Value BT'],
+      ['D1', 'C1', 'B1', '2026-11-15', 'R1', '', 1, 140, 1000, 860],
+    ]),
+    'VF05N (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['Billing Document', 'Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T', 'Net Value Without TA'],
+      ['Z1', '2026-11-15', 'C1', 'IT1', 'R1', 1, 140, 1000, 860],
+    ]),
+    'Zsales_Price (2)'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['اسم المستخدم', 'الاسم الكامل', 'الدور', 'القطاعات'],
+      ['admin', 'مدير النظام', 'admin', 'الكل'],
+    ]),
+    'تعريف المستخدمين'
+  );
+  XLSX.utils.book_append_sheet(
+    ttlWb,
+    XLSX.utils.aoa_to_sheet([
+      ['كود الصنف', 'اسم الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+      ['IT1', 'صنف تجريبي', 'تجارى', 'مقرمشات', 'مقرمشات', 'مقرمشات'],
+    ]),
+    'تعريف الاصناف'
+  );
+  const ttlBuf = XLSX.write(ttlWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer;
+  const ttlReport = validateExcelBuffer(ttlBuf, 'TTL_Test.xlsx', [], ttlDb);
+  assert.equal(ttlReport.canCommit, true);
+  const stagedRow = ttlDb
+    .prepare(`SELECT validation_token, expires_at_ms FROM staged_imports WHERE validation_token = ?`)
+    .get(ttlReport.validationToken) as { validation_token: string; expires_at_ms: number } | undefined;
+  assert.ok(stagedRow, 'Validated import must be persisted inside staged_imports table');
+  assert.ok(stagedRow!.expires_at_ms > Date.now(), 'staged_imports row must have a future TTL expiry');
+
+  // Expired token must be rejected and pruned
+  const expiredReport = validateExcelBuffer(ttlBuf, 'Expired_Test.xlsx', [], ttlDb);
+  ttlDb.prepare(`UPDATE staged_imports SET expires_at_ms = ? WHERE validation_token = ?`).run(Date.now() - 1000, expiredReport.validationToken);
+  assert.throws(
+    () => commitValidatedImport(ttlDb, expiredReport.validationToken, { id: 1, fullName: 'مدير النظام' }),
+    /انتهت صلاحية/
+  );
+
+  // Committing valid token removes it from staged_imports and exposes custom DB sector to admin
+  commitValidatedImport(ttlDb, ttlReport.validationToken, { id: 1, fullName: 'مدير النظام' });
+  const afterCommitRow = ttlDb
+    .prepare(`SELECT validation_token FROM staged_imports WHERE validation_token = ?`)
+    .get(ttlReport.validationToken);
+  assert.equal(afterCommitRow, undefined, 'Committed staged import token must be removed from staged_imports');
+
+  const dashWithCustomSector = getDashboardSummary(ttlDb, adminUser, {
+    source: 'VF05N',
+    startDate: '2026-11-01',
+    endDate: '2026-11-30',
+  });
+  assert.ok(
+    dashWithCustomSector.sectors.some((s) => s.sectorName === 'قطاع تجريبي مخصص' && s.target === 12000),
+    'Admin dashboard must dynamically reflect custom sector rows stored in sectors/sector_period_targets'
+  );
+
+  // Zero empty period_key rows allowed in sector_period_targets
+  const emptyPeriodRows = ttlDb
+    .prepare(`SELECT COUNT(*) AS cnt FROM sector_period_targets WHERE trim(COALESCE(period_key, '')) = ''`)
+    .get() as { cnt: number };
+  assert.equal(emptyPeriodRows.cnt, 0, 'sector_period_targets must never contain empty period_key rows');
+
+  // Multi-month batch must require explicit period_key instead of writing empty global target
+  const activeTtlBatch = ttlDb.prepare(`SELECT id FROM import_batches WHERE status = 'active' LIMIT 1`).get() as { id: number };
+  ttlDb.prepare(
+    `INSERT INTO sales_records (batch_id, source_type, doc_number, billing_date, payer_code, sold_to_code, sales_value, net_sales_value, tax_value, composite_key, occurrence_index, content_hash)
+     VALUES (?, 'VF05N', 'D-DEC', '2026-12-10', 'C1', 'B1', 500, 430, 70, 'CK-DEC', 1, 'H-DEC')`
+  ).run(activeTtlBatch.id);
+  assert.throws(
+    () => resolveTargetPeriodKeyForWrite(ttlDb, activeTtlBatch.id, undefined),
+    /YYYY-MM/,
+    'Multi-month batch must require explicit period_key instead of writing empty global target'
+  );
+  assert.throws(
+    () => resolveTargetPeriodKeyForWrite(ttlDb, activeTtlBatch.id, { startDate: '2026-11-01', endDate: '2026-12-31' }),
+    /YYYY-MM/,
+    'Multi-month date range must throw instead of silently writing empty global target'
+  );
+  assert.equal(
+    resolveTargetPeriodKeyForWrite(ttlDb, activeTtlBatch.id, { periodKey: '2026-12' }),
+    '2026-12',
+    'Explicit single-month periodKey must pass cleanly'
+  );
+  ttlDb.close();
+
+  console.log('All Sales BI Engine tests PASSED (62/62 assertion groups verified).');
 }
 
 runTests();

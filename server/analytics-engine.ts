@@ -170,6 +170,33 @@ export function resolveTargetPeriodKeyForWrite(
   const startM = extractValidMonthKey(opts?.startDate);
   const endM = extractValidMonthKey(opts?.endDate);
   if (startM && endM && startM === endM) return startM;
+  if (startM && endM && startM !== endM) {
+    throw new Error('يرجى تحديد شهر واحد صريح (YYYY-MM) عند حفظ الأهداف بدلاً من نطاق متعدد الشهور لتجنب تداخل الفترات.');
+  }
+  if (endM && !startM) return endM;
+  if (startM && !endM) return startM;
+  if (!startM && !endM && batchId !== null) {
+    const months = getBatchRealMonths(db, batchId);
+    if (months.length === 1) return months[0];
+    if (months.length > 1) {
+      throw new Error(
+        `الدفعة النشطة تحتوي على أكثر من شهر (${months.join('، ')}). يرجى تمرير period_key صريح بصيغة YYYY-MM عند حفظ الأهداف لتجنب إنشاء هدف عام متداخل.`
+      );
+    }
+  }
+  return '';
+}
+
+function resolveTargetPeriodKeyForDisplay(
+  db: Database.Database,
+  batchId: number | null,
+  opts?: { startDate?: string; endDate?: string; periodKey?: string }
+): string {
+  const explicit = extractValidMonthKey(opts?.periodKey);
+  if (explicit) return explicit;
+  const startM = extractValidMonthKey(opts?.startDate);
+  const endM = extractValidMonthKey(opts?.endDate);
+  if (startM && endM && startM === endM) return startM;
   if (endM && !startM) return endM;
   if (startM && !endM) return startM;
   if (!startM && !endM && batchId !== null) {
@@ -250,15 +277,51 @@ function resolveSectorTargetsForScope(
   return result;
 }
 
-function resolveAuthorizedSectors(user: UserProfile): string[] {
+function loadActiveSectorsFromDb(db?: Database.Database, batchId?: number | null): string[] {
+  if (db) {
+    try {
+      let targetBatchId = batchId ?? null;
+      if (targetBatchId === null) {
+        const active = getActiveBatch(db);
+        targetBatchId = active?.id ?? null;
+      }
+      if (targetBatchId !== null) {
+        const rows = db
+          .prepare(`SELECT DISTINCT sector_name FROM sectors WHERE batch_id = ?`)
+          .all(targetBatchId) as Array<{ sector_name: string }>;
+        const dbSet = new Set<string>();
+        for (const r of rows) {
+          const canon = canonicalizeSectorName(r.sector_name);
+          if (canon) dbSet.add(canon);
+        }
+        if (dbSet.size > 0) {
+          const orderedOriginals = ORIGINAL_SECTORS.filter((s) => dbSet.has(s));
+          const customSectors = Array.from(dbSet).filter(
+            (s) => !(ORIGINAL_SECTORS as readonly string[]).includes(s)
+          );
+          return [...orderedOriginals, ...customSectors];
+        }
+      }
+    } catch {
+      // Fallback to baseline original sectors only if table/batch is unavailable
+    }
+  }
+  return [...ORIGINAL_SECTORS];
+}
+
+function resolveAuthorizedSectors(
+  user: UserProfile,
+  db?: Database.Database,
+  batchId?: number | null
+): string[] {
   if (user.role === 'admin') {
-    return [...ORIGINAL_SECTORS];
+    return loadActiveSectorsFromDb(db, batchId);
   }
   const normalized = (Array.isArray(user.allowedSectors) ? user.allowedSectors : [])
     .map((s) => canonicalizeSectorName(s))
     .filter(Boolean);
   if (normalized.some((s) => normalizeArabic(s) === 'الكل' || normalizeArabic(s) === 'all')) {
-    return [...ORIGINAL_SECTORS];
+    return loadActiveSectorsFromDb(db, batchId);
   }
   return Array.from(new Set(normalized));
 }
@@ -267,13 +330,14 @@ function buildScopeFilter(
   user: UserProfile,
   params: AnalyticsFilterParams,
   batchId: number,
-  alias = 'sr'
+  alias = 'sr',
+  db?: Database.Database
 ): { sql: string; args: unknown[]; authorizedSectors: string[] } {
   const conditions: string[] = [`${alias}.batch_id = ?`, `${alias}.source_type = ?`];
   const args: unknown[] = [batchId, params.source];
 
   const isAdmin = user.role === 'admin';
-  const authorizedSectors = resolveAuthorizedSectors(user);
+  const authorizedSectors = resolveAuthorizedSectors(user, db, batchId);
 
   if (!isAdmin) {
     if (authorizedSectors.length === 0) {
@@ -378,7 +442,7 @@ export function getDashboardSummary(
     };
   }
 
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
 
   const dateBounds = db
     .prepare(
@@ -454,10 +518,13 @@ export function getDashboardSummary(
     return true;
   });
 
-  // Also check any non-original sector present in data (if admin)
+  // Also check any non-original sector present in sales or DB sectors table (if authorized / admin)
   const extraSectorNames = new Set<string>();
-  for (const name of salesBySector.keys()) {
+  for (const name of [...Array.from(salesBySector.keys()), ...Array.from(targetBySector.keys())]) {
     if (!ORIGINAL_SECTORS.includes(name as (typeof ORIGINAL_SECTORS)[number])) {
+      if (user.role !== 'admin' && !scope.authorizedSectors.includes(name)) continue;
+      if (sectorFilter.mode === 'UNLINKED') continue;
+      if (sectorFilter.mode === 'MULTI' && !selectedSectorSet.has(name)) continue;
       extraSectorNames.add(name);
     }
   }
@@ -593,7 +660,7 @@ export function getDashboardSummary(
 
   // Source comparison (admin sees full batch comparison; sector user sees their authorized scope comparison across VF05N vs ZSALES)
   const buildSourceSum = (src: SalesSource) => {
-    const srcScope = buildScopeFilter(user, { ...params, source: src }, activeBatch.id);
+    const srcScope = buildScopeFilter(user, { ...params, source: src }, activeBatch.id, 'sr', db);
     const row = db
       .prepare(
         `SELECT
@@ -738,7 +805,7 @@ export function getDepartmentsChainsBreakdown(
 ): DepartmentChainRow[] {
   const activeBatch = getActiveBatch(db);
   if (!activeBatch) return [];
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
 
   const hasItemRow = db
     .prepare(`SELECT 1 AS ok FROM sales_records sr WHERE ${scope.sql} AND sr.item_code != '' LIMIT 1`)
@@ -1042,7 +1109,7 @@ export function getDepartmentsChainsBreakdown(
 
   // If the active source (e.g. VF05N) does not contain Material item codes, derive Commercial/Industrial split per (sector, unified chain) from ZSALES
   if (!sourceHasItems && params.source === 'VF05N') {
-    const zsScope = buildScopeFilter(user, { ...params, source: 'ZSALES' }, activeBatch.id);
+    const zsScope = buildScopeFilter(user, { ...params, source: 'ZSALES' }, activeBatch.id, 'sr', db);
     const zsRows = db
       .prepare(
         `SELECT
@@ -1212,7 +1279,7 @@ export function getBranchesAnalytics(
     };
   }
 
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
 
   // Get branch master & targets defined in `تعريف الفروع و الاهداف`
   const definedBranches = db
@@ -2126,7 +2193,6 @@ export function saveRepManualTargets(
   }
 
   const activeBatch = getActiveBatch(db);
-  const periodKey = resolveTargetPeriodKeyForWrite(db, activeBatch?.id ?? null, opts);
   const repSectorMap = new Map<string, string>();
   if (activeBatch) {
     const repRows = db
@@ -2151,7 +2217,23 @@ export function saveRepManualTargets(
     }
   }
 
-  const authSet = user && user.role !== 'admin' ? new Set(resolveAuthorizedSectors(user)) : null;
+  const authSet = user && user.role !== 'admin' ? new Set(resolveAuthorizedSectors(user, db, activeBatch?.id ?? null)) : null;
+  if (authSet) {
+    for (const item of targets) {
+      const rawCode = String(item.repCode || '').trim();
+      if (!rawCode || rawCode === 'UNLINKED' || rawCode === 'غير محدد') continue;
+      const repCode = normalizeCode(rawCode) || rawCode;
+      const resolvedSector =
+        repSectorMap.get(repCode) ||
+        canonicalizeSectorName(String(item.sectorName || '').trim()) ||
+        '';
+      if (!resolvedSector || !authSet.has(resolvedSector)) {
+        throw new AuthorizationError('غير مصرح لك بتعديل أهداف مندوب خارج نطاق قطاعاتك المصرح بها');
+      }
+    }
+  }
+
+  const periodKey = resolveTargetPeriodKeyForWrite(db, activeBatch?.id ?? null, opts);
   const now = new Date().toISOString();
   const savedCodes: string[] = [];
 
@@ -2204,7 +2286,7 @@ export function getRepsAnalytics(
 ): RepMetricRow[] {
   const activeBatch = getActiveBatch(db);
   if (!activeBatch) return [];
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
   const effectiveMode: RepTargetMode =
     params.targetMode === 'manual' ? 'manual' : params.targetMode === 'auto' ? 'auto' : getSavedRepTargetMode(db);
 
@@ -3020,7 +3102,7 @@ export function getItemsAnalytics(
 ): ItemMetricRow[] {
   const activeBatch = getActiveBatch(db);
   if (!activeBatch) return [];
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
 
   const itemDefs = db
     .prepare(`SELECT item_code, item_name, category_name, brand_name FROM items WHERE batch_id = ?`)
@@ -3304,7 +3386,7 @@ export function saveItemCategoryTargets(
     if (user.role !== 'sector_manager') {
       throw new AuthorizationError('صلاحية إدخال وتعديل الأهداف متاحة للأدمن ومدير القطاع أو الإدارة فقط');
     }
-    const authSet = new Set(resolveAuthorizedSectors(user));
+    const authSet = new Set(resolveAuthorizedSectors(user, db, null));
     for (const item of targets) {
       const rawSec = String(item.sectorName || '').trim();
       const parts = rawSec
@@ -3318,7 +3400,13 @@ export function saveItemCategoryTargets(
   }
 
   const activeBatch = getActiveBatch(db);
-  const batchWritePeriod = resolveTargetPeriodKeyForWrite(db, activeBatch?.id ?? null, opts);
+  let cachedBatchWritePeriod: string | null = null;
+  const getBatchWritePeriod = (): string => {
+    if (cachedBatchWritePeriod === null) {
+      cachedBatchWritePeriod = resolveTargetPeriodKeyForWrite(db, activeBatch?.id ?? null, opts);
+    }
+    return cachedBatchWritePeriod;
+  };
   const deptRules = getDepartmentManagerRules(db);
   const now = new Date().toISOString();
   const tx = db.transaction(() => {
@@ -3357,7 +3445,7 @@ export function saveItemCategoryTargets(
       }
 
       const cleanVal = Number(rawVal.toFixed(2));
-      const itemPeriod = extractValidMonthKey(item.periodKey) || batchWritePeriod;
+      const itemPeriod = extractValidMonthKey(item.periodKey) || getBatchWritePeriod();
       const key = buildItemCategoryTargetKey(sectorName, jobTitle, employeeName, categoryName, itemPeriod);
       stmt.run(key, sectorName, jobTitle, employeeName, categoryName, itemPeriod, cleanVal, now);
     }
@@ -3391,8 +3479,9 @@ export function getItemCategoriesAnalytics(
     !hasItemsInRequested && params.source === 'VF05N' ? 'ZSALES' : params.source;
 
   // Query all authorized sectors in date/source scope so multi-sector `مدير ادارة` & auto-rollups work even under single-sector filter
-  const scope = buildScopeFilter(user, { ...params, source: effectiveSource, sector: 'ALL' }, activeBatch.id);
-  const authorizedSectors = user.role === 'admin' ? [...ORIGINAL_SECTORS] : scope.authorizedSectors;
+  const scope = buildScopeFilter(user, { ...params, source: effectiveSource, sector: 'ALL' }, activeBatch.id, 'sr', db);
+  const authorizedSectors =
+    user.role === 'admin' ? loadActiveSectorsFromDb(db, activeBatch.id) : scope.authorizedSectors;
   const authSectorSet = new Set(authorizedSectors);
 
   const catSectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
@@ -3645,7 +3734,7 @@ export function getItemCategoriesAnalytics(
 
   // 3. Load Saved In-App Targets (`item_category_targets`) isolated by period and Roster-Only Role Metadata
   // NOTE: Excel `category_targets.target_value` is intentionally IGNORED! Targets come strictly from `item_category_targets`.
-  const targetWritePeriod = resolveTargetPeriodKeyForWrite(db, activeBatch.id, params);
+  const targetWritePeriod = resolveTargetPeriodKeyForDisplay(db, activeBatch.id, params);
   const resolveSavedCatTarget = loadScopedItemCategoryTargetResolver(db, activeBatch.id, params);
 
   const rawCatRoster = db
@@ -4597,7 +4686,7 @@ export function getTimelineSeries(
 ): TimelinePoint[] {
   const activeBatch = getActiveBatch(db);
   if (!activeBatch) return [];
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
 
   const rows = db
     .prepare(
@@ -4655,7 +4744,7 @@ export function getSalesTransactions(
     return { rows: [], totalCount: 0, page: 1, pageSize: 50 };
   }
 
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
   const extraConds: string[] = [scope.sql];
   const extraArgs: unknown[] = [...scope.args];
 
@@ -4775,7 +4864,7 @@ export function getReturnsBonusAnalytics(
     };
   }
 
-  const scope = buildScopeFilter(user, params, activeBatch.id);
+  const scope = buildScopeFilter(user, params, activeBatch.id, 'sr', db);
 
   const branchRows = db
     .prepare(
@@ -5301,7 +5390,7 @@ export function getCommissionsAnalytics(
     };
   }
 
-  const authorizedSectors = resolveAuthorizedSectors(user);
+  const authorizedSectors = resolveAuthorizedSectors(user, db, activeBatch.id);
   const authSet = new Set(authorizedSectors);
   const commSectorFilter = parseSectorFilter(params.sector, canonicalizeSectorName);
   const commSelectedSet = new Set(commSectorFilter.sectors);
@@ -5511,14 +5600,60 @@ export function getCommissionsAnalytics(
     if (trimR && !repDefByTrimmed.has(trimR)) repDefByTrimmed.set(trimR, r);
   }
 
-  const resolveBranch = (code: string, sectorHint?: string) => {
+  // Build period-aware branch index keyed by (branch_code + sector_name + period_key)
+  // sorted descending by period_key so latest in-scope definition wins
+  const branchPeriodsBySecCanon = new Map<string, Array<(typeof branchRows)[number]>>();
+  const branchPeriodsByCanon = new Map<string, Array<(typeof branchRows)[number]>>();
+  for (const b of branchRows) {
+    const canonB = canonicalCompareCode(b.branch_code);
+    if (!canonB) continue;
+    const sec = canonicalizeSectorName(b.sector_name);
+    if (sec) {
+      const sArr = branchPeriodsBySecCanon.get(`${sec}::${canonB}`) ?? [];
+      sArr.push(b);
+      branchPeriodsBySecCanon.set(`${sec}::${canonB}`, sArr);
+    }
+    const gArr = branchPeriodsByCanon.get(canonB) ?? [];
+    gArr.push(b);
+    branchPeriodsByCanon.set(canonB, gArr);
+  }
+  const sortDescByPeriod = (arr: Array<(typeof branchRows)[number]>) => {
+    arr.sort((a, b) => String(b.period_key || '').trim().localeCompare(String(a.period_key || '').trim()));
+  };
+  for (const arr of branchPeriodsBySecCanon.values()) sortDescByPeriod(arr);
+  for (const arr of branchPeriodsByCanon.values()) sortDescByPeriod(arr);
+
+  const pickLatestBranchRow = (
+    list: Array<(typeof branchRows)[number]> | undefined,
+    periodHint?: string
+  ): (typeof branchRows)[number] | undefined => {
+    if (!list || list.length === 0) return undefined;
+    const cleanHint = periodHint && /^\d{4}-\d{2}$/.test(periodHint) ? periodHint : '';
+    if (cleanHint) {
+      const inScope = list.find((item) => {
+        const pk = String(item.period_key || '').trim();
+        return !pk || !/^\d{4}-\d{2}$/.test(pk) || pk <= cleanHint;
+      });
+      if (inScope) return inScope;
+    }
+    return list[0];
+  };
+
+  const resolveBranch = (code: string, sectorHint?: string, periodHint?: string) => {
     const exact = normalizeCode(code) || String(code || '').trim();
     if (!exact) return undefined;
+    const canon = canonicalCompareCode(exact);
     const trimmed = stripLeadingZeros(exact);
     const sec = sectorHint ? canonicalizeSectorName(sectorHint) : '';
-    if (sec) {
+    if (sec && canon) {
+      const secMatch = pickLatestBranchRow(branchPeriodsBySecCanon.get(`${sec}::${canon}`), periodHint);
+      if (secMatch) return secMatch;
       const m = branchBySecExact.get(`${sec}::${exact}`) ?? (trimmed ? branchBySecTrimmed.get(`${sec}::${trimmed}`) : undefined);
       if (m) return m;
+    }
+    if (canon) {
+      const globalMatch = pickLatestBranchRow(branchPeriodsByCanon.get(canon), periodHint);
+      if (globalMatch) return globalMatch;
     }
     return branchByExact.get(exact) ?? branchByTrimmed.get(trimmed);
   };
@@ -5529,7 +5664,7 @@ export function getCommissionsAnalytics(
   };
 
   // Query all scoped sales records (across all authorized sectors in date/source scope)
-  const fullAuthScope = buildScopeFilter(user, { ...params, sector: 'ALL' }, activeBatch.id);
+  const fullAuthScope = buildScopeFilter(user, { ...params, sector: 'ALL' }, activeBatch.id, 'sr', db);
   const scopedSalesRows = db
     .prepare(
       `SELECT
@@ -5571,8 +5706,9 @@ export function getCommissionsAnalytics(
     const bDate = (r.billing_date || '').trim();
     const mKey = /^\d{4}-\d{2}/.test(bDate) ? bDate.slice(0, 7) : 'UNSPECIFIED';
     const rawPeriodBranch = r.branch_code ? periodIdx.resolveByPeriodOnly('branch', r.branch_code, '', mKey, bDate, r.resolved_sector) : undefined;
-    const branchDef = resolveBranch(r.branch_code, r.resolved_sector || rawPeriodBranch?.sectorName);
-    const sec = canonicalizeSectorName(r.resolved_sector || rawPeriodBranch?.sectorName || branchDef?.sector_name || '');
+    const branchDef = resolveBranch(r.branch_code, rawPeriodBranch?.sectorName || r.resolved_sector, mKey);
+    // Prioritize Branches Definition tab (`branches` / `entity_period_sectors` branch rows) as Single Source of Truth
+    const sec = canonicalizeSectorName(rawPeriodBranch?.sectorName || branchDef?.sector_name || r.resolved_sector || '');
     if (!sec) continue;
 
     if (user.role !== 'admin' && !authSet.has(sec)) continue;
@@ -5624,14 +5760,15 @@ export function getCommissionsAnalytics(
       (effPeriodBranch?.supervisorName && effPeriodBranch.supervisorName.trim() !== 'غير محدد'
         ? effPeriodBranch.supervisorName
         : '') ||
+      (branchDef && matchSec(branchDef.sector_name) && branchDef.supervisor_name.trim() !== 'غير محدد'
+        ? branchDef.supervisor_name
+        : '') ||
+      (branchDef?.supervisor_name && branchDef.supervisor_name.trim() !== 'غير محدد' ? branchDef.supervisor_name : '') ||
       (effPeriodChain?.supervisorName && effPeriodChain.supervisorName.trim() !== 'غير محدد'
         ? effPeriodChain.supervisorName
         : '') ||
       (effPeriodRep?.supervisorName && effPeriodRep.supervisorName.trim() !== 'غير محدد'
         ? effPeriodRep.supervisorName
-        : '') ||
-      (branchDef && matchSec(branchDef.sector_name) && branchDef.supervisor_name.trim() !== 'غير محدد'
-        ? branchDef.supervisor_name
         : '') ||
       (chainDef && matchSec(chainDef.sector_name) && chainDef.supervisor_name.trim() !== 'غير محدد'
         ? chainDef.supervisor_name
@@ -5639,7 +5776,6 @@ export function getCommissionsAnalytics(
       (repDef && matchSec(repDef.sector_name) && repDef.supervisor_name.trim() !== 'غير محدد'
         ? repDef.supervisor_name
         : '') ||
-      (branchDef?.supervisor_name && branchDef.supervisor_name.trim() !== 'غير محدد' ? branchDef.supervisor_name : '') ||
       (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '') ||
       (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد' ? repDef.supervisor_name : '');
     const supNorm = normalizeArabic(supName);
