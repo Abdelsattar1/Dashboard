@@ -4,10 +4,17 @@ import { isSupabaseConfigured } from './supabase-sync.ts';
 
 let authToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
+let onConnectionIssueCallback: ((message: string | null) => void) | null = null;
 
 type ApiExecutionMode = 'server' | 'client';
 let detectedMode: ApiExecutionMode | null = null;
 let detectPromise: Promise<ApiExecutionMode> | null = null;
+
+export const SERVER_UNREACHABLE_ERROR =
+  'تعذر الاتصال بالخادم حالياً. لم يتم التحويل تلقائياً إلى التخزين المحلي لحماية بياناتك. يرجى التحقق من الاتصال وإعادة المحاولة.';
+
+export const SERVER_NON_JSON_404_ERROR =
+  'الخادم أعاد استجابة غير متوقعة (404 غير بصيغة JSON). لم يتم التحويل تلقائياً إلى الوضع المحلي. يرجى التأكد من تشغيل بوابة الخادم وإعادة المحاولة.';
 
 export function setAuthToken(token: string | null) {
   if (!token && authToken) {
@@ -20,8 +27,23 @@ export function setOnUnauthorized(cb: (() => void) | null) {
   onUnauthorizedCallback = cb;
 }
 
+export function setOnConnectionIssue(cb: ((message: string | null) => void) | null) {
+  onConnectionIssueCallback = cb;
+}
+
+function notifyConnectionIssue(message: string | null) {
+  if (onConnectionIssueCallback) {
+    onConnectionIssueCallback(message);
+  }
+}
+
+function isExplicitClientModeEnabled(): boolean {
+  const flag = String(import.meta.env.VITE_LOCAL_CLIENT_MODE || '').trim().toLowerCase();
+  return isSupabaseConfigured() || flag === 'true';
+}
+
 async function resolveExecutionMode(): Promise<ApiExecutionMode> {
-  if (isSupabaseConfigured()) {
+  if (isExplicitClientModeEnabled()) {
     detectedMode = 'client';
     return 'client';
   }
@@ -36,14 +58,24 @@ async function resolveExecutionMode(): Promise<ApiExecutionMode> {
         const data = (await res.json()) as { status?: string };
         if (data && data.status === 'ok') {
           detectedMode = 'server';
+          notifyConnectionIssue(null);
           return 'server';
         }
       }
-    } catch {
-      // Static deploy or offline host -> transparently use browser-local client engine
+      const errMsg =
+        res.status === 404 && !contentType.includes('application/json')
+          ? SERVER_NON_JSON_404_ERROR
+          : SERVER_UNREACHABLE_ERROR;
+      notifyConnectionIssue(errMsg);
+      throw new Error(errMsg);
+    } catch (err) {
+      detectPromise = null;
+      const msg = err instanceof Error && (err.message === SERVER_NON_JSON_404_ERROR || err.message === SERVER_UNREACHABLE_ERROR)
+        ? err.message
+        : SERVER_UNREACHABLE_ERROR;
+      notifyConnectionIssue(msg);
+      throw new Error(msg);
     }
-    detectedMode = 'client';
-    return 'client';
   })();
 
   return detectPromise;
@@ -85,17 +117,17 @@ export async function apiRequest<T>(url: string, options: RequestInit = {}): Pro
       headers,
     });
   } catch {
-    // Fallback gracefully to browser-local engine if server becomes unreachable on static hosting
-    detectedMode = 'client';
-    return invokeClientApi<T>(url, options);
+    notifyConnectionIssue(SERVER_UNREACHABLE_ERROR);
+    throw new Error(SERVER_UNREACHABLE_ERROR);
   }
 
   const contentType = res.headers.get('content-type') || '';
   if (res.status === 404 && !contentType.includes('application/json')) {
-    // Vercel static NOT_FOUND returns non-JSON 404 -> switch transparently to client engine
-    detectedMode = 'client';
-    return invokeClientApi<T>(url, options);
+    notifyConnectionIssue(SERVER_NON_JSON_404_ERROR);
+    throw new Error(SERVER_NON_JSON_404_ERROR);
   }
+
+  notifyConnectionIssue(null);
 
   if (res.status === 401) {
     authToken = null;
@@ -144,21 +176,22 @@ export async function downloadProtectedFile(url: string, fallbackFilename: strin
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  const res = await fetch(url, { headers });
+
+  let res: Response;
+  try {
+    res = await fetch(url, { headers });
+  } catch {
+    notifyConnectionIssue(SERVER_UNREACHABLE_ERROR);
+    throw new Error(SERVER_UNREACHABLE_ERROR);
+  }
+
   const contentType = res.headers.get('content-type') || '';
   if (res.status === 404 && !contentType.includes('application/json')) {
-    detectedMode = 'client';
-    const { blob, filename } = await handleClientDownload(url, fallbackFilename, authToken);
-    const objectUrl = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = objectUrl;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objectUrl);
-    return;
+    notifyConnectionIssue(SERVER_NON_JSON_404_ERROR);
+    throw new Error(SERVER_NON_JSON_404_ERROR);
   }
+
+  notifyConnectionIssue(null);
 
   if (!res.ok) {
     let msg = `تعذر تنزيل الملف (${res.status})`;

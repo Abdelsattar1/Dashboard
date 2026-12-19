@@ -73,15 +73,10 @@ import {
 import { AuthorizationError } from './errors.ts';
 import {
   isSupabaseConfigured,
-  supabaseCheckNeedsSetup,
   supabaseCreateCompetition,
-  supabaseCreateUser,
   supabaseDeleteCompetition,
-  supabaseDeleteUser,
-  supabaseFindUserByUsername,
   supabaseInsertRuntimeError,
   supabaseListImportBatches,
-  supabaseListUsers,
   supabasePushCommittedBatch,
   supabaseRollbackToBatch,
   supabaseSaveCommissionRules,
@@ -91,7 +86,6 @@ import {
   supabaseSyncItemCategoryTargetsFromDb,
   supabaseTestConnection,
   supabaseUpdateCompetition,
-  supabaseUpdateUser,
   supabaseUpsertRepManualTargetsFromDb,
   syncSupabaseToLocalDb,
 } from './supabase-sync.ts';
@@ -211,23 +205,14 @@ export async function handleClientApiRequest<T>(
 
   if (pathname === '/api/auth/status' && method === 'GET') {
     if (useSupabase) {
-      try {
-        const sbStatus = await supabaseCheckNeedsSetup();
-        return {
-          needsSetup: sbStatus.needsSetup,
-          hasEnvPasscode: false,
-          clientMode: true,
-          supabaseConfigured: true,
-        } as T;
-      } catch (err) {
-        return {
-          needsSetup: false,
-          hasEnvPasscode: false,
-          clientMode: true,
-          supabaseConfigured: true,
-          supabaseSetupError: err instanceof Error ? err.message : 'تعذر الاتصال بـ Supabase',
-        } as T;
-      }
+      return {
+        needsSetup: false,
+        hasEnvPasscode: false,
+        clientMode: true,
+        supabaseConfigured: true,
+        supabaseSetupError:
+          'تم إيقاف قراءة جدول app_users مباشرة من المتصفح لحماية كلمات المرور. استخدم بوابة الخادم (Server API) أو Supabase Auth مع Edge Functions.',
+      } as T;
     }
 
     return {
@@ -263,23 +248,10 @@ export async function handleClientApiRequest<T>(
     const pwHash = await hashPasswordClient(cleanPass);
 
     if (useSupabase) {
-      const sbStatus = await supabaseCheckNeedsSetup();
-      if (!sbStatus.needsSetup) {
-        throw new ClientHttpError(403, 'تم إعداد حساب مدير النظام مسبقًا. يرجى تسجيل الدخول.');
-      }
-      const created = await supabaseCreateUser({
-        username: cleanUsername,
-        fullName: cleanName,
-        email: email ? String(email).trim() : null,
-        role: 'admin',
-        allowedSectors: [...ORIGINAL_SECTORS],
-        passwordHash: pwHash,
-        mustChangePassword: false,
-      });
-      await ensureCloudSynced(db, { force: true });
-      await persistClientDb();
-      const token = issueClientSessionToken(created.id);
-      return { token, user: created } as T;
+      throw new ClientHttpError(
+        403,
+        'تم إيقاف إنشاء حساب المدير مباشرة من المتصفح على Supabase لحماية جدول المستخدمين. استخدم بوابة الخادم (Server API) أو Supabase Auth.'
+      );
     }
 
     if (hasAnyAdminAccountClient(db)) {
@@ -320,38 +292,10 @@ export async function handleClientApiRequest<T>(
     }
 
     if (useSupabase) {
-      try {
-        const remoteRow = await supabaseFindUserByUsername(cleanUsername);
-        if (!remoteRow || !remoteRow.is_active) {
-          throw new ClientHttpError(401, 'بيانات الدخول غير صحيحة أو الحساب غير مفعل');
-        }
-        const ok = await verifyPasswordClient(cleanPass, remoteRow.password_hash);
-        if (!ok) {
-          throw new ClientHttpError(401, 'بيانات الدخول غير صحيحة');
-        }
-        await ensureCloudSynced(db, { force: true });
-        await persistClientDb();
-        const localUser = db.prepare('SELECT * FROM users WHERE id = ?').get(Number(remoteRow.id)) as ClientDbUserRow | undefined;
-        const profile = localUser ? mapClientUserRow(localUser) : mapClientUserRow({
-          id: Number(remoteRow.id),
-          username: remoteRow.username,
-          full_name: remoteRow.full_name,
-          email: remoteRow.email ?? null,
-          role: remoteRow.role,
-          allowed_sectors: Array.isArray(remoteRow.allowed_sectors)
-            ? JSON.stringify(remoteRow.allowed_sectors)
-            : String(remoteRow.allowed_sectors || '[]'),
-          password_hash: remoteRow.password_hash,
-          must_change_password: remoteRow.must_change_password ? 1 : 0,
-          is_active: remoteRow.is_active ? 1 : 0,
-          created_at: remoteRow.created_at,
-        });
-        const token = issueClientSessionToken(profile.id);
-        return { token, user: profile } as T;
-      } catch (err) {
-        if (err instanceof ClientHttpError) throw err;
-        throw new ClientHttpError(500, err instanceof Error ? err.message : 'تعذر تسجيل الدخول عبر Supabase');
-      }
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل التحقق من كلمات المرور عبر جدول app_users في المتصفح. يرجى تسجيل الدخول عبر بوابة الخادم (Server API) أو Supabase Auth.'
+      );
     }
 
     const row = db
@@ -400,14 +344,10 @@ export async function handleClientApiRequest<T>(
     }
     const nextHash = await hashPasswordClient(newPassword);
     if (useSupabase) {
-      const updatedUser = await supabaseUpdateUser(u.id, {
-        password_hash: nextHash,
-        must_change_password: false,
-      });
-      db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?').run(nextHash, u.id);
-      lastCloudSyncAt = Date.now();
-      await persistClientDb();
-      return { success: true, user: updatedUser } as T;
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل تعديل كلمات المرور مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Supabase Auth.'
+      );
     }
     db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?').run(nextHash, u.id);
     await persistClientDb();
@@ -936,10 +876,17 @@ export async function handleClientApiRequest<T>(
   if (pathname === '/api/users' && method === 'GET') {
     requireAdminUser(currentUser);
     if (useSupabase) {
-      const users = await supabaseListUsers();
-      return { users } as T;
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل قراءة جدول المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+      );
     }
-    const rows = db.prepare('SELECT * FROM users ORDER BY id ASC').all() as ClientDbUserRow[];
+    const rows = db
+      .prepare(
+        `SELECT id, username, full_name, email, role, allowed_sectors, must_change_password, is_active, created_at
+         FROM users ORDER BY id ASC`
+      )
+      .all() as Array<Omit<ClientDbUserRow, 'password_hash'>>;
     return { users: rows.map(mapClientUserRow) } as T;
   }
 
@@ -978,18 +925,10 @@ export async function handleClientApiRequest<T>(
     const pwHash = await hashPasswordClient(cleanPass);
 
     if (useSupabase) {
-      const created = await supabaseCreateUser({
-        username: cleanUsername,
-        fullName: cleanName,
-        email: email ? String(email).trim() : null,
-        role: cleanRole,
-        allowedSectors: sectors,
-        passwordHash: pwHash,
-        mustChangePassword: forceFirstChange,
-      });
-      await ensureCloudSynced(db, { force: true });
-      await persistClientDb();
-      return { user: created } as T;
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل إدارة المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+      );
     }
 
     const exists = db.prepare('SELECT id FROM users WHERE lower(username) = ?').get(cleanUsername);
@@ -1033,14 +972,10 @@ export async function handleClientApiRequest<T>(
 
     const nextHash = await hashPasswordClient(cleanPass);
     if (useSupabase) {
-      const updated = await supabaseUpdateUser(targetId, {
-        password_hash: nextHash,
-        must_change_password: true,
-      });
-      db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?').run(nextHash, targetId);
-      lastCloudSyncAt = Date.now();
-      await persistClientDb();
-      return { user: updated } as T;
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل إعادة تعيين كلمات المرور مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+      );
     }
 
     db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?').run(nextHash, targetId);
@@ -1121,23 +1056,10 @@ export async function handleClientApiRequest<T>(
     const nextEmail = email !== undefined ? (email ? String(email).trim() : null) : existing.email;
 
     if (useSupabase) {
-      const updatedUser = await supabaseUpdateUser(targetId, {
-        full_name: nextFullName,
-        email: nextEmail,
-        role: nextRole,
-        allowed_sectors: nextSectorsList,
-        is_active: nextActive === 1,
-        password_hash: nextHash,
-        must_change_password: nextMustChange === 1,
-      });
-      db.prepare(
-        `UPDATE users
-         SET full_name = ?, email = ?, role = ?, allowed_sectors = ?, is_active = ?, password_hash = ?, must_change_password = ?
-         WHERE id = ?`
-      ).run(nextFullName, nextEmail, nextRole, nextSectorsJson, nextActive, nextHash, nextMustChange, targetId);
-      lastCloudSyncAt = Date.now();
-      await persistClientDb();
-      return { user: updatedUser } as T;
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل تحديث المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+      );
     }
 
     db.prepare(
@@ -1158,8 +1080,10 @@ export async function handleClientApiRequest<T>(
       throw new ClientHttpError(400, 'لا يمكنك حذف حسابك النشط');
     }
     if (useSupabase) {
-      await supabaseDeleteUser(targetId);
-      lastCloudSyncAt = 0;
+      throw new ClientHttpError(
+        403,
+        'تم تعطيل حذف المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+      );
     }
     db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
     await persistClientDb();

@@ -57,7 +57,7 @@ import type {
   UnlinkedRecordRow,
   UserProfile,
 } from './types/bi';
-import { apiRequest, setAuthToken, setOnUnauthorized } from './utils/api';
+import { apiRequest, setAuthToken, setOnConnectionIssue, setOnUnauthorized } from './utils/api';
 import { formatDateTime } from './utils/format';
 import { canEditTargetsRole, getRoleShortLabel } from './utils/roles';
 
@@ -161,6 +161,7 @@ export default function App() {
   const [returnsBonusData, setReturnsBonusData] = useState<ReturnsBonusAnalyticsResponse | null>(null);
   const [commissionsData, setCommissionsData] = useState<CommissionsAnalyticsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [connectionIssue, setConnectionIssue] = useState<string | null>(null);
 
   const authorizedSectors = useMemo(() => resolveUserSectors(user), [user]);
   const userRef = useRef<UserProfile | null>(null);
@@ -275,8 +276,12 @@ export default function App() {
       const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
       setNeedsSetup(status.needsSetup);
       setSupabaseSetupError(status.supabaseSetupError || null);
-    } catch {
+      setConnectionIssue(null);
+    } catch (err) {
       setNeedsSetup(false);
+      setSupabaseSetupError(
+        err instanceof Error ? err.message : 'تعذر الاتصال بالخادم. يرجى إعادة المحاولة.'
+      );
     } finally {
       setAuthChecked(true);
     }
@@ -288,7 +293,13 @@ export default function App() {
       setTempLoginPassword('');
       checkAuthStatus();
     });
+    setOnConnectionIssue((msg) => {
+      setConnectionIssue(msg);
+    });
     checkAuthStatus();
+    return () => {
+      setOnConnectionIssue(null);
+    };
   }, [checkAuthStatus]);
 
   const buildQueryString = useCallback(() => {
@@ -646,6 +657,36 @@ export default function App() {
             )}
           </div>
         </header>
+
+        {connectionIssue && (
+          <div
+            role="alert"
+            className="bg-amber-50 border-b border-amber-200 px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+              <span className="font-semibold leading-relaxed">{connectionIssue}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => {
+                  setConnectionIssue(null);
+                  setRefreshTick((t) => t + 1);
+                }}
+                className="px-2.5 py-1 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold cursor-pointer whitespace-nowrap"
+              >
+                إعادة المحاولة
+              </button>
+              <button
+                onClick={() => setConnectionIssue(null)}
+                aria-label="إغلاق التنبيه"
+                className="p-1 text-amber-700 hover:text-amber-950 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Workspace Filter Toolbar (below header, outside Top Bar Contract) */}
         {section !== 'import-admin' && section !== 'smart-audit' && (

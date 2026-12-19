@@ -252,10 +252,16 @@ export interface SupabaseAppUserRow {
   email: string | null;
   role: string;
   allowed_sectors: string[] | string;
-  password_hash: string;
   must_change_password: boolean;
   is_active: boolean;
   created_at: string;
+}
+
+const DISABLED_BROWSER_USER_AUTH_MSG =
+  'تم تعطيل الوصول المباشر لجدول المستخدمين وكلمات المرور من المتصفح لأسباب أمنية. يرجى استخدام بوابة الخادم (Server API) أو Supabase Auth مع Edge Functions.';
+
+function createDisabledUserAccessError(): Error {
+  return new Error(DISABLED_BROWSER_USER_AUTH_MSG);
 }
 
 export function mapSupabaseUser(row: SupabaseAppUserRow): UserProfile {
@@ -292,7 +298,7 @@ export async function supabaseTestConnection(): Promise<{ ok: boolean; userCount
     };
   }
   const sb = getSupabaseClient();
-  const { count, error } = await sb.from('app_users').select('id', { count: 'exact', head: true });
+  const { count, error } = await sb.from('import_batches').select('id', { count: 'exact', head: true });
   if (error) {
     return {
       ok: false,
@@ -302,121 +308,54 @@ export async function supabaseTestConnection(): Promise<{ ok: boolean; userCount
   }
   return {
     ok: true,
-    userCount: count ?? 0,
-    message: `تم الاتصال بنجاح بـ Supabase السحابية (${count ?? 0} مستخدم مسجل).`,
+    userCount: 0,
+    message: `تم الاتصال بنجاح بـ Supabase السحابية (${count ?? 0} دفعة بيانات مسجلة).`,
   };
 }
 
 export async function supabaseCheckNeedsSetup(): Promise<{ needsSetup: boolean }> {
-  const sb = getSupabaseClient();
-  const { data: admins, error } = await sb
-    .from('app_users')
-    .select('id')
-    .eq('role', 'admin')
-    .limit(1);
-
-  if (error) throw formatSupabaseError(error, 'تعذر التحقق من حساب المدير في Supabase');
-  return {
-    needsSetup: !admins || admins.length === 0,
-  };
+  throw createDisabledUserAccessError();
 }
 
-export async function supabaseFindUserByUsername(username: string): Promise<SupabaseAppUserRow | null> {
-  const sb = getSupabaseClient();
-  const clean = username.trim().toLowerCase();
-  const { data, error } = await sb
-    .from('app_users')
-    .select('*')
-    .ilike('username', clean)
-    .limit(1)
-    .maybeSingle();
-  if (error) throw formatSupabaseError(error, 'تعذر البحث عن المستخدم');
-  return (data as SupabaseAppUserRow | null) ?? null;
+export async function supabaseFindUserByUsername(_username: string): Promise<SupabaseAppUserRow | null> {
+  throw createDisabledUserAccessError();
 }
 
-export async function supabaseFindUserById(id: number): Promise<SupabaseAppUserRow | null> {
-  const sb = getSupabaseClient();
-  const { data, error } = await sb
-    .from('app_users')
-    .select('*')
-    .eq('id', id)
-    .limit(1)
-    .maybeSingle();
-  if (error) throw formatSupabaseError(error, 'تعذر جلب بيانات المستخدم');
-  return (data as SupabaseAppUserRow | null) ?? null;
+export async function supabaseFindUserById(_id: number): Promise<SupabaseAppUserRow | null> {
+  throw createDisabledUserAccessError();
 }
 
 export async function supabaseListUsers(): Promise<UserProfile[]> {
-  const sb = getSupabaseClient();
-  const { data, error } = await sb
-    .from('app_users')
-    .select('*')
-    .order('id', { ascending: true });
-  if (error) throw formatSupabaseError(error, 'تعذر تحميل قائمة المستخدمين');
-  return ((data || []) as SupabaseAppUserRow[]).map(mapSupabaseUser);
+  throw createDisabledUserAccessError();
 }
 
-export async function supabaseCreateUser(input: {
+export async function supabaseCreateUser(_input: {
   username: string;
   fullName: string;
   email: string | null;
   role: UserRole;
   allowedSectors: string[];
-  passwordHash: string;
   mustChangePassword: boolean;
 }): Promise<UserProfile> {
-  const sb = getSupabaseClient();
-  const { data, error } = await sb
-    .from('app_users')
-    .insert({
-      username: input.username,
-      full_name: input.fullName,
-      email: input.email,
-      role: input.role,
-      allowed_sectors: input.allowedSectors,
-      password_hash: input.passwordHash,
-      must_change_password: input.mustChangePassword,
-      is_active: true,
-      created_at: new Date().toISOString(),
-    })
-    .select('*')
-    .single();
-  if (error) {
-    if (error.code === '23505') {
-      throw new Error('اسم المستخدم مسجل بالفعل');
-    }
-    throw formatSupabaseError(error, 'تعذر إنشاء المستخدم في Supabase');
-  }
-  return mapSupabaseUser(data as SupabaseAppUserRow);
+  throw createDisabledUserAccessError();
 }
 
 export async function supabaseUpdateUser(
-  id: number,
-  patch: {
+  _id: number,
+  _patch: {
     full_name?: string;
     email?: string | null;
     role?: UserRole;
     allowed_sectors?: string[];
     is_active?: boolean;
-    password_hash?: string;
     must_change_password?: boolean;
   }
 ): Promise<UserProfile> {
-  const sb = getSupabaseClient();
-  const { data, error } = await sb
-    .from('app_users')
-    .update(patch)
-    .eq('id', id)
-    .select('*')
-    .single();
-  if (error) throw formatSupabaseError(error, 'تعذر تحديث المستخدم في Supabase');
-  return mapSupabaseUser(data as SupabaseAppUserRow);
+  throw createDisabledUserAccessError();
 }
 
-export async function supabaseDeleteUser(id: number): Promise<void> {
-  const sb = getSupabaseClient();
-  const { error } = await sb.from('app_users').delete().eq('id', id);
-  if (error) throw formatSupabaseError(error, 'تعذر حذف المستخدم من Supabase');
+export async function supabaseDeleteUser(_id: number): Promise<void> {
+  throw createDisabledUserAccessError();
 }
 
 async function fetchAllPaged<T extends { id: number }>(table: string, batchId?: number): Promise<T[]> {
@@ -514,7 +453,6 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   };
 
   const [
-    usersRes,
     catTargetsRes,
     repManualTargetsRes,
     appSettingsRes,
@@ -525,7 +463,6 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     backupsRes,
     activeBatchRes,
   ] = await Promise.all([
-    sb.from('app_users').select('*').order('id', { ascending: true }),
     fetchAllPaged<{
       id: number;
       target_key: string;
@@ -570,7 +507,6 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     sb.from('import_batches').select('*').eq('status', 'active').order('id', { ascending: false }).limit(1).maybeSingle(),
   ]);
 
-  if (usersRes.error) throw formatSupabaseError(usersRes.error, 'تعذر مزامنة المستخدمين');
   if (appSettingsRes.error && !isMissingTableError(appSettingsRes.error)) {
     throw formatSupabaseError(appSettingsRes.error, 'تعذر مزامنة إعدادات التطبيق');
   }
@@ -579,7 +515,6 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   if (backupsRes.error) throw formatSupabaseError(backupsRes.error, 'تعذر مزامنة النسخ الاحتياطية');
   if (activeBatchRes.error) throw formatSupabaseError(activeBatchRes.error, 'تعذر قراءة الدفعة النشطة من Supabase');
 
-  const remoteUsers = (usersRes.data || []) as SupabaseAppUserRow[];
   const remoteBatch = activeBatchRes.data as
     | {
         id: number;
@@ -798,28 +733,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   db.pragma('foreign_keys = OFF');
   try {
     const tx = db.transaction(() => {
-      // 1. Sync users
-      db.prepare(`DELETE FROM users`).run();
-      const insUser = db.prepare(
-        `INSERT INTO users (id, username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const u of remoteUsers) {
-        const sectorsJson = Array.isArray(u.allowed_sectors) ? JSON.stringify(u.allowed_sectors) : String(u.allowed_sectors || '[]');
-        insUser.run(
-          u.id,
-          u.username,
-          u.full_name,
-          u.email ?? null,
-          u.role,
-          sectorsJson,
-          u.password_hash,
-          u.must_change_password ? 1 : 0,
-          u.is_active ? 1 : 0,
-          u.created_at
-        );
-      }
-
+      // 1. Security: never pull remote app_users or password_hash into browser SQLite.
       // 2. Sync item_category_targets
       db.prepare(`DELETE FROM item_category_targets`).run();
       const insCatT = db.prepare(

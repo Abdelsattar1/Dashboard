@@ -90,6 +90,8 @@ export interface ClientDbUserRow {
   created_at: string;
 }
 
+export type PublicClientDbUserRow = Omit<ClientDbUserRow, 'password_hash'>;
+
 export function normalizeRoleClient(raw: unknown): UserRole {
   const val = String(raw || '').trim();
   if (val === 'admin') return 'admin';
@@ -97,7 +99,7 @@ export function normalizeRoleClient(raw: unknown): UserRole {
   return 'standard_user';
 }
 
-export function mapClientUserRow(row: ClientDbUserRow): UserProfile {
+export function mapClientUserRow(row: PublicClientDbUserRow): UserProfile {
   let allowedSectors: string[] = [];
   try {
     const parsed = JSON.parse(row.allowed_sectors);
@@ -144,8 +146,11 @@ export function resolveClientSessionUser(db: Database.Database, token: string | 
     return null;
   }
   const row = db
-    .prepare(`SELECT * FROM users WHERE id = ? AND is_active = 1`)
-    .get(sess.userId) as ClientDbUserRow | undefined;
+    .prepare(
+      `SELECT id, username, full_name, email, role, allowed_sectors, must_change_password, is_active, created_at
+       FROM users WHERE id = ? AND is_active = 1`
+    )
+    .get(sess.userId) as PublicClientDbUserRow | undefined;
   return row ? mapClientUserRow(row) : null;
 }
 

@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -95,6 +96,65 @@ function resolveServerPort(): number {
 }
 
 const PORT = resolveServerPort();
+
+function timingSafeEnvPasscodeEqual(provided: string, expected: string): boolean {
+  const a = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  const b = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+const VALIDATION_ERROR_PATTERN =
+  /(غير صالح|غير صالحة|مطلوب|انتهت صلاحية|YYYY-MM|صيغة|ورقة|عمود|فشل قراءة|مفقودة|تعدد الأشهر|لا يمكن|يجب |invalid|required|missing|must be|period_key|expired|format|duplicate|already exists)/i;
+
+function sendRouteError(
+  res: express.Response,
+  err: unknown,
+  fallbackMsg: string,
+  options?: { treatNotFoundAs404?: boolean }
+): void {
+  if (err instanceof AuthorizationError) {
+    res.status(403).json({ error: err.message });
+    return;
+  }
+
+  const errObj = err as { statusCode?: unknown; status?: unknown; code?: unknown; name?: unknown; message?: unknown } | null;
+  const explicitStatus =
+    typeof errObj?.statusCode === 'number'
+      ? errObj.statusCode
+      : typeof errObj?.status === 'number'
+        ? errObj.status
+        : null;
+  if (explicitStatus && explicitStatus >= 400 && explicitStatus < 500) {
+    res.status(explicitStatus).json({
+      error: err instanceof Error && err.message ? err.message : fallbackMsg,
+    });
+    return;
+  }
+
+  const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+  const errCode = typeof errObj?.code === 'string' ? errObj.code : '';
+  const isInternalRuntimeError =
+    errName === 'SqliteError' ||
+    errName === 'TypeError' ||
+    errName === 'ReferenceError' ||
+    errName === 'RangeError' ||
+    errCode.startsWith('SQLITE_');
+
+  if (!isInternalRuntimeError && err instanceof Error) {
+    const msg = err.message || '';
+    if (options?.treatNotFoundAs404 && /(غير موجود|not found)/i.test(msg)) {
+      res.status(404).json({ error: msg || fallbackMsg });
+      return;
+    }
+    if (VALIDATION_ERROR_PATTERN.test(msg)) {
+      res.status(400).json({ error: msg || fallbackMsg });
+      return;
+    }
+  }
+
+  console.error('[server-error]', fallbackMsg, err);
+  res.status(500).json({ error: fallbackMsg });
+}
 
 async function startServer() {
   assertProductionSessionSecret();
@@ -207,7 +267,9 @@ async function startServer() {
     }
 
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const envMatches = Boolean(envPasscode && row.role === 'admin' && cleanPass === envPasscode);
+    const envMatches = Boolean(
+      envPasscode && row.role === 'admin' && timingSafeEnvPasscodeEqual(cleanPass, envPasscode)
+    );
     const hashMatches = verifyPassword(cleanPass, row.password_hash);
 
     if (!envMatches && !hashMatches) {
@@ -308,11 +370,7 @@ async function startServer() {
       const saved = saveRepTargetMode(db, targetMode, req.user!);
       res.json({ success: true, targetMode: saved });
     } catch (err) {
-      if (err instanceof AuthorizationError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر تحديث وضع أهداف المناديب' });
+      sendRouteError(res, err, 'تعذر تحديث وضع أهداف المناديب');
     }
   });
 
@@ -331,11 +389,7 @@ async function startServer() {
       saveRepManualTargets(db, targets, req.user!, { startDate, endDate, periodKey });
       res.json({ success: true });
     } catch (err) {
-      if (err instanceof AuthorizationError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ الأهداف اليدوية للمناديب' });
+      sendRouteError(res, err, 'تعذر حفظ الأهداف اليدوية للمناديب');
     }
   });
 
@@ -372,11 +426,7 @@ async function startServer() {
       saveItemCategoryTargets(db, targets, req.user!, { startDate, endDate, periodKey });
       res.json({ success: true });
     } catch (err) {
-      if (err instanceof AuthorizationError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ أهداف الفئات' });
+      sendRouteError(res, err, 'تعذر حفظ أهداف الفئات');
     }
   });
 
@@ -390,11 +440,7 @@ async function startServer() {
       const saved = saveDepartmentManagerRules(db, body?.rules ?? body, req.user!);
       res.json({ success: true, rules: saved });
     } catch (err) {
-      if (err instanceof AuthorizationError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ قواعد مديري الإدارات' });
+      sendRouteError(res, err, 'تعذر حفظ قواعد مديري الإدارات');
     }
   });
 
@@ -466,11 +512,7 @@ async function startServer() {
       const saved = saveCommissionRules(db, body?.rules ?? body, req.user!);
       res.json({ success: true, rules: saved });
     } catch (err) {
-      if (err instanceof AuthorizationError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ قواعد العمولات' });
+      sendRouteError(res, err, 'تعذر حفظ قواعد العمولات');
     }
   });
 
@@ -519,7 +561,7 @@ async function startServer() {
       );
       res.status(201).json({ competition: created });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر إنشاء المسابقة' });
+      sendRouteError(res, err, 'تعذر إنشاء المسابقة');
     }
   });
 
@@ -550,7 +592,7 @@ async function startServer() {
       });
       res.json({ competition: updated });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر تحديث المسابقة' });
+      sendRouteError(res, err, 'تعذر تحديث المسابقة', { treatNotFoundAs404: true });
     }
   });
 
@@ -564,7 +606,7 @@ async function startServer() {
       deleteCompetition(db, compId);
       res.json({ success: true });
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : 'تعذر حذف المسابقة' });
+      sendRouteError(res, err, 'تعذر حذف المسابقة', { treatNotFoundAs404: true });
     }
   });
 
@@ -585,11 +627,7 @@ async function startServer() {
       saveCompetitionTargets(db, compId, targets, req.user!);
       res.json({ success: true });
     } catch (err) {
-      if (err instanceof AuthorizationError) {
-        res.status(403).json({ error: err.message });
-        return;
-      }
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر حفظ الأهداف الكمية' });
+      sendRouteError(res, err, 'تعذر حفظ الأهداف الكمية');
     }
   });
 
@@ -606,8 +644,7 @@ async function startServer() {
       const report = validateExcelBuffer(req.file.buffer, filename, existingPeriods, db);
       res.json(report);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'تعذر تحليل ملف Excel';
-      res.status(400).json({ error: msg });
+      sendRouteError(res, err, 'تعذر تحليل ملف Excel');
     }
   });
 
@@ -624,8 +661,7 @@ async function startServer() {
       });
       res.json({ success: true, batch });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'فشل اعتماد البيانات';
-      res.status(400).json({ error: message });
+      sendRouteError(res, err, 'فشل اعتماد البيانات');
     }
   });
 
@@ -683,7 +719,7 @@ async function startServer() {
       const restored = rollbackToBatch(db, batchId);
       res.json({ success: true, batch: restored });
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : 'تعذر استرجاع النسخة' });
+      sendRouteError(res, err, 'تعذر استرجاع النسخة', { treatNotFoundAs404: true });
     }
   });
 
@@ -997,7 +1033,7 @@ async function startServer() {
       const result = executeAutoFix(db, req.user!, actionType as AutoFixActionType, findingCode);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر تنفيذ الإصلاح التلقائي' });
+      sendRouteError(res, err, 'تعذر تنفيذ الإصلاح التلقائي');
     }
   });
 
@@ -1011,7 +1047,7 @@ async function startServer() {
       const result = rollbackAutoFix(db, req.user!, backupId);
       res.json(result);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'تعذر استعادة النسخة الاحتياطية' });
+      sendRouteError(res, err, 'تعذر استعادة النسخة الاحتياطية', { treatNotFoundAs404: true });
     }
   });
 

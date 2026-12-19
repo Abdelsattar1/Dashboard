@@ -8226,7 +8226,50 @@ function runTests() {
   );
   ttlDb.close();
 
-  console.log('All Sales BI Engine tests PASSED (62/62 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 63. Step 2 Security Hardening, Idempotent Migration & No Silent Fallback
+  // ------------------------------------------------------------------
+  const migrationSql = fs.readFileSync(
+    path.join(process.cwd(), 'supabase', 'migrations', 'step1_and_step2_security.sql'),
+    'utf8'
+  );
+  assert.ok(SUPABASE_SCHEMA_SQL.includes('CREATE TABLE IF NOT EXISTS public.staged_imports'));
+  assert.ok(SUPABASE_SCHEMA_SQL.includes('idx_staged_imports_expires'));
+  assert.ok(SUPABASE_SCHEMA_SQL.includes('chk_sector_period_targets_period_key'));
+  assert.ok(SUPABASE_SCHEMA_SQL.includes('REVOKE USAGE ON SCHEMA public FROM anon;'));
+  assert.ok(SUPABASE_SCHEMA_SQL.includes('service_role_only'));
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('TO anon, authenticated'), false, 'No RLS policy or GRANT may expose tables to anon');
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('USING (id > 0);'), false, 'No table may use anon-open USING (id > 0) read policy');
+  assert.equal(SUPABASE_SCHEMA_SQL.includes('GRANT ALL PRIVILEGES'), false);
+
+  assert.ok(migrationSql.includes('CREATE TABLE IF NOT EXISTS public.staged_imports'));
+  assert.ok(migrationSql.includes('idx_staged_imports_expires'));
+  assert.ok(migrationSql.includes('sector_period_targets'));
+  assert.ok(migrationSql.includes('service_role_only'));
+  assert.ok(migrationSql.includes("NOTIFY pgrst, 'reload schema';"));
+  assert.equal(migrationSql.includes('TO anon, authenticated'), false);
+
+  const supabaseSyncSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'supabase-sync.ts'), 'utf8');
+  const supabaseSyncCodeOnly = supabaseSyncSrc.replace(/^\s*\/\/.*$/gm, '');
+  assert.equal(supabaseSyncCodeOnly.includes("from('app_users')"), false, 'Browser supabase-sync must never query app_users directly');
+  assert.equal(supabaseSyncCodeOnly.includes('password_hash'), false, 'Browser supabase-sync must never reference password_hash');
+
+  const clientAuthSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'client-auth.ts'), 'utf8');
+  assert.equal(clientAuthSrc.includes('SELECT * FROM users'), false, 'Session resolver must not select password_hash via SELECT *');
+
+  const apiSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'api.ts'), 'utf8');
+  const clientModeAssignments = (apiSrc.match(/detectedMode\s*=\s*'client'/g) || []).length;
+  assert.equal(clientModeAssignments, 1, 'detectedMode may only become client inside explicit configuration branch');
+  assert.ok(apiSrc.includes('SERVER_UNREACHABLE_ERROR'));
+  assert.ok(apiSrc.includes('SERVER_NON_JSON_404_ERROR'));
+
+  const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+  assert.equal(serverSrc.includes('Admin@2026'), false, 'Hardcoded default password must not exist');
+  assert.ok(serverSrc.includes('timingSafeEnvPasscodeEqual'));
+  assert.ok(serverSrc.includes('function sendRouteError'));
+  assert.ok(serverSrc.includes('res.status(500).json({ error: fallbackMsg });'));
+
+  console.log('All Sales BI Engine tests PASSED (63/63 assertion groups verified).');
 }
 
 runTests();
