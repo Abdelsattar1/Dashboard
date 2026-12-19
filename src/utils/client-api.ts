@@ -37,7 +37,6 @@ import {
   commitValidatedImport,
   generateStandardTemplateWorkbook,
   getActiveSalesPeriods,
-  ORIGINAL_SECTORS,
   rollbackToBatch,
   validateExcelBuffer,
 } from '../../server/excel-engine.ts';
@@ -57,11 +56,13 @@ import type {
   UserRole,
 } from '../types/bi.ts';
 import {
+  clearActiveSupabaseSession,
   hasAnyAdminAccountClient,
   hashPasswordClient,
   issueClientSessionToken,
   mapClientUserRow,
   resolveClientSessionUser,
+  setActiveSupabaseSession,
   verifyPasswordClient,
   type ClientDbUserRow,
 } from './client-auth.ts';
@@ -73,15 +74,21 @@ import {
 import { AuthorizationError } from './errors.ts';
 import {
   isSupabaseConfigured,
+  supabaseAdminListProfiles,
+  supabaseAdminUpdateProfile,
+  supabaseChangeOwnPassword,
   supabaseCreateCompetition,
   supabaseDeleteCompetition,
+  supabaseGetCurrentSession,
   supabaseInsertRuntimeError,
+  supabaseListAvailableSectors,
   supabaseListImportBatches,
   supabasePushCommittedBatch,
   supabaseRollbackToBatch,
   supabaseSaveCommissionRules,
   supabaseSaveDepartmentManagerRules,
   supabaseSaveRepTargetMode,
+  supabaseSignInWithPassword,
   supabaseSyncCompetitionTargetsFromDb,
   supabaseSyncItemCategoryTargetsFromDb,
   supabaseTestConnection,
@@ -108,16 +115,51 @@ const parseStrictUserRole = (raw: unknown): UserRole | null => {
   return null;
 };
 
-const sanitizeSectorsInput = (raw: unknown): string[] => {
+const hasAllSectorsMarker = (list: string[]): boolean =>
+  list.some((s) => {
+    const clean = s.trim();
+    return clean === 'الكل' || clean.toLowerCase() === 'all';
+  });
+
+const getDynamicActiveSectors = (db: Database.Database): string[] => {
+  try {
+    const activeBatch = db
+      .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
+      .get() as { id: number } | undefined;
+    const rows = (
+      activeBatch
+        ? db
+            .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE batch_id = ? AND TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
+            .all(activeBatch.id)
+        : db
+            .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
+            .all()
+    ) as Array<{ sector_name: string }>;
+    return Array.from(
+      new Set(
+        rows
+          .map((r) => canonicalizeSectorName(r.sector_name))
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    );
+  } catch {
+    return [];
+  }
+};
+
+const sanitizeSectorsInput = (raw: unknown, availableSectors: string[] = []): string[] => {
   if (!Array.isArray(raw)) return [];
   const list = raw.map((s) => String(s || '').trim()).filter(Boolean);
-  if (list.some((s) => s === 'الكل' || s.toLowerCase() === 'all')) {
-    return [...ORIGINAL_SECTORS];
+  if (hasAllSectorsMarker(list)) {
+    return ['ALL'];
   }
-  const valid = list
-    .map((s) => canonicalizeSectorName(s))
-    .filter((s) => ORIGINAL_SECTORS.includes(s as (typeof ORIGINAL_SECTORS)[number]));
-  return Array.from(new Set(valid));
+  const canonical = list.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean);
+  if (availableSectors.length === 0) {
+    return Array.from(new Set(canonical));
+  }
+  const allowedSet = new Set(availableSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
+  return Array.from(new Set(canonical.filter((s) => allowedSet.has(s))));
 };
 
 const ALLOWED_AUTOFIX_ACTIONS = new Set<AutoFixActionType>([
@@ -164,7 +206,10 @@ const CLOUD_SYNC_THROTTLE_MS = 15_000;
 let lastCloudSyncAt = 0;
 let cloudSyncInFlight: Promise<void> | null = null;
 
-async function ensureCloudSynced(db: Database.Database, opts?: { force?: boolean; forceBatch?: boolean }): Promise<void> {
+async function ensureCloudSynced(
+  db: Database.Database,
+  opts?: { force?: boolean; forceBatch?: boolean; user?: UserProfile | null }
+): Promise<void> {
   if (!isSupabaseConfigured()) return;
   const now = Date.now();
   if (!opts?.force && !opts?.forceBatch && now - lastCloudSyncAt < CLOUD_SYNC_THROTTLE_MS) {
@@ -176,7 +221,12 @@ async function ensureCloudSynced(db: Database.Database, opts?: { force?: boolean
   }
   cloudSyncInFlight = (async () => {
     try {
-      await syncSupabaseToLocalDb(db, { forceBatch: opts?.forceBatch });
+      const u = opts?.user ?? null;
+      await syncSupabaseToLocalDb(db, {
+        forceBatch: opts?.forceBatch,
+        isAdmin: u ? u.role === 'admin' : undefined,
+        authorizedSectors: u ? u.allowedSectors : undefined,
+      });
       lastCloudSyncAt = Date.now();
     } finally {
       cloudSyncInFlight = null;
@@ -210,8 +260,7 @@ export async function handleClientApiRequest<T>(
         hasEnvPasscode: false,
         clientMode: true,
         supabaseConfigured: true,
-        supabaseSetupError:
-          'تم إيقاف قراءة جدول app_users مباشرة من المتصفح لحماية كلمات المرور. استخدم بوابة الخادم (Server API) أو Supabase Auth مع Edge Functions.',
+        authProvider: 'supabase',
       } as T;
     }
 
@@ -220,6 +269,7 @@ export async function handleClientApiRequest<T>(
       hasEnvPasscode: false,
       clientMode: true,
       supabaseConfigured: false,
+      authProvider: 'local',
     } as T;
   }
 
@@ -268,7 +318,7 @@ export async function handleClientApiRequest<T>(
         cleanUsername,
         cleanName,
         email ? String(email).trim() : null,
-        JSON.stringify([...ORIGINAL_SECTORS]),
+        JSON.stringify(['ALL']),
         pwHash,
         now
       );
@@ -283,24 +333,42 @@ export async function handleClientApiRequest<T>(
   }
 
   if (pathname === '/api/auth/login' && method === 'POST') {
-    const { username, password } = parseJsonBody<{ username?: string; password?: string }>(options.body);
-    const cleanUsername = String(username || '').trim().toLowerCase();
+    const { username, email, password } = parseJsonBody<{
+      username?: string;
+      email?: string;
+      password?: string;
+    }>(options.body);
+    const cleanEmailOrUser = String(email || username || '').trim().toLowerCase();
     const cleanPass = String(password || '');
 
-    if (!cleanUsername || !cleanPass) {
-      throw new ClientHttpError(400, 'يرجى إدخال اسم المستخدم وكلمة المرور');
+    if (!cleanEmailOrUser || !cleanPass) {
+      throw new ClientHttpError(
+        400,
+        useSupabase
+          ? 'يرجى إدخال البريد الإلكتروني وكلمة المرور'
+          : 'يرجى إدخال اسم المستخدم وكلمة المرور'
+      );
     }
 
     if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل التحقق من كلمات المرور عبر جدول app_users في المتصفح. يرجى تسجيل الدخول عبر بوابة الخادم (Server API) أو Supabase Auth.'
-      );
+      try {
+        const { accessToken, user } = await supabaseSignInWithPassword(cleanEmailOrUser, cleanPass);
+        setActiveSupabaseSession(accessToken, user);
+        lastCloudSyncAt = 0;
+        if (user.role === 'admin' || user.allowedSectors.length > 0) {
+          await ensureCloudSynced(db, { force: true, user });
+          await persistClientDb();
+        }
+        return { token: accessToken, user } as T;
+      } catch (err) {
+        if (err instanceof ClientHttpError) throw err;
+        throw new ClientHttpError(401, err instanceof Error ? err.message : 'تعذر تسجيل الدخول عبر Supabase Auth');
+      }
     }
 
     const row = db
       .prepare('SELECT * FROM users WHERE lower(username) = ?')
-      .get(cleanUsername) as ClientDbUserRow | undefined;
+      .get(cleanEmailOrUser) as ClientDbUserRow | undefined;
 
     if (!row || row.is_active !== 1) {
       throw new ClientHttpError(401, 'بيانات الدخول غير صحيحة أو الحساب غير مفعل');
@@ -316,13 +384,29 @@ export async function handleClientApiRequest<T>(
     return { token, user: profile } as T;
   }
 
-  if (useSupabase && method === 'GET' && !pathname.startsWith('/api/admin/supabase-status')) {
-    await ensureCloudSynced(db);
+  let currentUser = resolveClientSessionUser(db, authToken);
+  if (useSupabase && !currentUser) {
+    const activeSess = await supabaseGetCurrentSession();
+    if (activeSess) {
+      setActiveSupabaseSession(activeSess.accessToken, activeSess.user);
+      currentUser = activeSess.user;
+    }
   }
 
-  const currentUser = resolveClientSessionUser(db, authToken);
+  if (useSupabase && currentUser && method === 'GET' && !pathname.startsWith('/api/admin/supabase-status') && !pathname.startsWith('/api/auth/')) {
+    await ensureCloudSynced(db, { user: currentUser });
+  }
 
   if (pathname === '/api/auth/me' && method === 'GET') {
+    if (useSupabase) {
+      const activeSess = await supabaseGetCurrentSession();
+      if (!activeSess) {
+        clearActiveSupabaseSession(authToken);
+        throw new ClientHttpError(401, 'انتهت صلاحية الجلسة. يرجى تسجيل الدخول مرة أخرى.');
+      }
+      setActiveSupabaseSession(activeSess.accessToken, activeSess.user);
+      return { user: activeSess.user } as T;
+    }
     const u = requireUser(currentUser);
     return { user: u } as T;
   }
@@ -335,6 +419,10 @@ export async function handleClientApiRequest<T>(
     if (!newPassword || newPassword.length < 8) {
       throw new ClientHttpError(400, 'كلمة المرور الجديدة يجب أن لا تقل عن 8 أحرف');
     }
+    if (useSupabase) {
+      await supabaseChangeOwnPassword(newPassword);
+      return { success: true, user: u } as T;
+    }
     const row = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id) as ClientDbUserRow | undefined;
     if (!row || !(await verifyPasswordClient(String(currentPassword || ''), row.password_hash))) {
       throw new ClientHttpError(400, 'كلمة المرور الحالية غير صحيحة');
@@ -343,15 +431,14 @@ export async function handleClientApiRequest<T>(
       throw new ClientHttpError(400, 'كلمة المرور الجديدة يجب أن تختلف عن كلمة المرور المبدئية');
     }
     const nextHash = await hashPasswordClient(newPassword);
-    if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل تعديل كلمات المرور مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Supabase Auth.'
-      );
-    }
     db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?').run(nextHash, u.id);
     await persistClientDb();
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id) as ClientDbUserRow;
+    const updated = db
+      .prepare(
+        `SELECT id, username, full_name, email, role, allowed_sectors, must_change_password, is_active, created_at
+         FROM users WHERE id = ?`
+      )
+      .get(u.id) as Omit<ClientDbUserRow, 'password_hash'>;
     return { success: true, user: mapClientUserRow(updated) } as T;
   }
 
@@ -872,14 +959,36 @@ export async function handleClientApiRequest<T>(
     }
   }
 
+  // ==================== DYNAMIC SECTORS ====================
+  if (pathname === '/api/sectors' && method === 'GET') {
+    const u = requireUser(currentUser);
+    if (useSupabase) {
+      const remoteSectors = await supabaseListAvailableSectors();
+      if (u.role === 'admin' || hasAllSectorsMarker(u.allowedSectors)) {
+        return { sectors: remoteSectors } as T;
+      }
+      const userSet = new Set(u.allowedSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
+      const intersected = remoteSectors.filter((s) => userSet.has(canonicalizeSectorName(s).trim()));
+      return { sectors: intersected.length > 0 ? intersected : Array.from(userSet) } as T;
+    }
+    const localSectors = getDynamicActiveSectors(db);
+    if (u.role === 'admin' || hasAllSectorsMarker(u.allowedSectors)) {
+      return { sectors: localSectors } as T;
+    }
+    const userSet = new Set(u.allowedSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
+    const intersected = localSectors.filter((s) => userSet.has(canonicalizeSectorName(s).trim()));
+    return { sectors: intersected.length > 0 ? intersected : Array.from(userSet) } as T;
+  }
+
   // ==================== USER MANAGEMENT ====================
   if (pathname === '/api/users' && method === 'GET') {
     requireAdminUser(currentUser);
     if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل قراءة جدول المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
-      );
+      const [users, availableSectors] = await Promise.all([
+        supabaseAdminListProfiles(),
+        supabaseListAvailableSectors(),
+      ]);
+      return { users, availableSectors } as T;
     }
     const rows = db
       .prepare(
@@ -887,7 +996,7 @@ export async function handleClientApiRequest<T>(
          FROM users ORDER BY id ASC`
       )
       .all() as Array<Omit<ClientDbUserRow, 'password_hash'>>;
-    return { users: rows.map(mapClientUserRow) } as T;
+    return { users: rows.map(mapClientUserRow), availableSectors: getDynamicActiveSectors(db) } as T;
   }
 
   if (pathname === '/api/users' && method === 'POST') {
@@ -917,7 +1026,8 @@ export async function handleClientApiRequest<T>(
       throw new ClientHttpError(400, 'كلمة المرور المبدئية يجب أن لا تقل عن 8 أحرف');
     }
 
-    const sectors = cleanRole === 'admin' ? [...ORIGINAL_SECTORS] : sanitizeSectorsInput(allowedSectors);
+    const availableSectors = getDynamicActiveSectors(db);
+    const sectors = cleanRole === 'admin' ? ['ALL'] : sanitizeSectorsInput(allowedSectors, availableSectors);
     if (cleanRole !== 'admin' && sectors.length === 0) {
       throw new ClientHttpError(400, 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم');
     }
@@ -988,6 +1098,44 @@ export async function handleClientApiRequest<T>(
   if (userPatchMatch && method === 'PATCH') {
     const admin = requireAdminUser(currentUser);
     const targetId = Number(userPatchMatch[1]);
+    if (useSupabase) {
+      const profiles = await supabaseAdminListProfiles();
+      const targetProfile = profiles.find((p) => p.id === targetId);
+      if (!targetProfile || !targetProfile.authUid) {
+        throw new ClientHttpError(404, 'ملف المستخدم غير موجود');
+      }
+      const { fullName, role, allowedSectors, isActive } = parseJsonBody<{
+        fullName?: string;
+        role?: string;
+        allowedSectors?: string[];
+        isActive?: boolean;
+      }>(options.body);
+      let nextRole: UserRole = targetProfile.role;
+      if (role !== undefined) {
+        const parsed = parseStrictUserRole(role);
+        if (!parsed) throw new ClientHttpError(400, 'الدور الوظيفي المحدد غير صالح');
+        nextRole = parsed;
+      }
+      const nextActive = typeof isActive === 'boolean' ? isActive : targetProfile.isActive;
+      if (targetId === admin.id && (nextRole !== 'admin' || !nextActive)) {
+        throw new ClientHttpError(400, 'لا يمكنك تعطيل حسابك أو خفض صلاحيتك أثناء تسجيل الدخول');
+      }
+      let nextSectorsList = targetProfile.allowedSectors;
+      if (nextRole === 'admin') {
+        nextSectorsList = ['ALL'];
+      } else if (allowedSectors !== undefined) {
+        const availableSectors = await supabaseListAvailableSectors();
+        nextSectorsList = sanitizeSectorsInput(allowedSectors, availableSectors);
+      }
+      const updated = await supabaseAdminUpdateProfile(targetProfile.authUid, {
+        fullName: fullName ? String(fullName).trim() : undefined,
+        role: nextRole,
+        allowedSectors: nextSectorsList,
+        isActive: nextActive,
+      });
+      return { user: updated } as T;
+    }
+
     const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as ClientDbUserRow | undefined;
     if (!existing) throw new ClientHttpError(404, 'المستخدم غير موجود');
 
@@ -1018,18 +1166,19 @@ export async function handleClientApiRequest<T>(
       throw new ClientHttpError(400, 'لا يمكنك تعطيل حسابك أو خفض صلاحيتك أثناء تسجيل الدخول');
     }
 
+    const availableSectors = getDynamicActiveSectors(db);
     let nextSectorsList: string[] = [];
     if (nextRole === 'admin') {
-      nextSectorsList = [...ORIGINAL_SECTORS];
+      nextSectorsList = ['ALL'];
     } else if (allowedSectors !== undefined) {
-      const cleaned = sanitizeSectorsInput(allowedSectors);
+      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors);
       if (cleaned.length === 0) throw new ClientHttpError(400, 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم');
       nextSectorsList = cleaned;
     } else {
       let existingList: string[] = [];
       try {
         const parsed = JSON.parse(existing.allowed_sectors);
-        if (Array.isArray(parsed)) existingList = sanitizeSectorsInput(parsed);
+        if (Array.isArray(parsed)) existingList = sanitizeSectorsInput(parsed, availableSectors);
       } catch {
         existingList = [];
       }

@@ -42,9 +42,15 @@ import { SUPABASE_SCHEMA_SQL } from '../utils/supabase-sql';
 import { subscribeSupabaseSyncProgress } from '../utils/supabase-sync';
 import { ComprehensiveAuditPanel } from './ComprehensiveAuditPanel';
 
-const ALL_SECTORS = ['التوريد المباشر', 'التوريد المركزي', 'التوب ريتيل', 'الجيش'] as const;
-
 export type ImportAdminSubTab = 'import' | 'history' | 'users' | 'supabase' | 'export';
+
+function isAllSectorsMarker(list: string[] | undefined): boolean {
+  if (!Array.isArray(list)) return false;
+  return list.some((s) => {
+    const clean = String(s || '').trim();
+    return clean === 'الكل' || clean.toLowerCase() === 'all';
+  });
+}
 
 function generateTempPassword(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$';
@@ -55,12 +61,14 @@ function generateTempPassword(): string {
 
 interface ImportAdminViewProps {
   currentUser: UserProfile;
+  availableSectors?: string[];
   initialTab?: ImportAdminSubTab;
   onDataUpdated: () => void;
 }
 
 export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   currentUser,
+  availableSectors: propAvailableSectors = [],
   initialTab = 'import',
   onDataUpdated,
 }) => {
@@ -86,6 +94,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
 
   // Users state
   const [users, setUsers] = useState<UserProfile[]>([]);
+  const [dynamicSectors, setDynamicSectors] = useState<string[]>(propAvailableSectors);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [userError, setUserError] = useState<string | null>(null);
   const [userSuccess, setUserSuccess] = useState<string | null>(null);
@@ -93,7 +102,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
   const [newFullName, setNewFullName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('standard_user');
-  const [newSectors, setNewSectors] = useState<string[]>(['التوريد المباشر']);
+  const [newSectors, setNewSectors] = useState<string[]>([]);
   const [newPassword, setNewPassword] = useState('');
   const [newMustChangePassword, setNewMustChangePassword] = useState(true);
   const [showNewPassword, setShowNewPassword] = useState(false);
@@ -126,11 +135,23 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (propAvailableSectors.length > 0) {
+      setDynamicSectors(propAvailableSectors);
+    }
+  }, [propAvailableSectors]);
+
   const loadUsers = async () => {
     setLoadingUsers(true);
     try {
-      const res = await apiRequest<{ users?: UserProfile[] }>('/api/users');
+      const res = await apiRequest<{ users?: UserProfile[]; availableSectors?: string[] }>('/api/users');
       setUsers(Array.isArray(res?.users) ? res.users : []);
+      if (Array.isArray(res?.availableSectors)) {
+        const cleaned = Array.from(
+          new Set(res.availableSectors.map((s) => String(s || '').trim()).filter(Boolean))
+        );
+        setDynamicSectors(cleaned);
+      }
     } catch {
       setUsers([]);
     } finally {
@@ -289,7 +310,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
           fullName: newFullName,
           email: newEmail || undefined,
           role: newRole,
-          allowedSectors: newRole === 'admin' ? [...ALL_SECTORS] : newSectors,
+          allowedSectors: newRole === 'admin' ? ['ALL'] : newSectors,
           password: newPassword,
           mustChangePassword: newMustChangePassword,
         }),
@@ -305,7 +326,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
       setNewPassword('');
       setNewMustChangePassword(true);
       setNewRole('standard_user');
-      setNewSectors(['التوريد المباشر']);
+      setNewSectors([]);
       await loadUsers();
     } catch (err) {
       setUserError(err instanceof Error ? err.message : 'تعذر إنشاء المستخدم');
@@ -351,7 +372,7 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
         body: JSON.stringify({
           fullName: editFullName.trim() || undefined,
           role: editRole,
-          allowedSectors: editRole === 'admin' ? [...ALL_SECTORS] : editSectors,
+          allowedSectors: editRole === 'admin' ? ['ALL'] : editSectors,
           newPassword: editPassword || undefined,
         }),
       });
@@ -1415,17 +1436,23 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">القطاعات المصرح بها</label>
                   <div className="space-y-1.5">
-                    {ALL_SECTORS.map((sec) => (
-                      <label key={sec} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={newSectors.includes(sec)}
-                          onChange={() => toggleSectorInList(newSectors, setNewSectors, sec)}
-                          className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-                        />
-                        <span>{sec}</span>
-                      </label>
-                    ))}
+                    {dynamicSectors.length === 0 ? (
+                      <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-2">
+                        لا توجد قطاعات مسجّلة في الدفعة النشطة حالياً. قم باستيراد ملف Excel يحتوي على ورقة القطاعات أولاً.
+                      </p>
+                    ) : (
+                      dynamicSectors.map((sec) => (
+                        <label key={sec} className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={newSectors.includes(sec)}
+                            onChange={() => toggleSectorInList(newSectors, setNewSectors, sec)}
+                            className="rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                          />
+                          <span>{sec}</span>
+                        </label>
+                      ))
+                    )}
                   </div>
                 </div>
               )}
@@ -1538,8 +1565,8 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                             {getRoleLabel(u.role)}
                           </td>
                           <td className="py-3 px-4 text-slate-600">
-                            {u.role === 'admin'
-                              ? 'جميع القطاعات'
+                            {u.role === 'admin' || isAllSectorsMarker(u.allowedSectors)
+                              ? 'جميع القطاعات (ALL)'
                               : (Array.isArray(u.allowedSectors) ? u.allowedSectors.join(' · ') : '') || 'لا يوجد'}
                           </td>
                           <td className="py-3 px-4">
@@ -1574,9 +1601,12 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                                     setEditFullName(u.fullName);
                                     setEditRole(u.role);
                                     setEditSectors(
-                                      Array.isArray(u.allowedSectors) && u.allowedSectors.length > 0
-                                        ? u.allowedSectors
-                                        : ['التوريد المباشر']
+                                      Array.isArray(u.allowedSectors)
+                                        ? u.allowedSectors.filter((s) => {
+                                            const clean = String(s || '').trim();
+                                            return clean !== '' && clean !== 'الكل' && clean.toLowerCase() !== 'all';
+                                          })
+                                        : []
                                     );
                                     setEditPassword('');
                                   }
@@ -1685,16 +1715,22 @@ export const ImportAdminView: React.FC<ImportAdminViewProps> = ({
                                 </div>
                                 {editRole !== 'admin' && (
                                   <div className="flex flex-wrap items-center gap-3">
-                                    {ALL_SECTORS.map((sec) => (
-                                      <label key={sec} className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
-                                        <input
-                                          type="checkbox"
-                                          checked={editSectors.includes(sec)}
-                                          onChange={() => toggleSectorInList(editSectors, setEditSectors, sec)}
-                                        />
-                                        <span>{sec}</span>
-                                      </label>
-                                    ))}
+                                    {Array.from(new Set([...dynamicSectors, ...editSectors])).length === 0 ? (
+                                      <span className="text-[11px] text-amber-700">
+                                        لا توجد قطاعات متاحة في جدول sectors بعد.
+                                      </span>
+                                    ) : (
+                                      Array.from(new Set([...dynamicSectors, ...editSectors])).map((sec) => (
+                                        <label key={sec} className="flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={editSectors.includes(sec)}
+                                            onChange={() => toggleSectorInList(editSectors, setEditSectors, sec)}
+                                          />
+                                          <span>{sec}</span>
+                                        </label>
+                                      ))
+                                    )}
                                   </div>
                                 )}
                                 <div>

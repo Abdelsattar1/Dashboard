@@ -3,6 +3,7 @@ export type UserRole = 'admin' | 'sector_manager' | 'standard_user';
 
 export interface UserProfile {
   id: number;
+  authUid?: string;
   username: string;
   fullName: string;
   email: string | null;
@@ -18,6 +19,7 @@ export interface AuthStatusResponse {
   hasEnvPasscode: boolean;
   clientMode?: boolean;
   supabaseConfigured?: boolean;
+  authProvider?: 'local' | 'supabase';
   supabaseSetupError?: string;
 }
 

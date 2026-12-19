@@ -62,7 +62,6 @@ import {
   commitValidatedImport,
   generateStandardTemplateWorkbook,
   getActiveSalesPeriods,
-  ORIGINAL_SECTORS,
   rollbackToBatch,
   validateExcelBuffer,
 } from './server/excel-engine.ts';
@@ -236,7 +235,7 @@ async function startServer() {
         `INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
          VALUES (?, ?, ?, 'admin', ?, ?, 0, 1, ?)`
       )
-      .run(cleanUsername, cleanName, email ? String(email).trim() : null, JSON.stringify([...ORIGINAL_SECTORS]), pwHash, now);
+      .run(cleanUsername, cleanName, email ? String(email).trim() : null, JSON.stringify(['ALL']), pwHash, now);
 
     const createdRow = db
       .prepare('SELECT * FROM users WHERE id = ?')
@@ -730,10 +729,54 @@ async function startServer() {
     res.send(buffer);
   });
 
+  const hasAllSectorsMarker = (list: string[]): boolean =>
+    list.some((s) => {
+      const clean = s.trim();
+      return clean === 'الكل' || clean.toLowerCase() === 'all';
+    });
+
+  const getDynamicActiveSectors = (): string[] => {
+    try {
+      const activeBatch = db
+        .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
+        .get() as { id: number } | undefined;
+      const rows = (
+        activeBatch
+          ? db
+              .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE batch_id = ? AND TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
+              .all(activeBatch.id)
+          : db
+              .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
+              .all()
+      ) as Array<{ sector_name: string }>;
+      return Array.from(
+        new Set(
+          rows
+            .map((r) => canonicalizeSectorName(r.sector_name).trim())
+            .filter(Boolean)
+        )
+      );
+    } catch {
+      return [];
+    }
+  };
+
+  app.get('/api/sectors', requireAuth, (req: AuthenticatedRequest, res) => {
+    const u = req.user!;
+    const activeSectors = getDynamicActiveSectors();
+    if (u.role === 'admin' || hasAllSectorsMarker(u.allowedSectors)) {
+      res.json({ sectors: activeSectors });
+      return;
+    }
+    const userSet = new Set(u.allowedSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
+    const intersected = activeSectors.filter((s) => userSet.has(canonicalizeSectorName(s).trim()));
+    res.json({ sectors: intersected.length > 0 ? intersected : Array.from(userSet) });
+  });
+
   // ==================== USER MANAGEMENT ROUTES ====================
   app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
     const rows = db.prepare('SELECT * FROM users ORDER BY id ASC').all() as DbUserRow[];
-    res.json({ users: rows.map(mapDbUserToProfile) });
+    res.json({ users: rows.map(mapDbUserToProfile), availableSectors: getDynamicActiveSectors() });
   });
 
   const parseStrictUserRole = (raw: unknown): UserRole | null => {
@@ -743,16 +786,18 @@ async function startServer() {
     return null;
   };
 
-  const sanitizeSectorsInput = (raw: unknown): string[] => {
+  const sanitizeSectorsInput = (raw: unknown, availableSectors: string[] = []): string[] => {
     if (!Array.isArray(raw)) return [];
     const list = raw.map((s) => String(s || '').trim()).filter(Boolean);
-    if (list.some((s) => s === 'الكل' || s.toLowerCase() === 'all')) {
-      return [...ORIGINAL_SECTORS];
+    if (hasAllSectorsMarker(list)) {
+      return ['ALL'];
     }
-    const valid = list
-      .map((s) => canonicalizeSectorName(s))
-      .filter((s) => ORIGINAL_SECTORS.includes(s as (typeof ORIGINAL_SECTORS)[number]));
-    return Array.from(new Set(valid));
+    const canonical = list.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean);
+    if (availableSectors.length === 0) {
+      return Array.from(new Set(canonical));
+    }
+    const allowedSet = new Set(availableSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
+    return Array.from(new Set(canonical.filter((s) => allowedSet.has(s))));
   };
 
   app.post('/api/users', requireAuth, requireAdmin, (req, res) => {
@@ -795,7 +840,8 @@ async function startServer() {
       return;
     }
 
-    const sectors = cleanRole === 'admin' ? [...ORIGINAL_SECTORS] : sanitizeSectorsInput(allowedSectors);
+    const availableSectors = getDynamicActiveSectors();
+    const sectors = cleanRole === 'admin' ? ['ALL'] : sanitizeSectorsInput(allowedSectors, availableSectors);
     if (cleanRole !== 'admin' && sectors.length === 0) {
       res.status(400).json({ error: 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم' });
       return;
@@ -884,11 +930,12 @@ async function startServer() {
       return;
     }
 
+    const availableSectors = getDynamicActiveSectors();
     let nextSectorsJson = existing.allowed_sectors;
     if (nextRole === 'admin') {
-      nextSectorsJson = JSON.stringify([...ORIGINAL_SECTORS]);
+      nextSectorsJson = JSON.stringify(['ALL']);
     } else if (allowedSectors !== undefined) {
-      const cleaned = sanitizeSectorsInput(allowedSectors);
+      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors);
       if (cleaned.length === 0) {
         res.status(400).json({ error: 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم' });
         return;
@@ -899,7 +946,7 @@ async function startServer() {
       let existingList: string[] = [];
       try {
         const parsed = JSON.parse(existing.allowed_sectors);
-        if (Array.isArray(parsed)) existingList = sanitizeSectorsInput(parsed);
+        if (Array.isArray(parsed)) existingList = sanitizeSectorsInput(parsed, availableSectors);
       } catch {
         existingList = [];
       }

@@ -8269,7 +8269,67 @@ function runTests() {
   assert.ok(serverSrc.includes('function sendRouteError'));
   assert.ok(serverSrc.includes('res.status(500).json({ error: fallbackMsg });'));
 
-  console.log('All Sales BI Engine tests PASSED (63/63 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 64. Step 3 Supabase Auth, user_profiles Trigger, Sector RLS & LoginView
+  // ------------------------------------------------------------------
+  const authMigrationSql = fs.readFileSync(
+    path.join(process.cwd(), 'supabase', 'migrations', 'step3_supabase_auth_rls.sql'),
+    'utf8'
+  );
+  assert.ok(authMigrationSql.includes('76c8cb31-495f-44a8-b128-752e2cd9a3e2'));
+  assert.ok(authMigrationSql.includes('CREATE TABLE IF NOT EXISTS public.user_profiles'));
+  assert.ok(authMigrationSql.includes('handle_new_auth_user'));
+  assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.has_sector_access'));
+  assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.get_my_profile'));
+  assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.admin_list_user_profiles'));
+  assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.admin_update_user_profile'));
+  assert.ok(authMigrationSql.includes("NOTIFY pgrst, 'reload schema';"));
+  assert.ok(authMigrationSql.includes('has_sector_access(resolved_sector)'));
+  assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.list_available_sectors()'));
+  assert.ok(authMigrationSql.includes(`'["ALL"]'::jsonb`));
+  const authMigrationCodeOnly = authMigrationSql.replace(/^\s*--.*$/gm, '');
+  assert.equal(authMigrationCodeOnly.includes('password_hash'), false, 'Auth migration must not reference password_hash in SQL');
+  for (const hardcodedSector of ['التوريد المباشر', 'التوريد المركزي', 'التوب ريتيل', 'الجيش']) {
+    assert.equal(
+      authMigrationCodeOnly.includes(hardcodedSector),
+      false,
+      `step3_supabase_auth_rls.sql must not hardcode sector name: ${hardcodedSector}`
+    );
+  }
+
+  assert.ok(supabaseSyncSrc.includes('persistSession: true'));
+  assert.ok(supabaseSyncSrc.includes('autoRefreshToken: true'));
+  assert.ok(supabaseSyncSrc.includes('supabaseSignInWithPassword'));
+  assert.ok(supabaseSyncSrc.includes('supabaseGetCurrentSession'));
+  assert.ok(supabaseSyncSrc.includes('supabaseSignOut'));
+  assert.ok(supabaseSyncSrc.includes('supabaseFetchMyProfile'));
+  assert.ok(supabaseSyncSrc.includes('supabaseListAvailableSectors'));
+  assert.ok(supabaseSyncSrc.includes('canIncludeSector'));
+  assert.ok(supabaseSyncSrc.includes('hasWildcardSectorAccess'));
+
+  const loginViewSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'LoginView.tsx'), 'utf8');
+  assert.equal(loginViewSrc.includes('تهيئة جداول Supabase مطلوبة'), false, 'LoginView must not show old schema setup banner');
+  assert.ok(loginViewSrc.includes('البريد الإلكتروني'));
+
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('supabaseGetCurrentSession'));
+  assert.ok(appSrc.includes('supabaseSignOut'));
+  assert.ok(appSrc.includes('isPendingSectorAssignment'));
+  assert.equal(appSrc.includes('const ALL_SECTORS'), false, 'App.tsx must not hardcode ALL_SECTORS');
+  assert.ok(appSrc.includes("'/api/sectors'"));
+
+  const importAdminSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'components', 'ImportAdminView.tsx'), 'utf8');
+  assert.equal(importAdminSrc.includes('const ALL_SECTORS'), false, 'ImportAdminView.tsx must not hardcode ALL_SECTORS');
+  assert.ok(importAdminSrc.includes("allowedSectors: newRole === 'admin' ? ['ALL']"));
+  assert.ok(importAdminSrc.includes("allowedSectors: editRole === 'admin' ? ['ALL']"));
+
+  const clientApiSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'client-api.ts'), 'utf8');
+  assert.equal(clientApiSrc.includes('ORIGINAL_SECTORS'), false, 'client-api.ts must not use hardcoded ORIGINAL_SECTORS');
+  assert.ok(clientApiSrc.includes("'/api/sectors'"));
+  assert.equal(serverSrc.includes('ORIGINAL_SECTORS'), false, 'server.ts must not use hardcoded ORIGINAL_SECTORS');
+  assert.ok(serverSrc.includes("'/api/sectors'"));
+
+  console.log('All Sales BI Engine tests PASSED (64/64 assertion groups verified).');
 }
 
 runTests();

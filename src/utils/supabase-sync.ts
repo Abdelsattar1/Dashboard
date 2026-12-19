@@ -33,8 +33,9 @@ export function getSupabaseClient(): SupabaseClient {
   }
   cachedSupabase = createClient(url, anonKey, {
     auth: {
-      persistSession: false,
-      autoRefreshToken: false,
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: false,
     },
   });
   return cachedSupabase;
@@ -289,6 +290,222 @@ export function mapSupabaseUser(row: SupabaseAppUserRow): UserProfile {
   };
 }
 
+function isPermissionDeniedError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  const msg = String(err.message || '').toLowerCase();
+  return code === '42501' || msg.includes('permission denied') || msg.includes('row-level security');
+}
+
+export interface SupabaseProfileRpcRow {
+  app_user_id: number;
+  auth_uid: string;
+  username: string;
+  full_name: string;
+  email: string | null;
+  role: string;
+  allowed_sectors: string[] | string;
+  is_active: boolean;
+  created_at: string;
+}
+
+function mapAuthProfileRow(row: SupabaseProfileRpcRow): UserProfile {
+  let allowedSectors: string[] = [];
+  if (Array.isArray(row.allowed_sectors)) {
+    allowedSectors = row.allowed_sectors.map((s) => String(s)).filter(Boolean);
+  } else if (typeof row.allowed_sectors === 'string') {
+    try {
+      const parsed = JSON.parse(row.allowed_sectors);
+      if (Array.isArray(parsed)) allowedSectors = parsed.map((s) => String(s)).filter(Boolean);
+    } catch {
+      allowedSectors = [];
+    }
+  }
+  return {
+    id: Number(row.app_user_id),
+    authUid: row.auth_uid,
+    username: row.username || (row.email ? row.email.split('@')[0] : 'user'),
+    fullName: row.full_name || row.username || 'مستخدم',
+    email: row.email ?? null,
+    role: normalizeRoleClient(row.role),
+    allowedSectors,
+    isActive: Boolean(row.is_active),
+    mustChangePassword: false,
+    createdAt: row.created_at || new Date().toISOString(),
+  };
+}
+
+export async function supabaseFetchMyProfile(): Promise<UserProfile> {
+  const sb = getSupabaseClient();
+  const { data: rpcData, error: rpcError } = await sb.rpc('get_my_profile');
+  if (!rpcError && Array.isArray(rpcData) && rpcData.length > 0) {
+    return mapAuthProfileRow(rpcData[0] as SupabaseProfileRpcRow);
+  }
+  if (rpcError && !isMissingTableError(rpcError) && rpcError.code !== 'PGRST202') {
+    throw formatSupabaseError(rpcError, 'تعذر قراءة صلاحيات المستخدم من Supabase');
+  }
+
+  const { data: userData, error: userErr } = await sb.auth.getUser();
+  if (userErr || !userData.user) {
+    throw new Error('لا توجد جلسة مصادقة نشطة في Supabase Auth.');
+  }
+  const { data: profileRow, error: profileErr } = await sb
+    .from('user_profiles')
+    .select('app_user_id, auth_uid, username, full_name, email, role, allowed_sectors, is_active, created_at')
+    .eq('auth_uid', userData.user.id)
+    .maybeSingle();
+
+  if (profileErr) {
+    throw formatSupabaseError(
+      profileErr,
+      'تعذر قراءة ملف الصلاحيات. تأكد من تشغيل سكربت step3_supabase_auth_rls.sql في Supabase SQL Editor.'
+    );
+  }
+  if (!profileRow) {
+    throw new Error(
+      'حسابك مسجّل في Supabase Auth لكن لا يوجد له ملف صلاحيات في user_profiles بعد. شغّل step3_supabase_auth_rls.sql.'
+    );
+  }
+  return mapAuthProfileRow(profileRow as SupabaseProfileRpcRow);
+}
+
+export async function supabaseSignInWithPassword(
+  email: string,
+  password: string
+): Promise<{ accessToken: string; user: UserProfile }> {
+  const sb = getSupabaseClient();
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail || !password) {
+    throw new Error('يرجى إدخال البريد الإلكتروني وكلمة المرور');
+  }
+  const { data, error } = await sb.auth.signInWithPassword({
+    email: cleanEmail,
+    password,
+  });
+  if (error || !data.session?.access_token) {
+    const rawMsg = String(error?.message || '').toLowerCase();
+    if (rawMsg.includes('invalid login credentials')) {
+      throw new Error('بيانات الدخول غير صحيحة. تأكد من البريد الإلكتروني وكلمة المرور.');
+    }
+    if (rawMsg.includes('email not confirmed')) {
+      throw new Error('يرجى تأكيد البريد الإلكتروني أولاً من لوحة تحكم Supabase Auth.');
+    }
+    throw new Error(error?.message || 'تعذر تسجيل الدخول عبر Supabase Auth');
+  }
+
+  const profile = await supabaseFetchMyProfile();
+  if (!profile.isActive) {
+    await sb.auth.signOut().catch(() => {});
+    throw new Error('تم إيقاف هذا الحساب. يرجى التواصل مع مدير النظام.');
+  }
+  return {
+    accessToken: data.session.access_token,
+    user: profile,
+  };
+}
+
+export async function supabaseGetCurrentSession(): Promise<{ accessToken: string; user: UserProfile } | null> {
+  if (!isSupabaseConfigured()) return null;
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.auth.getSession();
+  if (error || !data.session?.access_token) return null;
+  try {
+    const profile = await supabaseFetchMyProfile();
+    if (!profile.isActive) {
+      await sb.auth.signOut().catch(() => {});
+      return null;
+    }
+    return {
+      accessToken: data.session.access_token,
+      user: profile,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function supabaseSignOut(): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+  const sb = getSupabaseClient();
+  await sb.auth.signOut();
+}
+
+export async function supabaseChangeOwnPassword(newPassword: string): Promise<void> {
+  const sb = getSupabaseClient();
+  const { error } = await sb.auth.updateUser({ password: newPassword });
+  if (error) throw formatSupabaseError(error, 'تعذر تحديث كلمة المرور في Supabase Auth');
+}
+
+export async function supabaseAdminListProfiles(): Promise<UserProfile[]> {
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.rpc('admin_list_user_profiles');
+  if (error) throw formatSupabaseError(error, 'تعذر تحميل ملفات المستخدمين');
+  return ((data || []) as SupabaseProfileRpcRow[]).map(mapAuthProfileRow);
+}
+
+export async function supabaseAdminUpdateProfile(
+  authUid: string,
+  patch: {
+    fullName?: string;
+    role?: UserRole;
+    allowedSectors?: string[];
+    isActive?: boolean;
+  }
+): Promise<UserProfile> {
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.rpc('admin_update_user_profile', {
+    p_auth_uid: authUid,
+    p_full_name: patch.fullName ?? null,
+    p_role: patch.role ?? null,
+    p_allowed_sectors: patch.allowedSectors ?? null,
+    p_is_active: typeof patch.isActive === 'boolean' ? patch.isActive : null,
+  });
+  if (error) throw formatSupabaseError(error, 'تعذر تحديث صلاحيات المستخدم');
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error('لم يتم العثور على ملف المستخدم المحدّث');
+  }
+  return mapAuthProfileRow(data[0] as SupabaseProfileRpcRow);
+}
+
+export async function supabaseListAvailableSectors(): Promise<string[]> {
+  if (!isSupabaseConfigured()) return [];
+  const sb = getSupabaseClient();
+  const { data, error } = await sb.rpc('list_available_sectors');
+  if (!error && Array.isArray(data)) {
+    const names = data
+      .map((row: { sector_name?: string | null }) => String(row?.sector_name || '').trim())
+      .filter(Boolean);
+    return Array.from(new Set(names));
+  }
+
+  // Fallback for environments before step3 RPC reload: read active batch sectors directly via RLS
+  const activeBatchRes = await sb
+    .from('import_batches')
+    .select('id')
+    .eq('status', 'active')
+    .order('id', { ascending: false })
+    .limit(1);
+  if (activeBatchRes.error) {
+    if (isPermissionDeniedError(activeBatchRes.error)) return [];
+    throw formatSupabaseError(activeBatchRes.error, 'تعذر تحميل قائمة القطاعات المتاحة');
+  }
+  const activeBatchId = Array.isArray(activeBatchRes.data) && activeBatchRes.data[0]
+    ? Number((activeBatchRes.data[0] as { id: number }).id)
+    : null;
+
+  let query = sb.from('sectors').select('sector_name');
+  if (activeBatchId !== null) query = query.eq('batch_id', activeBatchId);
+  const secRes = await query;
+  if (secRes.error) {
+    if (isPermissionDeniedError(secRes.error)) return [];
+    throw formatSupabaseError(secRes.error, 'تعذر تحميل قائمة القطاعات المتاحة');
+  }
+  const names = ((secRes.data || []) as Array<{ sector_name?: string | null }>)
+    .map((r) => String(r.sector_name || '').trim())
+    .filter(Boolean);
+  return Array.from(new Set(names)).sort((a, b) => a.localeCompare(b, 'ar'));
+}
+
 export async function supabaseTestConnection(): Promise<{ ok: boolean; userCount: number; message: string }> {
   if (!isSupabaseConfigured()) {
     return {
@@ -436,8 +653,30 @@ function extractMonthKey(billingDate: string | null | undefined): string {
   return 'UNSPECIFIED';
 }
 
-export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forceBatch?: boolean }): Promise<void> {
+export async function syncSupabaseToLocalDb(
+  db: Database.Database,
+  opts?: { forceBatch?: boolean; isAdmin?: boolean; authorizedSectors?: string[] }
+): Promise<void> {
   const sb = getSupabaseClient();
+  const allowedSectorSet = new Set(
+    (opts?.authorizedSectors || []).map((s) => String(s || '').trim()).filter(Boolean)
+  );
+  const hasWildcardSectorAccess = Array.from(allowedSectorSet).some(
+    (s) => s.toLowerCase() === 'all' || s === 'الكل'
+  );
+  const enforceSectorFilter = opts?.isAdmin === false && !hasWildcardSectorAccess;
+  const canIncludeSector = (sectorName: string | null | undefined): boolean => {
+    if (!enforceSectorFilter) return true;
+    if (allowedSectorSet.size === 0) return false;
+    const clean = String(sectorName || '').trim();
+    if (!clean) return false;
+    return allowedSectorSet.has(clean);
+  };
+
+  // Users without any assigned sector see an empty local snapshot instead of failing or loading unauthorized rows
+  if (enforceSectorFilter && allowedSectorSet.size === 0) {
+    return;
+  }
 
   const fetchOptionalPaged = async <T extends { id: number }>(table: string): Promise<{ ok: boolean; rows: T[] }> => {
     try {
@@ -445,7 +684,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       return { ok: true, rows };
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('جداول Supabase')) {
+      if (msg.includes('جداول Supabase') || msg.toLowerCase().includes('permission denied')) {
         return { ok: false, rows: [] };
       }
       throw err;
@@ -507,13 +746,25 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     sb.from('import_batches').select('*').eq('status', 'active').order('id', { ascending: false }).limit(1).maybeSingle(),
   ]);
 
-  if (appSettingsRes.error && !isMissingTableError(appSettingsRes.error)) {
+  if (appSettingsRes.error && !isMissingTableError(appSettingsRes.error) && !isPermissionDeniedError(appSettingsRes.error)) {
     throw formatSupabaseError(appSettingsRes.error, 'تعذر مزامنة إعدادات التطبيق');
   }
-  if (compsRes.error) throw formatSupabaseError(compsRes.error, 'تعذر مزامنة المسابقات');
-  if (errorsRes.error) throw formatSupabaseError(errorsRes.error, 'تعذر مزامنة سجل الأخطاء');
-  if (backupsRes.error) throw formatSupabaseError(backupsRes.error, 'تعذر مزامنة النسخ الاحتياطية');
+  if (compsRes.error && !isPermissionDeniedError(compsRes.error)) {
+    throw formatSupabaseError(compsRes.error, 'تعذر مزامنة المسابقات');
+  }
+  if (errorsRes.error && !isPermissionDeniedError(errorsRes.error)) {
+    throw formatSupabaseError(errorsRes.error, 'تعذر مزامنة سجل الأخطاء');
+  }
+  if (backupsRes.error && !isPermissionDeniedError(backupsRes.error)) {
+    throw formatSupabaseError(backupsRes.error, 'تعذر مزامنة النسخ الاحتياطية');
+  }
   if (activeBatchRes.error) throw formatSupabaseError(activeBatchRes.error, 'تعذر قراءة الدفعة النشطة من Supabase');
+
+  const scopedCatTargets = catTargetsRes.filter((ct) => canIncludeSector(ct.sector_name));
+  const scopedRepManualTargets = {
+    ok: repManualTargetsRes.ok,
+    rows: repManualTargetsRes.rows.filter((rt) => canIncludeSector(rt.sector_name)),
+  };
 
   const remoteBatch = activeBatchRes.data as
     | {
@@ -667,29 +918,29 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       return dedupeByKey(byBatchAsc(rows), keyFn);
     };
 
-    batchSectors = activeOnlyOrMerged(rawSectors, (s) => s.sector_name);
+    batchSectors = activeOnlyOrMerged(rawSectors, (s) => s.sector_name).filter((s) => canIncludeSector(s.sector_name));
     batchSectorPeriodTargets = rawSecPeriodTargets.ok
       ? dedupeByKey(
           byBatchAsc(rawSecPeriodTargets.rows.filter((sp) => sp.batch_id === remoteBatch.id)),
           (sp) => `${sp.sector_name}::${sp.period_key || ''}`
-        )
+        ).filter((sp) => canIncludeSector(sp.sector_name))
       : [];
-    batchChains = activeOnlyOrMerged(rawChains, (c) => c.chain_code);
+    batchChains = activeOnlyOrMerged(rawChains, (c) => c.chain_code).filter((c) => canIncludeSector(c.sector_name));
     batchBranches = activeOnlyOrMerged(
       rawBranches,
       (b) => `${b.branch_code}::${b.sector_name}::${b.period_key || ''}`
-    );
-    batchReps = activeOnlyOrMerged(rawReps, (r) => r.rep_code);
+    ).filter((b) => canIncludeSector(b.sector_name));
+    batchReps = activeOnlyOrMerged(rawReps, (r) => r.rep_code).filter((r) => canIncludeSector(r.sector_name));
     batchItems = activeOnlyOrMerged(rawItems, (it) => it.item_code);
     batchCatTargets = activeOnlyOrMerged(
       rawCatTargets,
       (ct) => `${(ct.sector_name || '').trim()}\u0000${(ct.job_title || '').trim()}\u0000${(ct.employee_name || '').trim()}\u0000${(ct.category_name || '').trim()}`
-    );
+    ).filter((ct) => canIncludeSector(ct.sector_name));
     batchEntityPeriods = rawEntityPeriods.ok
       ? activeOnlyOrMerged(
           rawEntityPeriods.rows,
           (ep) => `${ep.entity_type}\u0000${ep.entity_code}\u0000${ep.period_key}\u0000${ep.effective_from}\u0000${ep.effective_to}`
-        )
+        ).filter((ep) => canIncludeSector(ep.sector_name))
       : [];
 
     // Delta-synced sales rows carry a real composite_key and stay globally unique across (composite_key, occurrence_index),
@@ -700,6 +951,7 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
     const legacySales: typeof batchSales = [];
 
     for (const sr of byBatchAsc(rawSales)) {
+      if (!canIncludeSector(sr.resolved_sector)) continue;
       const ck = String(sr.composite_key || '').trim();
       if (ck && !ck.startsWith('LEGACY::')) {
         const occ = Number(sr.occurrence_index || 1);
@@ -733,14 +985,14 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
   db.pragma('foreign_keys = OFF');
   try {
     const tx = db.transaction(() => {
-      // 1. Security: never pull remote app_users or password_hash into browser SQLite.
-      // 2. Sync item_category_targets
+      // 1. Security: never pull remote users or password hashes into local SQLite.
+      // 2. Sync item_category_targets (scoped to user's authorized sectors)
       db.prepare(`DELETE FROM item_category_targets`).run();
       const insCatT = db.prepare(
         `INSERT INTO item_category_targets (id, target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
-      for (const ct of catTargetsRes) {
+      for (const ct of scopedCatTargets) {
         insCatT.run(
           ct.id,
           ct.target_key,
@@ -755,13 +1007,13 @@ export async function syncSupabaseToLocalDb(db: Database.Database, opts?: { forc
       }
 
       // 2b. Sync rep_manual_targets & app_settings (if tables exist in Supabase)
-      if (repManualTargetsRes.ok) {
+      if (scopedRepManualTargets.ok) {
         db.prepare(`DELETE FROM rep_manual_targets`).run();
         const insRepManual = db.prepare(
           `INSERT INTO rep_manual_targets (id, rep_code, period_key, rep_name, sector_name, target_value, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         );
-        for (const rm of repManualTargetsRes.rows) {
+        for (const rm of scopedRepManualTargets.rows) {
           insRepManual.run(
             rm.id,
             rm.rep_code,

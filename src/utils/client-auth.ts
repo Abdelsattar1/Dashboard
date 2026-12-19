@@ -2,6 +2,32 @@ import type Database from 'better-sqlite3';
 import type { UserProfile, UserRole } from '../types/bi.ts';
 
 const CLIENT_SESSIONS = new Map<string, { userId: number; exp: number }>();
+const SUPABASE_AUTH_PROFILES = new Map<string, { profile: UserProfile; exp: number }>();
+
+export function setActiveSupabaseSession(token: string, profile: UserProfile): void {
+  SUPABASE_AUTH_PROFILES.set(token, {
+    profile,
+    exp: Date.now() + 1000 * 60 * 60 * 12,
+  });
+}
+
+export function resolveActiveSupabaseSession(token: string | null): UserProfile | null {
+  if (!token) return null;
+  const entry = SUPABASE_AUTH_PROFILES.get(token);
+  if (!entry || entry.exp < Date.now()) {
+    if (entry) SUPABASE_AUTH_PROFILES.delete(token);
+    return null;
+  }
+  return entry.profile;
+}
+
+export function clearActiveSupabaseSession(token?: string | null): void {
+  if (token) {
+    SUPABASE_AUTH_PROFILES.delete(token);
+  } else {
+    SUPABASE_AUTH_PROFILES.clear();
+  }
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -140,6 +166,8 @@ export function issueClientSessionToken(userId: number): string {
 
 export function resolveClientSessionUser(db: Database.Database, token: string | null): UserProfile | null {
   if (!token) return null;
+  const sbProfile = resolveActiveSupabaseSession(token);
+  if (sbProfile) return sbProfile;
   const sess = CLIENT_SESSIONS.get(token);
   if (!sess || sess.exp < Date.now()) {
     if (sess) CLIENT_SESSIONS.delete(token);
@@ -157,5 +185,6 @@ export function resolveClientSessionUser(db: Database.Database, token: string | 
 export function revokeClientSessionToken(token: string | null): void {
   if (token) {
     CLIENT_SESSIONS.delete(token);
+    clearActiveSupabaseSession(token);
   }
 }

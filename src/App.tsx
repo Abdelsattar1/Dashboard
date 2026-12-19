@@ -58,8 +58,10 @@ import type {
   UserProfile,
 } from './types/bi';
 import { apiRequest, setAuthToken, setOnConnectionIssue, setOnUnauthorized } from './utils/api';
+import { setActiveSupabaseSession } from './utils/client-auth';
 import { formatDateTime } from './utils/format';
 import { canEditTargetsRole, getRoleShortLabel } from './utils/roles';
+import { isSupabaseConfigured, supabaseGetCurrentSession, supabaseSignOut } from './utils/supabase-sync';
 
 type NavSection =
   | 'dashboard'
@@ -75,7 +77,6 @@ type NavSection =
   | 'import-admin'
   | 'smart-audit';
 
-const ALL_SECTORS = ['التوريد المباشر', 'التوريد المركزي', 'التوب ريتيل', 'الجيش'];
 const EMPTY_SECTORS: SectorMetricRow[] = [];
 const EMPTY_AGGREGATIONS: AggregationMetricRow[] = [];
 const EMPTY_CHAINS: DepartmentChainRow[] = [];
@@ -83,14 +84,21 @@ const EMPTY_BRANCHES: BranchMetricRow[] = [];
 const EMPTY_UNLINKED: UnlinkedRecordRow[] = [];
 const EMPTY_ITEM_ROWS: ItemCategoryAnalysisRow[] = [];
 
-function resolveUserSectors(u: UserProfile | null): string[] {
+function hasWildcardSector(sectors: string[] | undefined): boolean {
+  if (!Array.isArray(sectors)) return false;
+  return sectors.some((s) => {
+    const clean = String(s || '').trim();
+    return clean === 'الكل' || clean.toLowerCase() === 'all';
+  });
+}
+
+function resolveUserSectors(u: UserProfile | null, dynamicSectors: string[] = []): string[] {
   if (!u) return [];
-  if (u.role === 'admin') return ALL_SECTORS;
-  const raw = Array.isArray(u.allowedSectors) ? u.allowedSectors : [];
-  if (raw.some((s) => s.trim() === 'الكل' || s.trim().toLowerCase() === 'all')) {
-    return ALL_SECTORS;
+  if (u.role === 'admin' || hasWildcardSector(u.allowedSectors)) {
+    return Array.from(new Set(dynamicSectors.map((s) => s.trim()).filter(Boolean)));
   }
-  return Array.from(new Set(raw.filter((s) => ALL_SECTORS.includes(s))));
+  const raw = Array.isArray(u.allowedSectors) ? u.allowedSectors : [];
+  return Array.from(new Set(raw.map((s) => String(s || '').trim()).filter(Boolean)));
 }
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.FC<{ className?: string }>; adminOnly?: boolean }> = [
@@ -111,6 +119,9 @@ const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.FC<{ classNa
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
+  const [authProvider, setAuthProvider] = useState<'local' | 'supabase'>(
+    isSupabaseConfigured() ? 'supabase' : 'local'
+  );
   const [supabaseSetupError, setSupabaseSetupError] = useState<string | null>(null);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [tempLoginPassword, setTempLoginPassword] = useState('');
@@ -160,10 +171,14 @@ export default function App() {
   const [timelineData, setTimelineData] = useState<TimelinePoint[]>([]);
   const [returnsBonusData, setReturnsBonusData] = useState<ReturnsBonusAnalyticsResponse | null>(null);
   const [commissionsData, setCommissionsData] = useState<CommissionsAnalyticsResponse | null>(null);
+  const [availableSectors, setAvailableSectors] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [connectionIssue, setConnectionIssue] = useState<string | null>(null);
 
-  const authorizedSectors = useMemo(() => resolveUserSectors(user), [user]);
+  const authorizedSectors = useMemo(
+    () => resolveUserSectors(user, availableSectors),
+    [user, availableSectors]
+  );
   const userRef = useRef<UserProfile | null>(null);
   userRef.current = user;
   const activeTabLabelRef = useRef<string>('لوحة المعلومات الرئيسية');
@@ -275,8 +290,23 @@ export default function App() {
     try {
       const status = await apiRequest<AuthStatusResponse>('/api/auth/status');
       setNeedsSetup(status.needsSetup);
+      setAuthProvider(status.authProvider || (isSupabaseConfigured() ? 'supabase' : 'local'));
       setSupabaseSetupError(status.supabaseSetupError || null);
       setConnectionIssue(null);
+
+      if (status.authProvider === 'supabase' || isSupabaseConfigured()) {
+        const existingSession = await supabaseGetCurrentSession();
+        if (existingSession) {
+          setActiveSupabaseSession(existingSession.accessToken, existingSession.user);
+          setAuthToken(existingSession.accessToken);
+          setUser(existingSession.user);
+          const userSectors = resolveUserSectors(existingSession.user);
+          setSectorFilter(
+            existingSession.user.role !== 'admin' && userSectors.length === 1 ? userSectors[0] : 'ALL'
+          );
+          setRefreshTick((t) => t + 1);
+        }
+      }
     } catch (err) {
       setNeedsSetup(false);
       setSupabaseSetupError(
@@ -316,6 +346,28 @@ export default function App() {
     if (endDate) qs.set('endDate', endDate);
     return qs.toString();
   }, [user, authorizedSectors, source, sectorFilter, section, jobTitleFilter, selectedCompetitionId, startDate, endDate]);
+
+  useEffect(() => {
+    if (!user || user.mustChangePassword) {
+      setAvailableSectors([]);
+      return;
+    }
+    let active = true;
+    apiRequest<{ sectors?: string[] }>('/api/sectors')
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.sectors)
+          ? Array.from(new Set(res.sectors.map((s) => String(s || '').trim()).filter(Boolean)))
+          : [];
+        setAvailableSectors(list);
+      })
+      .catch(() => {
+        // Keep previous sectors on transient network hiccup
+      });
+    return () => {
+      active = false;
+    };
+  }, [user, refreshTick]);
 
   useEffect(() => {
     if (!user || user.mustChangePassword) return;
@@ -393,7 +445,7 @@ export default function App() {
     };
   }, [user, section, buildQueryString, refreshTick]);
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     setAuthToken(null);
     setUser(null);
     setTempLoginPassword('');
@@ -414,6 +466,9 @@ export default function App() {
     setSource('VF05N');
     setSection('dashboard');
     setPwModalOpen(false);
+    if (isSupabaseConfigured()) {
+      await supabaseSignOut().catch(() => {});
+    }
     checkAuthStatus();
   };
 
@@ -461,6 +516,7 @@ export default function App() {
     return (
       <LoginView
         needsSetup={needsSetup}
+        authProvider={authProvider}
         supabaseSetupError={supabaseSetupError}
         onAuthenticated={(loggedInUser, usedPassword) => {
           const userSectors = resolveUserSectors(loggedInUser);
@@ -496,11 +552,39 @@ export default function App() {
   }
 
   const isAdmin = user.role === 'admin';
+  const hasAllAccess = isAdmin || hasWildcardSector(user.allowedSectors);
   const canEditTargets = canEditTargetsRole(user.role);
-  const isSingleSectorScoped = !isAdmin && authorizedSectors.length === 1;
+  const isSingleSectorScoped = !hasAllAccess && authorizedSectors.length === 1;
+  const isPendingSectorAssignment = !hasAllAccess && authorizedSectors.length === 0;
   const effectiveSectorFilter = isSingleSectorScoped ? authorizedSectors[0] : sectorFilter;
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
   const currentNavLabel = visibleNavItems.find((i) => i.id === section)?.label ?? 'لوحة المعلومات الرئيسية';
+
+  if (isPendingSectorAssignment) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-6">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-8 text-center space-y-4">
+          <div className="w-12 h-12 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto">
+            <Lock className="w-6 h-6" />
+          </div>
+          <h2 className="text-base font-bold text-slate-900">الحساب بانتظار تحديد الصلاحيات</h2>
+          <p className="text-xs text-slate-600 leading-relaxed">
+            تم تسجيل دخولك بنجاح بحساب{' '}
+            <span className="font-semibold text-slate-900" dir="ltr">
+              {user.email || user.username}
+            </span>
+            ، لكن لم يتم تعيين أي قطاعات لهذا الحساب بعد. يرجى التواصل مع مدير النظام لتفعيل القطاعات المصرح بها.
+          </p>
+          <button
+            onClick={handleLogout}
+            className="w-full py-2.5 px-4 bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
+          >
+            تسجيل الخروج
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50 flex">
@@ -956,6 +1040,7 @@ export default function App() {
           {section === 'import-admin' && isAdmin && (
             <ImportAdminView
               currentUser={user}
+              availableSectors={availableSectors}
               initialTab={importAdminTab}
               onDataUpdated={() => {
                 setRefreshTick((t) => t + 1);

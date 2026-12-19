@@ -1,44 +1,47 @@
 import React, { useState } from 'react';
-import { BarChart3, Check, Cloud, Copy, Lock, ShieldCheck, User } from 'lucide-react';
+import { BarChart3, Cloud, Lock, Mail, ShieldCheck, User } from 'lucide-react';
 import type { LoginResponse, UserProfile } from '../types/bi';
 import { apiRequest, setAuthToken } from '../utils/api';
-import { SUPABASE_SCHEMA_SQL } from '../utils/supabase-sql';
 
 interface LoginViewProps {
   needsSetup: boolean;
+  authProvider?: 'local' | 'supabase';
   supabaseSetupError?: string | null;
   onAuthenticated: (user: UserProfile, usedPassword: string) => void;
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
   needsSetup,
+  authProvider = 'local',
   supabaseSetupError = null,
   onAuthenticated,
 }) => {
-  const [username, setUsername] = useState(needsSetup ? 'admin' : '');
+  const isSupabaseAuth = authProvider === 'supabase';
+  const [username, setUsername] = useState(needsSetup && !isSupabaseAuth ? 'admin' : '');
   const [fullName, setFullName] = useState(needsSetup ? 'مدير النظام' : '');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [copiedSql, setCopiedSql] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    if (needsSetup && password !== confirmPassword) {
+    if (needsSetup && !isSupabaseAuth && password !== confirmPassword) {
       setError('كلمة المرور وتأكيدها غير متطابقين');
       return;
     }
 
     setLoading(true);
     try {
-      const endpoint = needsSetup ? '/api/auth/setup-admin' : '/api/auth/login';
-      const body = needsSetup
-        ? { username, fullName, email: email || undefined, password }
-        : { username, password };
+      const endpoint = needsSetup && !isSupabaseAuth ? '/api/auth/setup-admin' : '/api/auth/login';
+      const body = isSupabaseAuth
+        ? { email: username.trim(), username: username.trim(), password }
+        : needsSetup
+          ? { username, fullName, email: email || undefined, password }
+          : { username, password };
 
       const res = await apiRequest<LoginResponse>(endpoint, {
         method: 'POST',
@@ -67,7 +70,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
         </div>
 
-        {needsSetup ? (
+        {needsSetup && !isSupabaseAuth ? (
           <div className="mb-5 p-3.5 bg-teal-50 border border-teal-200 rounded-lg text-xs text-teal-900 leading-relaxed">
             <div className="flex items-center gap-2 font-semibold mb-1">
               <ShieldCheck className="w-4 h-4 text-teal-700 shrink-0" />
@@ -82,30 +85,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div>
               <h2 className="text-base font-semibold text-slate-900">تسجيل الدخول</h2>
               <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                أدخل بيانات حسابك للوصول إلى لوحة المعلومات والقطاعات المصرح لك بها (أدمن، مدير قطاع/إدارة، أو مستخدم قياسي).
+                {isSupabaseAuth
+                  ? 'أدخل البريد الإلكتروني وكلمة المرور المسجّلين للوصول إلى لوحة المعلومات والقطاعات المصرح لك بها.'
+                  : 'أدخل بيانات حسابك للوصول إلى لوحة المعلومات والقطاعات المصرح لك بها (أدمن، مدير قطاع/إدارة، أو مستخدم قياسي).'}
               </p>
             </div>
 
             {supabaseSetupError && (
-              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 space-y-2">
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-950 space-y-1.5">
                 <div className="font-bold flex items-center gap-1.5 text-amber-900">
                   <Cloud className="w-4 h-4 text-amber-700 shrink-0" />
-                  <span>تهيئة جداول Supabase مطلوبة</span>
+                  <span>تنبيه الاتصال بالخدمة</span>
                 </div>
                 <p className="leading-relaxed">{supabaseSetupError}</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(SUPABASE_SCHEMA_SQL).then(() => {
-                      setCopiedSql(true);
-                      setTimeout(() => setCopiedSql(false), 2500);
-                    }).catch(() => {});
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded text-[11px] font-semibold cursor-pointer"
-                >
-                  {copiedSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedSql ? 'تم نسخ كود SQL!' : 'نسخ كود إنشاء الجداول (SQL)'}</span>
-                </button>
               </div>
             )}
           </div>
@@ -119,22 +111,29 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">اسم المستخدم</label>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              {isSupabaseAuth ? 'البريد الإلكتروني' : 'اسم المستخدم'}
+            </label>
             <div className="relative">
-              <User className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              {isSupabaseAuth ? (
+                <Mail className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              ) : (
+                <User className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              )}
               <input
-                type="text"
+                type={isSupabaseAuth ? 'email' : 'text'}
                 required
                 dir="ltr"
+                autoComplete={isSupabaseAuth ? 'email' : 'username'}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="admin"
+                placeholder={isSupabaseAuth ? 'admin@company.com' : 'admin'}
                 className="w-full pr-9 pl-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600 text-left"
               />
             </div>
           </div>
 
-          {needsSetup && (
+          {needsSetup && !isSupabaseAuth && (
             <>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">الاسم الكامل</label>
@@ -169,17 +168,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 type="password"
                 required
                 dir="ltr"
-                minLength={needsSetup ? 8 : 1}
+                autoComplete={needsSetup && !isSupabaseAuth ? 'new-password' : 'current-password'}
+                minLength={needsSetup && !isSupabaseAuth ? 8 : 1}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
                 className="w-full pr-9 pl-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600 text-left"
               />
             </div>
-            {needsSetup && <p className="text-[11px] text-slate-500 mt-1">8 أحرف على الأقل</p>}
+            {needsSetup && !isSupabaseAuth && <p className="text-[11px] text-slate-500 mt-1">8 أحرف على الأقل</p>}
           </div>
 
-          {needsSetup && (
+          {needsSetup && !isSupabaseAuth && (
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1.5">تأكيد كلمة المرور</label>
               <input
@@ -202,7 +202,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           >
             {loading
               ? 'جاري المعالجة...'
-              : needsSetup
+              : needsSetup && !isSupabaseAuth
                 ? 'إنشاء حساب المدير والدخول'
                 : 'تسجيل الدخول'}
           </button>
