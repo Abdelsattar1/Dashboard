@@ -81,9 +81,34 @@ async function resolveExecutionMode(): Promise<ApiExecutionMode> {
   return detectPromise;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 35_000;
+const REQUEST_TIMEOUT_ERROR =
+  'انتهت مهلة تحميل البيانات من الخادم/Supabase. يرجى التحقق من الاتصال بالإنترنت وإعادة المحاولة.';
+
+function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(REQUEST_TIMEOUT_ERROR));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function invokeClientApi<T>(url: string, options: RequestInit): Promise<T> {
   try {
-    return await handleClientApiRequest<T>(url, options, authToken);
+    return await raceWithTimeout(
+      handleClientApiRequest<T>(url, options, authToken),
+      DEFAULT_REQUEST_TIMEOUT_MS
+    );
   } catch (err) {
     if (err instanceof ClientHttpError && err.status === 401) {
       authToken = null;
@@ -110,15 +135,24 @@ export async function apiRequest<T>(url: string, options: RequestInit = {}): Pro
     headers.set('Content-Type', 'application/json');
   }
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(url, {
       ...options,
       headers,
+      signal: options.signal ?? controller.signal,
     });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      notifyConnectionIssue(REQUEST_TIMEOUT_ERROR);
+      throw new Error(REQUEST_TIMEOUT_ERROR);
+    }
     notifyConnectionIssue(SERVER_UNREACHABLE_ERROR);
     throw new Error(SERVER_UNREACHABLE_ERROR);
+  } finally {
+    clearTimeout(timer);
   }
 
   const contentType = res.headers.get('content-type') || '';

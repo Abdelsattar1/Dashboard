@@ -302,8 +302,15 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_staged_imports_expires ON staged_imports(expires_at_ms);
 `;
 
-function openIdb(): Promise<IDBDatabase> {
+function openIdb(timeoutMs = 5_000): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('IndexedDB open timeout'));
+      }
+    }, timeoutMs);
     const req = window.indexedDB.open(IDB_NAME, 1);
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -311,26 +318,50 @@ function openIdb(): Promise<IDBDatabase> {
         db.createObjectStore(IDB_STORE);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('IndexedDB open error'));
+    req.onblocked = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('IndexedDB open blocked'));
+      }
+    };
+    req.onsuccess = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve(req.result);
+      }
+    };
+    req.onerror = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        reject(req.error || new Error('IndexedDB open error'));
+      }
+    };
   });
 }
 
 async function readIdbSnapshot(): Promise<Uint8Array | null> {
   if (typeof window === 'undefined' || !window.indexedDB) return null;
   try {
-    const idb = await openIdb();
+    const idb = await openIdb(5_000);
     return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(null), 5_000);
       const tx = idb.transaction(IDB_STORE, 'readonly');
       const store = tx.objectStore(IDB_STORE);
       const req = store.get(IDB_KEY);
       req.onsuccess = () => {
+        clearTimeout(timer);
         const val = req.result;
         if (val instanceof Uint8Array) resolve(val);
         else if (val instanceof ArrayBuffer) resolve(new Uint8Array(val));
         else resolve(null);
       };
-      req.onerror = () => reject(req.error);
+      req.onerror = () => {
+        clearTimeout(timer);
+        reject(req.error);
+      };
     });
   } catch {
     return null;
@@ -340,13 +371,20 @@ async function readIdbSnapshot(): Promise<Uint8Array | null> {
 async function writeIdbSnapshot(bytes: Uint8Array): Promise<void> {
   if (typeof window === 'undefined' || !window.indexedDB) return;
   try {
-    const idb = await openIdb();
+    const idb = await openIdb(5_000);
     await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(), 5_000);
       const tx = idb.transaction(IDB_STORE, 'readwrite');
       const store = tx.objectStore(IDB_STORE);
       const req = store.put(bytes, IDB_KEY);
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      req.onerror = () => {
+        clearTimeout(timer);
+        reject(req.error);
+      };
     });
   } catch {
     // Best-effort persistence
@@ -652,7 +690,10 @@ export async function getClientDb(): Promise<Database.Database> {
       );
 
     return clientDbAdapter;
-  })();
+  })().catch((err) => {
+    initPromise = null;
+    throw err;
+  });
 
   return initPromise;
 }

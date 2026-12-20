@@ -8329,7 +8329,29 @@ function runTests() {
   assert.equal(serverSrc.includes('ORIGINAL_SECTORS'), false, 'server.ts must not use hardcoded ORIGINAL_SECTORS');
   assert.ok(serverSrc.includes("'/api/sectors'"));
 
-  console.log('All Sales BI Engine tests PASSED (64/64 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 65. Initial Load Timeout, Non-Hanging Sync & Visible Error Recovery
+  // ------------------------------------------------------------------
+  assert.ok(supabaseSyncSrc.includes('function withTimeout'), 'supabase-sync must enforce hard client-side timeouts');
+  assert.ok(supabaseSyncSrc.includes("sb.rpc('get_my_profile')"), 'supabase-sync must keep get_my_profile RPC with timeout');
+  assert.ok(supabaseSyncSrc.includes('fetchOptionalSingleList'), 'supabase-sync must handle optional table errors without hanging');
+  assert.ok(supabaseSyncSrc.includes('isMissingTableError(errObj)'), 'fetchOptionalPaged must gracefully handle missing/restricted tables');
+
+  const clientDbSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'client-db.ts'), 'utf8');
+  assert.ok(clientDbSrc.includes('req.onblocked'), 'client-db openIdb must handle blocked events');
+  assert.ok(clientDbSrc.includes('initPromise = null;'), 'client-db must clear failed initPromise for recovery');
+
+  assert.ok(apiSrc.includes('DEFAULT_REQUEST_TIMEOUT_MS'), 'api.ts must enforce request timeouts');
+  assert.ok(apiSrc.includes('new AbortController()'), 'api.ts must abort stalled server fetch calls');
+
+  assert.ok(clientApiSrc.includes('CLOUD_SYNC_TIMEOUT_MS'), 'client-api must bound cloudSyncInFlight duration');
+  assert.ok(clientApiSrc.includes("pathname !== '/api/sectors'"), '/api/sectors must not wait on full batch cloud sync');
+
+  assert.ok(appSrc.includes('sectionError'), 'App.tsx must surface load errors instead of swallowing them');
+  assert.ok(appSrc.includes('إعادة المحاولة'), 'App.tsx must offer a retry button on load error');
+  assert.ok(appSrc.includes('watchdogTimer'), 'App.tsx must stop skeleton loading if a request ever stalls');
+
+  console.log('All Sales BI Engine tests PASSED (65/65 assertion groups verified).');
 }
 
 runTests();

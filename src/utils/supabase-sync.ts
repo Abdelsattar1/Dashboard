@@ -94,26 +94,49 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const secs = Math.max(1, Math.round(timeoutMs / 1000));
+      reject(new Error(`انتهت مهلة الاتصال (${secs} ثانية) أثناء: ${label}. تحقق من الاتصال أو سياسات RLS في Supabase.`));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function executeWithTimeoutRetry<T>(
   operation: () => Promise<{ data?: T; error: { code?: string; message?: string } | null }>,
   opts: {
     maxRetries?: number;
     baseDelayMs?: number;
+    timeoutMs?: number;
+    label?: string;
     onRetry?: (attempt: number, err: { code?: string; message?: string }) => void;
   } = {}
 ): Promise<T> {
-  const maxRetries = opts.maxRetries ?? 3;
-  const baseDelayMs = opts.baseDelayMs ?? 700;
+  const maxRetries = opts.maxRetries ?? 2;
+  const baseDelayMs = opts.baseDelayMs ?? 600;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+  const label = opts.label ?? 'استعلام Supabase';
   let lastErr: { code?: string; message?: string } | null = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const res = await operation();
+      const res = await withTimeout(operation(), timeoutMs, label);
       if (!res.error) {
         return res.data as T;
       }
       lastErr = res.error;
       if (!isRetryableSupabaseError(res.error) || attempt >= maxRetries) {
-        throw formatSupabaseError(res.error, 'تعذر تنفيذ العملية في Supabase');
+        throw formatSupabaseError(res.error, `تعذر تنفيذ العملية في Supabase (${label})`);
       }
       const nextAttempt = attempt + 1;
       opts.onRetry?.(nextAttempt, res.error);
@@ -125,7 +148,7 @@ async function executeWithTimeoutRetry<T>(
           : { message: String(err) };
       if (!isRetryableSupabaseError(errObj) || attempt >= maxRetries) {
         if (err instanceof Error) throw err;
-        throw formatSupabaseError(errObj, 'تعذر تنفيذ العملية في Supabase');
+        throw formatSupabaseError(errObj, `تعذر تنفيذ العملية في Supabase (${label})`);
       }
       lastErr = errObj;
       const nextAttempt = attempt + 1;
@@ -133,7 +156,7 @@ async function executeWithTimeoutRetry<T>(
       await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
     }
   }
-  throw formatSupabaseError(lastErr, 'تعذر تنفيذ العملية في Supabase بعد عدة محاولات');
+  throw formatSupabaseError(lastErr, `تعذر تنفيذ العملية في Supabase بعد عدة محاولات (${label})`);
 }
 
 type SyncProgressListener = (progress: SupabaseSyncProgress) => void;
@@ -337,23 +360,50 @@ function mapAuthProfileRow(row: SupabaseProfileRpcRow): UserProfile {
 
 export async function supabaseFetchMyProfile(): Promise<UserProfile> {
   const sb = getSupabaseClient();
-  const { data: rpcData, error: rpcError } = await sb.rpc('get_my_profile');
-  if (!rpcError && Array.isArray(rpcData) && rpcData.length > 0) {
-    return mapAuthProfileRow(rpcData[0] as SupabaseProfileRpcRow);
-  }
-  if (rpcError && !isMissingTableError(rpcError) && rpcError.code !== 'PGRST202') {
-    throw formatSupabaseError(rpcError, 'تعذر قراءة صلاحيات المستخدم من Supabase');
+  let rpcErr: { code?: string; message?: string } | null = null;
+  try {
+    const rpcRes = await withTimeout(
+      Promise.resolve(sb.rpc('get_my_profile')),
+      12_000,
+      'قراءة ملف الصلاحيات (get_my_profile)'
+    );
+    if (!rpcRes.error && Array.isArray(rpcRes.data) && rpcRes.data.length > 0) {
+      return mapAuthProfileRow(rpcRes.data[0] as SupabaseProfileRpcRow);
+    }
+    rpcErr = rpcRes.error;
+  } catch (err) {
+    // Allow direct table fallback if RPC stalled or was not yet reloaded
+    rpcErr = { message: err instanceof Error ? err.message : String(err) };
   }
 
-  const { data: userData, error: userErr } = await sb.auth.getUser();
+  if (
+    rpcErr &&
+    !isMissingTableError(rpcErr) &&
+    rpcErr.code !== 'PGRST202' &&
+    !String(rpcErr.message || '').includes('انتهت مهلة الاتصال')
+  ) {
+    throw formatSupabaseError(rpcErr, 'تعذر قراءة صلاحيات المستخدم من Supabase');
+  }
+
+  const { data: userData, error: userErr } = await withTimeout(
+    sb.auth.getUser(),
+    10_000,
+    'التحقق من مستخدم الجلسة (auth.getUser)'
+  );
   if (userErr || !userData.user) {
     throw new Error('لا توجد جلسة مصادقة نشطة في Supabase Auth.');
   }
-  const { data: profileRow, error: profileErr } = await sb
-    .from('user_profiles')
-    .select('app_user_id, auth_uid, username, full_name, email, role, allowed_sectors, is_active, created_at')
-    .eq('auth_uid', userData.user.id)
-    .maybeSingle();
+  const { data: profileRow, error: profileErr } = await withTimeout(
+    Promise.resolve(
+      sb
+        .from('user_profiles')
+        .select('app_user_id, auth_uid, username, full_name, email, role, allowed_sectors, is_active, created_at')
+        .eq('auth_uid', userData.user.id)
+        .maybeSingle()
+    ),
+    12_000,
+    'قراءة جدول user_profiles'
+  );
 
   if (profileErr) {
     throw formatSupabaseError(
@@ -378,10 +428,14 @@ export async function supabaseSignInWithPassword(
   if (!cleanEmail || !password) {
     throw new Error('يرجى إدخال البريد الإلكتروني وكلمة المرور');
   }
-  const { data, error } = await sb.auth.signInWithPassword({
-    email: cleanEmail,
-    password,
-  });
+  const { data, error } = await withTimeout(
+    sb.auth.signInWithPassword({
+      email: cleanEmail,
+      password,
+    }),
+    15_000,
+    'تسجيل الدخول عبر Supabase Auth'
+  );
   if (error || !data.session?.access_token) {
     const rawMsg = String(error?.message || '').toLowerCase();
     if (rawMsg.includes('invalid login credentials')) {
@@ -395,7 +449,7 @@ export async function supabaseSignInWithPassword(
 
   const profile = await supabaseFetchMyProfile();
   if (!profile.isActive) {
-    await sb.auth.signOut().catch(() => {});
+    await withTimeout(sb.auth.signOut(), 5_000, 'تسجيل الخروج').catch(() => {});
     throw new Error('تم إيقاف هذا الحساب. يرجى التواصل مع مدير النظام.');
   }
   return {
@@ -407,12 +461,18 @@ export async function supabaseSignInWithPassword(
 export async function supabaseGetCurrentSession(): Promise<{ accessToken: string; user: UserProfile } | null> {
   if (!isSupabaseConfigured()) return null;
   const sb = getSupabaseClient();
-  const { data, error } = await sb.auth.getSession();
+  let sessionData: Awaited<ReturnType<typeof sb.auth.getSession>>;
+  try {
+    sessionData = await withTimeout(sb.auth.getSession(), 10_000, 'التحقق من الجلسة الحالية');
+  } catch {
+    return null;
+  }
+  const { data, error } = sessionData;
   if (error || !data.session?.access_token) return null;
   try {
     const profile = await supabaseFetchMyProfile();
     if (!profile.isActive) {
-      await sb.auth.signOut().catch(() => {});
+      await withTimeout(sb.auth.signOut(), 5_000, 'تسجيل الخروج').catch(() => {});
       return null;
     }
     return {
@@ -470,23 +530,37 @@ export async function supabaseAdminUpdateProfile(
 export async function supabaseListAvailableSectors(): Promise<string[]> {
   if (!isSupabaseConfigured()) return [];
   const sb = getSupabaseClient();
-  const { data, error } = await sb.rpc('list_available_sectors');
-  if (!error && Array.isArray(data)) {
-    const names = data
-      .map((row: { sector_name?: string | null }) => String(row?.sector_name || '').trim())
-      .filter(Boolean);
-    return Array.from(new Set(names));
+  try {
+    const { data, error } = await withTimeout(
+      Promise.resolve(sb.rpc('list_available_sectors')),
+      10_000,
+      'جلب قائمة القطاعات المتاحة (list_available_sectors)'
+    );
+    if (!error && Array.isArray(data)) {
+      const names = data
+        .map((row: { sector_name?: string | null }) => String(row?.sector_name || '').trim())
+        .filter(Boolean);
+      return Array.from(new Set(names));
+    }
+  } catch {
+    // Fall back to direct RLS-scoped query below
   }
 
   // Fallback for environments before step3 RPC reload: read active batch sectors directly via RLS
-  const activeBatchRes = await sb
-    .from('import_batches')
-    .select('id')
-    .eq('status', 'active')
-    .order('id', { ascending: false })
-    .limit(1);
+  const activeBatchRes = await withTimeout(
+    Promise.resolve(
+      sb
+        .from('import_batches')
+        .select('id')
+        .eq('status', 'active')
+        .order('id', { ascending: false })
+        .limit(1)
+    ),
+    10_000,
+    'قراءة الدفعة النشطة لجلب القطاعات'
+  );
   if (activeBatchRes.error) {
-    if (isPermissionDeniedError(activeBatchRes.error)) return [];
+    if (isPermissionDeniedError(activeBatchRes.error) || isMissingTableError(activeBatchRes.error)) return [];
     throw formatSupabaseError(activeBatchRes.error, 'تعذر تحميل قائمة القطاعات المتاحة');
   }
   const activeBatchId = Array.isArray(activeBatchRes.data) && activeBatchRes.data[0]
@@ -495,9 +569,9 @@ export async function supabaseListAvailableSectors(): Promise<string[]> {
 
   let query = sb.from('sectors').select('sector_name');
   if (activeBatchId !== null) query = query.eq('batch_id', activeBatchId);
-  const secRes = await query;
+  const secRes = await withTimeout(Promise.resolve(query), 10_000, 'قراءة جدول sectors');
   if (secRes.error) {
-    if (isPermissionDeniedError(secRes.error)) return [];
+    if (isPermissionDeniedError(secRes.error) || isMissingTableError(secRes.error)) return [];
     throw formatSupabaseError(secRes.error, 'تعذر تحميل قائمة القطاعات المتاحة');
   }
   const names = ((secRes.data || []) as Array<{ sector_name?: string | null }>)
@@ -575,25 +649,34 @@ export async function supabaseDeleteUser(_id: number): Promise<void> {
   throw createDisabledUserAccessError();
 }
 
-async function fetchAllPaged<T extends { id: number }>(table: string, batchId?: number): Promise<T[]> {
+async function fetchAllPaged<T extends { id: number }>(
+  table: string,
+  batchId?: number,
+  opts?: { timeoutMs?: number; maxRetries?: number }
+): Promise<T[]> {
   const sb = getSupabaseClient();
   const pageSize = 1000;
   let lastId = 0;
   const out: T[] = [];
+  const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const maxRetries = opts?.maxRetries ?? 1;
   while (true) {
-    const chunk = await executeWithTimeoutRetry(async () => {
-      let query = sb
-        .from(table)
-        .select('*')
-        .gt('id', lastId)
-        .order('id', { ascending: true })
-        .limit(pageSize);
-      if (typeof batchId === 'number') {
-        query = query.eq('batch_id', batchId);
-      }
-      const { data, error } = await query;
-      return { data: (data || []) as T[], error };
-    });
+    const chunk = await executeWithTimeoutRetry(
+      async () => {
+        let query = sb
+          .from(table)
+          .select('*')
+          .gt('id', lastId)
+          .order('id', { ascending: true })
+          .limit(pageSize);
+        if (typeof batchId === 'number') {
+          query = query.eq('batch_id', batchId);
+        }
+        const { data, error } = await query;
+        return { data: (data || []) as T[], error };
+      },
+      { timeoutMs, maxRetries, label: `مزامنة جدول ${table}` }
+    );
     out.push(...chunk);
     if (chunk.length < pageSize) break;
     lastId = Number(chunk[chunk.length - 1].id);
@@ -678,16 +761,55 @@ export async function syncSupabaseToLocalDb(
     return;
   }
 
-  const fetchOptionalPaged = async <T extends { id: number }>(table: string): Promise<{ ok: boolean; rows: T[] }> => {
+  const fetchOptionalPaged = async <T extends { id: number }>(
+    table: string,
+    opts?: { timeoutMs?: number; maxRetries?: number }
+  ): Promise<{ ok: boolean; rows: T[] }> => {
     try {
-      const rows = await fetchAllPaged<T>(table);
+      const rows = await fetchAllPaged<T>(table, undefined, {
+        timeoutMs: opts?.timeoutMs ?? 15_000,
+        maxRetries: opts?.maxRetries ?? 1,
+      });
       return { ok: true, rows };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('جداول Supabase') || msg.toLowerCase().includes('permission denied')) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      const errObj = err && typeof err === 'object' ? (err as { code?: string; message?: string }) : { message: msg };
+      if (
+        isMissingTableError(errObj) ||
+        isPermissionDeniedError(errObj) ||
+        msg.includes('جداول supabase') ||
+        msg.includes('permission denied') ||
+        msg.includes('row-level security') ||
+        msg.includes('42501') ||
+        msg.includes('pgrst205') ||
+        msg.includes('pgrst202')
+      ) {
+        console.warn(`[Supabase sync] Skipping restricted/unavailable optional table "${table}":`, msg);
         return { ok: false, rows: [] };
       }
-      throw err;
+      console.warn(`[Supabase sync] Optional table "${table}" failed:`, msg);
+      return { ok: false, rows: [] };
+    }
+  };
+
+  const fetchOptionalSingleList = async <T>(
+    label: string,
+    queryFn: () => PromiseLike<{ data: T[] | null; error: { code?: string; message?: string } | null }>
+  ): Promise<{ data: T[]; error: { code?: string; message?: string } | null }> => {
+    try {
+      const res = await withTimeout(Promise.resolve(queryFn()), 12_000, label);
+      if (res.error && (isMissingTableError(res.error) || isPermissionDeniedError(res.error))) {
+        console.warn(`[Supabase sync] Skipping restricted/unavailable "${label}":`, res.error.message || res.error.code);
+        return { data: [], error: null };
+      }
+      if (res.error) {
+        console.warn(`[Supabase sync] Non-fatal error on "${label}":`, res.error.message || res.error.code);
+        return { data: [], error: res.error };
+      }
+      return { data: res.data || [], error: null };
+    } catch (err) {
+      console.warn(`[Supabase sync] Timeout/network error on "${label}":`, err instanceof Error ? err.message : String(err));
+      return { data: [], error: { message: err instanceof Error ? err.message : String(err) } };
     }
   };
 
@@ -700,9 +822,9 @@ export async function syncSupabaseToLocalDb(
     compTargetsRes,
     errorsRes,
     backupsRes,
-    activeBatchRes,
+    activeBatchData,
   ] = await Promise.all([
-    fetchAllPaged<{
+    fetchOptionalPaged<{
       id: number;
       target_key: string;
       sector_name: string;
@@ -722,9 +844,9 @@ export async function syncSupabaseToLocalDb(
       target_value: number;
       updated_at: string;
     }>('rep_manual_targets'),
-    sb.from('app_settings').select('*'),
-    sb.from('competitions').select('*').order('id', { ascending: true }),
-    fetchAllPaged<{
+    fetchOptionalSingleList('app_settings', () => sb.from('app_settings').select('*')),
+    fetchOptionalSingleList('competitions', () => sb.from('competitions').select('*').order('id', { ascending: true })),
+    fetchOptionalPaged<{
       id: number;
       competition_id: number;
       sector?: string | null;
@@ -733,7 +855,7 @@ export async function syncSupabaseToLocalDb(
       equivalent_factor: number;
       item_group?: number | null;
     }>('competition_items'),
-    fetchAllPaged<{
+    fetchOptionalPaged<{
       id: number;
       competition_id: number;
       participant_key: string;
@@ -741,26 +863,30 @@ export async function syncSupabaseToLocalDb(
       industrial_target_qty: number;
       commercial_target_qty: number;
     }>('competition_targets'),
-    sb.from('runtime_error_logs').select('*').eq('resolved', false).order('id', { ascending: false }).limit(100),
-    sb.from('audit_fix_backups').select('*').order('id', { ascending: false }).limit(30),
-    sb.from('import_batches').select('*').eq('status', 'active').order('id', { ascending: false }).limit(1).maybeSingle(),
+    fetchOptionalSingleList('runtime_error_logs', () =>
+      sb.from('runtime_error_logs').select('*').eq('resolved', false).order('id', { ascending: false }).limit(100)
+    ),
+    fetchOptionalSingleList('audit_fix_backups', () =>
+      sb.from('audit_fix_backups').select('*').order('id', { ascending: false }).limit(30)
+    ),
+    executeWithTimeoutRetry(
+      async () => {
+        const res = await sb
+          .from('import_batches')
+          .select('*')
+          .eq('status', 'active')
+          .order('id', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        return { data: res.data, error: res.error };
+      },
+      { timeoutMs: 12_000, maxRetries: 1, label: 'قراءة الدفعة النشطة (import_batches)' }
+    ),
   ]);
 
-  if (appSettingsRes.error && !isMissingTableError(appSettingsRes.error) && !isPermissionDeniedError(appSettingsRes.error)) {
-    throw formatSupabaseError(appSettingsRes.error, 'تعذر مزامنة إعدادات التطبيق');
-  }
-  if (compsRes.error && !isPermissionDeniedError(compsRes.error)) {
-    throw formatSupabaseError(compsRes.error, 'تعذر مزامنة المسابقات');
-  }
-  if (errorsRes.error && !isPermissionDeniedError(errorsRes.error)) {
-    throw formatSupabaseError(errorsRes.error, 'تعذر مزامنة سجل الأخطاء');
-  }
-  if (backupsRes.error && !isPermissionDeniedError(backupsRes.error)) {
-    throw formatSupabaseError(backupsRes.error, 'تعذر مزامنة النسخ الاحتياطية');
-  }
-  if (activeBatchRes.error) throw formatSupabaseError(activeBatchRes.error, 'تعذر قراءة الدفعة النشطة من Supabase');
+  const activeBatchRes = { data: activeBatchData, error: null };
 
-  const scopedCatTargets = catTargetsRes.filter((ct) => canIncludeSector(ct.sector_name));
+  const scopedCatTargets = catTargetsRes.rows.filter((ct) => canIncludeSector(ct.sector_name));
   const scopedRepManualTargets = {
     ok: repManualTargetsRes.ok,
     rows: repManualTargetsRes.rows.filter((rt) => canIncludeSector(rt.sector_name)),
@@ -890,15 +1016,15 @@ export async function syncSupabaseToLocalDb(
 
   if (shouldHydrateBatch && remoteBatch) {
     const [rawSectors, rawSecPeriodTargets, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawEntityPeriods, rawSales] = await Promise.all([
-      fetchAllPaged<(typeof batchSectors)[number]>('sectors'),
-      fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets'),
-      fetchAllPaged<(typeof batchChains)[number]>('departments_chains'),
-      fetchAllPaged<(typeof batchBranches)[number]>('branches'),
-      fetchAllPaged<(typeof batchReps)[number]>('sales_reps'),
-      fetchAllPaged<(typeof batchItems)[number]>('items'),
-      fetchAllPaged<(typeof batchCatTargets)[number]>('category_targets'),
-      fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors'),
-      fetchAllPaged<(typeof batchSales)[number]>('sales_records'),
+      fetchAllPaged<(typeof batchSectors)[number]>('sectors', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets', { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchAllPaged<(typeof batchChains)[number]>('departments_chains', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchAllPaged<(typeof batchBranches)[number]>('branches', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchAllPaged<(typeof batchReps)[number]>('sales_reps', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchAllPaged<(typeof batchItems)[number]>('items', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchAllPaged<(typeof batchCatTargets)[number]>('category_targets', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors', { timeoutMs: 15_000, maxRetries: 1 }),
+      fetchAllPaged<(typeof batchSales)[number]>('sales_records', undefined, { timeoutMs: 25_000, maxRetries: 1 }),
     ]);
 
     const byBatchAsc = <T extends { batch_id: number; id: number }>(arr: T[]) =>
@@ -1074,7 +1200,7 @@ export async function syncSupabaseToLocalDb(
         `INSERT INTO competition_items (id, competition_id, sector, item_code, item_name, equivalent_factor, item_group)
          VALUES (?, ?, ?, ?, ?, ?, ?)`
       );
-      for (const ci of compItemsRes) {
+      for (const ci of compItemsRes.rows) {
         const g = ci.item_group === 1 || ci.item_group === 2 ? ci.item_group : 0;
         insCompItem.run(ci.id, ci.competition_id, String(ci.sector || '').trim(), ci.item_code, ci.item_name, ci.equivalent_factor, g);
       }
@@ -1082,7 +1208,7 @@ export async function syncSupabaseToLocalDb(
         `INSERT INTO competition_targets (id, competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty)
          VALUES (?, ?, ?, ?, ?, ?)`
       );
-      for (const ct of compTargetsRes) {
+      for (const ct of compTargetsRes.rows) {
         insCompTarget.run(ct.id, ct.competition_id, ct.participant_key, ct.target_qty, ct.industrial_target_qty, ct.commercial_target_qty);
       }
 

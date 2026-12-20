@@ -203,8 +203,27 @@ function requireTargetEditorUser(user: UserProfile | null): UserProfile {
 }
 
 const CLOUD_SYNC_THROTTLE_MS = 15_000;
+const CLOUD_SYNC_TIMEOUT_MS = 30_000;
 let lastCloudSyncAt = 0;
 let cloudSyncInFlight: Promise<void> | null = null;
+
+function raceSyncTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error('انتهت مهلة مزامنة البيانات مع Supabase. يرجى التحقق من الاتصال أو سياسات RLS وإعادة المحاولة.'));
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 async function ensureCloudSynced(
   db: Database.Database,
@@ -216,23 +235,27 @@ async function ensureCloudSynced(
     return;
   }
   if (cloudSyncInFlight) {
-    await cloudSyncInFlight;
+    await raceSyncTimeout(cloudSyncInFlight, CLOUD_SYNC_TIMEOUT_MS);
     return;
   }
-  cloudSyncInFlight = (async () => {
+  const syncPromise = (async () => {
     try {
       const u = opts?.user ?? null;
-      await syncSupabaseToLocalDb(db, {
-        forceBatch: opts?.forceBatch,
-        isAdmin: u ? u.role === 'admin' : undefined,
-        authorizedSectors: u ? u.allowedSectors : undefined,
-      });
+      await raceSyncTimeout(
+        syncSupabaseToLocalDb(db, {
+          forceBatch: opts?.forceBatch,
+          isAdmin: u ? u.role === 'admin' : undefined,
+          authorizedSectors: u ? u.allowedSectors : undefined,
+        }),
+        CLOUD_SYNC_TIMEOUT_MS
+      );
       lastCloudSyncAt = Date.now();
     } finally {
       cloudSyncInFlight = null;
     }
   })();
-  await cloudSyncInFlight;
+  cloudSyncInFlight = syncPromise;
+  await syncPromise;
 }
 
 export async function handleClientApiRequest<T>(
@@ -354,11 +377,8 @@ export async function handleClientApiRequest<T>(
       try {
         const { accessToken, user } = await supabaseSignInWithPassword(cleanEmailOrUser, cleanPass);
         setActiveSupabaseSession(accessToken, user);
+        // Reset throttle so the initial dashboard load executes a single guarded sync with timeout & error UI
         lastCloudSyncAt = 0;
-        if (user.role === 'admin' || user.allowedSectors.length > 0) {
-          await ensureCloudSynced(db, { force: true, user });
-          await persistClientDb();
-        }
         return { token: accessToken, user } as T;
       } catch (err) {
         if (err instanceof ClientHttpError) throw err;
@@ -393,7 +413,14 @@ export async function handleClientApiRequest<T>(
     }
   }
 
-  if (useSupabase && currentUser && method === 'GET' && !pathname.startsWith('/api/admin/supabase-status') && !pathname.startsWith('/api/auth/')) {
+  if (
+    useSupabase &&
+    currentUser &&
+    method === 'GET' &&
+    !pathname.startsWith('/api/admin/supabase-status') &&
+    !pathname.startsWith('/api/auth/') &&
+    pathname !== '/api/sectors'
+  ) {
     await ensureCloudSynced(db, { user: currentUser });
   }
 

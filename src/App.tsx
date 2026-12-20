@@ -173,12 +173,18 @@ export default function App() {
   const [commissionsData, setCommissionsData] = useState<CommissionsAnalyticsResponse | null>(null);
   const [availableSectors, setAvailableSectors] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  const [sectionError, setSectionError] = useState<string | null>(null);
   const [connectionIssue, setConnectionIssue] = useState<string | null>(null);
 
   const authorizedSectors = useMemo(
     () => resolveUserSectors(user, availableSectors),
     [user, availableSectors]
   );
+  const userHasAllAccess = Boolean(
+    user && (user.role === 'admin' || hasWildcardSector(user.allowedSectors))
+  );
+  const lockedSingleSector =
+    user && !userHasAllAccess && authorizedSectors.length === 1 ? authorizedSectors[0] : '';
   const userRef = useRef<UserProfile | null>(null);
   userRef.current = user;
   const activeTabLabelRef = useRef<string>('لوحة المعلومات الرئيسية');
@@ -333,8 +339,7 @@ export default function App() {
   }, [checkAuthStatus]);
 
   const buildQueryString = useCallback(() => {
-    const resolvedSector =
-      user && user.role !== 'admin' && authorizedSectors.length === 1 ? authorizedSectors[0] : sectorFilter;
+    const resolvedSector = lockedSingleSector || sectorFilter;
     const qs = new URLSearchParams({ source, sector: resolvedSector });
     if (section === 'items' && jobTitleFilter && jobTitleFilter !== 'ALL') {
       qs.set('jobTitle', jobTitleFilter);
@@ -345,7 +350,7 @@ export default function App() {
     if (startDate) qs.set('startDate', startDate);
     if (endDate) qs.set('endDate', endDate);
     return qs.toString();
-  }, [user, authorizedSectors, source, sectorFilter, section, jobTitleFilter, selectedCompetitionId, startDate, endDate]);
+  }, [lockedSingleSector, source, sectorFilter, section, jobTitleFilter, selectedCompetitionId, startDate, endDate]);
 
   useEffect(() => {
     if (!user || user.mustChangePassword) {
@@ -373,20 +378,28 @@ export default function App() {
     if (!user || user.mustChangePassword) return;
     let active = true;
     const qs = buildQueryString();
+    let watchdogFired = false;
+    const watchdogTimer = setTimeout(() => {
+      if (!active) return;
+      watchdogFired = true;
+      setLoading(false);
+      setSectionError('انتهت مهلة تحميل البيانات من Supabase. تحقق من الاتصال أو سياسات RLS ثم اضغط «إعادة المحاولة».');
+    }, 38_000);
 
     const loadSectionData = async () => {
       setLoading(true);
+      setSectionError(null);
       try {
         if (section === 'dashboard') {
           const res = await apiRequest<DashboardSummaryResponse>(`/api/analytics/dashboard?${qs}`);
-          if (active) setDashData(res);
+          if (active && !watchdogFired) setDashData(res);
         } else if (section === 'sectors') {
           const res = await apiRequest<{
             sectors: SectorMetricRow[];
             aggregations: AggregationMetricRow[];
             chains: DepartmentChainRow[];
           }>(`/api/analytics/sectors?${qs}`);
-          if (active) setSectorsData(res);
+          if (active && !watchdogFired) setSectorsData(res);
         } else if (section === 'branches') {
           const res = await apiRequest<{
             branches: BranchMetricRow[];
@@ -395,10 +408,10 @@ export default function App() {
             totalUnlinkedNetSales?: number;
             totalUnlinkedCount: number;
           }>(`/api/analytics/branches?${qs}`);
-          if (active) setBranchesData(res);
+          if (active && !watchdogFired) setBranchesData(res);
         } else if (section === 'reps') {
           const res = await apiRequest<{ reps: RepMetricRow[]; targetMode?: RepTargetMode }>(`/api/analytics/reps?${qs}`);
-          if (active) {
+          if (active && !watchdogFired) {
             setRepsData(res.reps);
             if (res.targetMode === 'manual' || res.targetMode === 'auto') {
               setRepsTargetMode(res.targetMode);
@@ -406,7 +419,7 @@ export default function App() {
           }
         } else if (section === 'items') {
           const res = await apiRequest<ItemCategoriesAnalyticsResponse>(`/api/analytics/items?${qs}`);
-          if (active) {
+          if (active && !watchdogFired) {
             setItemCategoriesData(res);
             if (jobTitleFilter !== 'ALL' && !res.jobTitleOptions.includes(jobTitleFilter)) {
               setJobTitleFilter('ALL');
@@ -414,7 +427,7 @@ export default function App() {
           }
         } else if (section === 'competitions') {
           const res = await apiRequest<CompetitionAnalyticsResponse>(`/api/competitions/analytics?${qs}`);
-          if (active) {
+          if (active && !watchdogFired) {
             setCompetitionsData(res);
             if (res.competition && res.competition.id !== selectedCompetitionId) {
               setSelectedCompetitionId(res.competition.id);
@@ -424,17 +437,22 @@ export default function App() {
           }
         } else if (section === 'timeline') {
           const res = await apiRequest<{ series: TimelinePoint[] }>(`/api/analytics/timeline?${qs}`);
-          if (active) setTimelineData(res.series);
+          if (active && !watchdogFired) setTimelineData(res.series);
         } else if (section === 'returns-bonus') {
           const res = await apiRequest<ReturnsBonusAnalyticsResponse>(`/api/analytics/returns-bonus?${qs}`);
-          if (active) setReturnsBonusData(res);
+          if (active && !watchdogFired) setReturnsBonusData(res);
         } else if (section === 'commissions') {
           const res = await apiRequest<CommissionsAnalyticsResponse>(`/api/analytics/commissions?${qs}`);
-          if (active) setCommissionsData(res);
+          if (active && !watchdogFired) setCommissionsData(res);
         }
-      } catch {
-        // handled cleanly via empty states
+      } catch (err) {
+        if (active && !watchdogFired) {
+          const message = err instanceof Error ? err.message : 'تعذر تحميل بيانات هذه الشاشة. يرجى إعادة المحاولة.';
+          console.error('[Data load error]', section, err);
+          setSectionError(message);
+        }
       } finally {
+        clearTimeout(watchdogTimer);
         if (active) setLoading(false);
       }
     };
@@ -442,6 +460,7 @@ export default function App() {
     loadSectionData();
     return () => {
       active = false;
+      clearTimeout(watchdogTimer);
     };
   }, [user, section, buildQueryString, refreshTick]);
 
@@ -449,6 +468,7 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setTempLoginPassword('');
+    setSectionError(null);
     setDashData(null);
     setSectorsData(null);
     setBranchesData(null);
@@ -872,6 +892,24 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 p-5 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {sectionError && (
+            <div className="mb-4 bg-rose-50 border border-rose-200 text-rose-900 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="text-xs leading-relaxed">
+                <div className="font-bold mb-0.5">تعذر تحميل بيانات الشاشة</div>
+                <div>{sectionError}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSectionError(null);
+                  setRefreshTick((t) => t + 1);
+                }}
+                className="px-3 py-1.5 text-xs font-semibold bg-rose-700 hover:bg-rose-800 text-white rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                إعادة المحاولة
+              </button>
+            </div>
+          )}
           <ErrorBoundary
             tabLabel={currentNavLabel}
             onErrorCaptured={(error, componentStack) => {
@@ -885,7 +923,7 @@ export default function App() {
           {section === 'dashboard' && (
             <ExecutiveDashboard
               data={dashData}
-              loading={loading}
+              loading={loading && !sectionError}
               source={source}
               sectorFilter={effectiveSectorFilter}
               startDate={startDate}
@@ -911,7 +949,7 @@ export default function App() {
               globalSectorFilter={effectiveSectorFilter}
               startDate={startDate}
               endDate={endDate}
-              loading={loading}
+              loading={loading && !sectionError}
             />
           )}
 
@@ -922,7 +960,7 @@ export default function App() {
               totalUnlinkedSales={branchesData?.totalUnlinkedSales ?? 0}
               totalUnlinkedNetSales={branchesData?.totalUnlinkedNetSales ?? 0}
               totalUnlinkedCount={branchesData?.totalUnlinkedCount ?? 0}
-              loading={loading}
+              loading={loading && !sectionError}
               initialTab={branchesInitialTab}
               authorizedSectors={authorizedSectors}
               source={source}
@@ -944,7 +982,7 @@ export default function App() {
               isAdmin={isAdmin}
               canEditTargets={canEditTargets}
               authorizedSectors={authorizedSectors}
-              loading={loading}
+              loading={loading && !sectionError}
               onTargetModeChange={(nextMode) => setRepsTargetMode(nextMode)}
               onRefresh={() => setRefreshTick((t) => t + 1)}
             />
@@ -963,7 +1001,7 @@ export default function App() {
               isAdmin={isAdmin}
               canEditTargets={canEditTargets}
               authorizedSectors={authorizedSectors}
-              loading={loading}
+              loading={loading && !sectionError}
               onRefresh={() => setRefreshTick((t) => t + 1)}
             />
           )}
@@ -971,7 +1009,7 @@ export default function App() {
           {section === 'competitions' && (
             <CompetitionsView
               data={competitionsData}
-              loading={loading}
+              loading={loading && !sectionError}
               isAdmin={isAdmin}
               canEditTargets={canEditTargets}
               requestedSource={source}
@@ -993,7 +1031,7 @@ export default function App() {
               sectorFilter={effectiveSectorFilter}
               startDate={startDate}
               endDate={endDate}
-              loading={loading}
+              loading={loading && !sectionError}
             />
           )}
 
@@ -1009,7 +1047,7 @@ export default function App() {
           {section === 'returns-bonus' && (
             <ReturnsBonusView
               data={returnsBonusData}
-              loading={loading}
+              loading={loading && !sectionError}
               authorizedSectors={authorizedSectors}
               source={source}
               selectedSector={effectiveSectorFilter}
@@ -1022,7 +1060,7 @@ export default function App() {
           {section === 'commissions' && (
             <CommissionsView
               data={commissionsData}
-              loading={loading}
+              loading={loading && !sectionError}
               canEditTargets={canEditTargets}
               authorizedSectors={authorizedSectors}
               source={source}
