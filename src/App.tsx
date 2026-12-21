@@ -61,7 +61,12 @@ import { apiRequest, setAuthToken, setOnConnectionIssue, setOnUnauthorized } fro
 import { setActiveSupabaseSession } from './utils/client-auth';
 import { formatDateTime } from './utils/format';
 import { canEditTargetsRole, getRoleShortLabel } from './utils/roles';
-import { isSupabaseConfigured, supabaseGetCurrentSession, supabaseSignOut } from './utils/supabase-sync';
+import {
+  isSupabaseConfigured,
+  subscribeSupabaseSyncProgress,
+  supabaseGetCurrentSession,
+  supabaseSignOut,
+} from './utils/supabase-sync';
 
 type NavSection =
   | 'dashboard'
@@ -174,6 +179,7 @@ export default function App() {
   const [availableSectors, setAvailableSectors] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [sectionError, setSectionError] = useState<string | null>(null);
+  const [syncProgress, setSyncProgress] = useState<{ message: string; percent: number } | null>(null);
   const [connectionIssue, setConnectionIssue] = useState<string | null>(null);
 
   const authorizedSectors = useMemo(
@@ -379,16 +385,30 @@ export default function App() {
     let active = true;
     const qs = buildQueryString();
     let watchdogFired = false;
-    const watchdogTimer = setTimeout(() => {
-      if (!active) return;
-      watchdogFired = true;
-      setLoading(false);
-      setSectionError('انتهت مهلة تحميل البيانات من Supabase. تحقق من الاتصال أو سياسات RLS ثم اضغط «إعادة المحاولة».');
-    }, 80_000);
+    let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+    const armWatchdog = () => {
+      if (watchdogTimer) clearTimeout(watchdogTimer);
+      watchdogTimer = setTimeout(() => {
+        if (!active) return;
+        watchdogFired = true;
+        setLoading(false);
+        setSyncProgress(null);
+        setSectionError('انتهت مهلة تحميل البيانات من Supabase. تحقق من الاتصال أو سياسات RLS ثم اضغط «إعادة المحاولة».');
+      }, 60_000);
+    };
+    armWatchdog();
+    const unsubscribeProgress = subscribeSupabaseSyncProgress((progress) => {
+      if (!active || watchdogFired) return;
+      armWatchdog();
+      if (progress.phase === 'rehydrating') {
+        setSyncProgress({ message: progress.message, percent: progress.percent });
+      }
+    });
 
     const loadSectionData = async () => {
       setLoading(true);
       setSectionError(null);
+      setSyncProgress(null);
       try {
         if (section === 'dashboard') {
           const res = await apiRequest<DashboardSummaryResponse>(`/api/analytics/dashboard?${qs}`);
@@ -452,15 +472,20 @@ export default function App() {
           setSectionError(message);
         }
       } finally {
-        clearTimeout(watchdogTimer);
-        if (active) setLoading(false);
+        if (watchdogTimer) clearTimeout(watchdogTimer);
+        unsubscribeProgress();
+        if (active) {
+          setSyncProgress(null);
+          setLoading(false);
+        }
       }
     };
 
     loadSectionData();
     return () => {
       active = false;
-      clearTimeout(watchdogTimer);
+      if (watchdogTimer) clearTimeout(watchdogTimer);
+      unsubscribeProgress();
     };
   }, [user, section, buildQueryString, refreshTick]);
 
@@ -892,6 +917,22 @@ export default function App() {
 
         {/* Main Viewport */}
         <main className="flex-1 p-5 lg:p-6 max-w-[1600px] w-full mx-auto">
+          {loading && !sectionError && syncProgress && (
+            <div className="mb-4 bg-white border border-slate-200 rounded-xl p-3.5 shadow-sm">
+              <div className="flex items-center justify-between gap-3 text-xs text-slate-700 mb-2">
+                <span className="font-semibold">{syncProgress.message}</span>
+                {syncProgress.percent > 0 && (
+                  <span className="font-mono text-slate-500">{syncProgress.percent}%</span>
+                )}
+              </div>
+              <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-indigo-600 transition-all duration-300"
+                  style={{ width: `${Math.max(4, Math.min(100, syncProgress.percent))}%` }}
+                />
+              </div>
+            </div>
+          )}
           {sectionError && (
             <div className="mb-4 bg-rose-50 border border-rose-200 text-rose-900 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs leading-relaxed">

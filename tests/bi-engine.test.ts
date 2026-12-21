@@ -75,8 +75,20 @@ import {
 } from '../src/utils/sector-filter.ts';
 import { computeCommissionSummaryKpis } from '../src/utils/commissions.ts';
 import { getDepartmentManagerRules, saveDepartmentManagerRules } from '../src/utils/dept-manager-rules.ts';
-import { SUPABASE_SCHEMA_SQL } from '../src/utils/supabase-sql.ts';
+import {
+  handleCommitImport,
+  handleGetDashboard,
+  handleGetSectors,
+  handlePutRepTargetMode,
+  HandlerHttpError,
+  normalizeHandlerError,
+} from '../core/handlers/index.ts';
 import { computeSalesDeltaPlan } from '../src/utils/supabase-sync.ts';
+
+const SUPABASE_SCHEMA_SQL = fs.readFileSync(
+  path.join(process.cwd(), 'supabase', 'schema.sql'),
+  'utf8'
+);
 
 function buildReferenceTestWorkbook(): Buffer {
   const wb = XLSX.utils.book_new();
@@ -7924,8 +7936,19 @@ function runTests() {
   // ------------------------------------------------------------------
   // 60. Supabase Schema Parity, Atomic RPC & Hardened Security Checks
   // ------------------------------------------------------------------
-  const schemaSqlDisk = fs.readFileSync(path.join(process.cwd(), 'supabase', 'schema.sql'), 'utf8');
-  assert.equal(schemaSqlDisk, SUPABASE_SCHEMA_SQL, 'supabase/schema.sql and supabase-sql.ts must be byte-for-byte identical');
+  const supabaseSqlBridgeSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'utils', 'supabase-sql.ts'),
+    'utf8'
+  );
+  assert.ok(
+    supabaseSqlBridgeSrc.includes("import schemaSql from '../../supabase/schema.sql?raw';"),
+    'src/utils/supabase-sql.ts must import supabase/schema.sql via Vite ?raw as Single Source of Truth'
+  );
+  assert.equal(
+    supabaseSqlBridgeSrc.includes('CREATE TABLE IF NOT EXISTS'),
+    false,
+    'src/utils/supabase-sql.ts must NOT duplicate SQL DDL inline'
+  );
   assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE OR REPLACE FUNCTION public.replace_competition_items'), true);
   assert.equal(SUPABASE_SCHEMA_SQL.includes('CREATE POLICY "allow_app_access"'), false);
   assert.equal(SUPABASE_SCHEMA_SQL.includes('GRANT ALL PRIVILEGES'), false);
@@ -8284,7 +8307,11 @@ function runTests() {
   assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.admin_list_user_profiles'));
   assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.admin_update_user_profile'));
   assert.ok(authMigrationSql.includes("NOTIFY pgrst, 'reload schema';"));
-  assert.ok(authMigrationSql.includes('has_sector_access(resolved_sector)'));
+  assert.ok(
+    authMigrationSql.includes('has_sector_access(resolved_sector)') ||
+      authMigrationSql.includes('current_user_allowed_sectors()) ? trim(resolved_sector)'),
+    'sales_records RLS must strictly scope reads by resolved_sector'
+  );
   assert.ok(authMigrationSql.includes('CREATE OR REPLACE FUNCTION public.list_available_sectors()'));
   assert.ok(authMigrationSql.includes(`'["ALL"]'::jsonb`));
   const authMigrationCodeOnly = authMigrationSql.replace(/^\s*--.*$/gm, '');
@@ -8336,7 +8363,8 @@ function runTests() {
   assert.ok(supabaseSyncSrc.includes("sb.rpc('get_my_profile')"), 'supabase-sync must keep get_my_profile RPC with timeout');
   assert.ok(supabaseSyncSrc.includes('fetchOptionalSingleList'), 'supabase-sync must handle optional table errors without hanging');
   assert.ok(supabaseSyncSrc.includes('isMissingTableError(errObj)'), 'fetchOptionalPaged must gracefully handle missing/restricted tables');
-  assert.ok(supabaseSyncSrc.includes('fetchSalesRecordsFast'), 'supabase-sync must fetch sales_records in concurrent waves');
+  assert.ok(supabaseSyncSrc.includes('fetchSalesRecordsFast'), 'supabase-sync must fetch sales_records with adaptive keyset pagination');
+  assert.ok(supabaseSyncSrc.includes('isStatementTimeoutError'), 'supabase-sync must adapt chunk size on Postgres 57014 statement timeout');
   assert.ok(supabaseSyncSrc.includes('fetchBatchScopedOrFallback'), 'supabase-sync must scope master tables to active batch first');
   assert.ok(supabaseSyncSrc.includes('getLastSupabaseSyncStage'), 'supabase-sync must expose live stage for timeout diagnostics');
   assert.ok(supabaseSyncSrc.includes('batchHydrated'), 'supabase-sync must signal when batch was hydrated for IndexedDB persistence');
@@ -8355,13 +8383,66 @@ function runTests() {
 
   const step3SqlSrc = fs.readFileSync(path.join(process.cwd(), 'supabase', 'migrations', 'step3_supabase_auth_rls.sql'), 'utf8');
   assert.ok(step3SqlSrc.includes('(SELECT public.is_app_admin())'), 'step3 SQL must wrap is_app_admin() with InitPlan SELECT caching');
+  assert.ok(step3SqlSrc.includes('current_user_allowed_sectors()'), 'step3 SQL must expose InitPlan-cached current_user_allowed_sectors()');
   assert.ok(step3SqlSrc.includes('idx_sales_records_batch_id_id'), 'step3 SQL must index sales_records(batch_id, id)');
 
   assert.ok(appSrc.includes('sectionError'), 'App.tsx must surface load errors instead of swallowing them');
   assert.ok(appSrc.includes('إعادة المحاولة'), 'App.tsx must offer a retry button on load error');
   assert.ok(appSrc.includes('watchdogTimer'), 'App.tsx must stop skeleton loading if a request ever stalls');
 
-  console.log('All Sales BI Engine tests PASSED (65/65 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 66. Step 3 Unified API Handlers (core/handlers/*) & Zero Node Leakage
+  // ------------------------------------------------------------------
+  const handlerFiles = ['index.ts', 'types.ts', 'analytics-handlers.ts', 'sectors-handlers.ts', 'import-handlers.ts'];
+  const forbiddenNodeRuntimeImport =
+    /(?:from\s+['"](?:node:|fs['"]|path['"]|crypto['"]|express['"]|multer['"]|dotenv['"])|require\s*\(|^\s*import\s+(?!type\b)[^;]*['"]better-sqlite3['"])/m;
+  for (const hf of handlerFiles) {
+    const src = fs.readFileSync(path.join(process.cwd(), 'core', 'handlers', hf), 'utf8');
+    assert.equal(
+      forbiddenNodeRuntimeImport.test(src),
+      false,
+      `core/handlers/${hf} must NOT import Node-only runtime modules`
+    );
+  }
+  assert.ok(
+    clientApiSrc.includes("from '../../core/handlers/index.ts'"),
+    'client-api.ts must delegate shared routes to core/handlers/index.ts'
+  );
+  assert.ok(
+    serverSrc.includes("from './core/handlers/index.ts'"),
+    'server.ts must delegate shared routes to core/handlers/index.ts'
+  );
+
+  // Direct RBAC & runtime smoke checks against shared handlers
+  const hDb = createSeededTestDb();
+  assert.throws(
+    () => handleGetDashboard({ db: hDb, user: null }, { source: 'VF05N' }),
+    (err: unknown) => err instanceof HandlerHttpError && err.status === 401
+  );
+  assert.throws(
+    () =>
+      handlePutRepTargetMode(
+        { db: hDb, user: { ...adminUser, role: 'standard_user' } },
+        { targetMode: 'manual' }
+      ),
+    (err: unknown) => err instanceof HandlerHttpError && err.status === 403
+  );
+  assert.throws(
+    () =>
+      handleCommitImport(
+        { db: hDb, user: { ...adminUser, role: 'sector_manager' } },
+        { validationToken: 'tok' }
+      ),
+    (err: unknown) => err instanceof HandlerHttpError && err.status === 403
+  );
+  const internalErr = Object.assign(new Error('SQLITE_ERROR: boom'), { name: 'SqliteError', code: 'SQLITE_ERROR' });
+  const mappedInternal = normalizeHandlerError(internalErr, 'فشل داخلي');
+  assert.equal(mappedInternal.status, 500, 'normalizeHandlerError must preserve HTTP 500 for internal runtime errors');
+  assert.ok(Array.isArray(handleGetSectors({ db: hDb, user: adminUser }).sectors));
+  assert.ok(handleGetDashboard({ db: hDb, user: adminUser }, { source: 'VF05N' }).kpis !== undefined);
+  hDb.close();
+
+  console.log('All Sales BI Engine tests PASSED (66/66 assertion groups verified).');
 }
 
 runTests();

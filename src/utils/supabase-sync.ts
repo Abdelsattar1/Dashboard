@@ -49,6 +49,11 @@ function formatSupabaseError(err: { code?: string; message?: string } | null | u
     );
   }
   const msg = String(err.message || '');
+  if (err.code === '57014' || /canceling statement due to statement timeout|statement timeout/i.test(msg)) {
+    return new Error(
+      'تجاوز استعلام قاعدة البيانات مهلة التنفيذ في Supabase (statement timeout). يرجى تشغيل آخر نسخة من supabase/migrations/step3_supabase_auth_rls.sql في Supabase SQL Editor لتسريع سياسات RLS والفهارس ثم إعادة المحاولة.'
+    );
+  }
   if (
     err.code === '42703' ||
     err.code === 'PGRST204' ||
@@ -201,13 +206,19 @@ export function subscribeSupabaseSyncProgress(listener: SyncProgressListener): (
 }
 
 let lastSupabaseSyncStage = '';
+let lastSupabaseSyncProgressAt = 0;
 
 export function getLastSupabaseSyncStage(): string {
   return lastSupabaseSyncStage;
 }
 
+export function getLastSupabaseSyncProgressAt(): number {
+  return lastSupabaseSyncProgressAt;
+}
+
 function setSyncStage(stage: string, message?: string, percent = 0): void {
   lastSupabaseSyncStage = stage;
+  lastSupabaseSyncProgressAt = Date.now();
   if (message) {
     emitSyncProgress({
       phase: 'rehydrating',
@@ -749,6 +760,54 @@ async function fetchBatchScopedOrFallback<T extends { id: number; batch_id: numb
   return fetchAllPaged<T>(table, undefined, opts);
 }
 
+const SALES_RECORDS_SYNC_COLUMNS = [
+  'id',
+  'batch_id',
+  'source_type',
+  'doc_number',
+  'billing_date',
+  'payer_code',
+  'payer_name',
+  'sold_to_code',
+  'sold_to_name',
+  'item_code',
+  'item_name',
+  'rep_code',
+  'quantity',
+  'sales_value',
+  'net_sales_value',
+  'tax_value',
+  'resolved_sector',
+  'resolved_department',
+  'resolved_chain_name',
+  'resolved_branch_code',
+  'resolved_branch_name',
+  'resolved_rep_code',
+  'resolved_rep_name',
+  'resolved_item_name',
+  'is_return',
+  'composite_key',
+  'occurrence_index',
+  'content_hash',
+].join(',');
+
+function isStatementTimeoutError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === '57014' ||
+    msg.includes('statement timeout') ||
+    msg.includes('canceling statement')
+  );
+}
+
+function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '').trim();
+  return code === '42703' || code === 'PGRST204';
+}
+
 async function fetchSalesRecordsFast<T extends { id: number }>(
   opts?: {
     timeoutMs?: number;
@@ -758,73 +817,173 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
   }
 ): Promise<T[]> {
   const sb = getSupabaseClient();
-  const pageSize = 1000;
-  const concurrency = 4;
-  const timeoutMs = opts?.timeoutMs ?? 25_000;
-  const maxRetries = opts?.maxRetries ?? 1;
+  const timeoutMs = opts?.timeoutMs ?? 20_000;
+  const maxRetries = opts?.maxRetries ?? 2;
   const signal = opts?.signal;
-  const expectedPages =
-    typeof opts?.expectedCount === 'number' && opts.expectedCount > 0
-      ? Math.max(1, Math.ceil(opts.expectedCount / pageSize))
-      : null;
+  const pageSizeSteps = [1000, 500, 250, 125, 50];
+  let selectColumns = SALES_RECORDS_SYNC_COLUMNS;
+  let loadedCount = 0;
+  const expectedTotal =
+    typeof opts?.expectedCount === 'number' && opts.expectedCount > 0 ? opts.expectedCount : null;
 
-  const deduped = new Map<number, T>();
+  const reportProgress = (labelSuffix?: string) => {
+    const progressLabel = expectedTotal
+      ? `sales_records (${loadedCount}/${expectedTotal} سجل)`
+      : `sales_records (${loadedCount} سجل)`;
+    const pct = expectedTotal ? Math.min(95, Math.round((loadedCount / expectedTotal) * 90)) : 0;
+    const msg = expectedTotal
+      ? `جارٍ تحميل بيانات المبيعات (${loadedCount.toLocaleString('en-US')} من ~${expectedTotal.toLocaleString('en-US')})...`
+      : `جارٍ تحميل بيانات المبيعات (${loadedCount.toLocaleString('en-US')} سجل${labelSuffix ? ` — ${labelSuffix}` : ''})...`;
+    setSyncStage(progressLabel, msg, pct);
+  };
 
-  const fetchRangePage = async (pageIndex: number): Promise<T[]> => {
-    const from = pageIndex * pageSize;
-    const to = from + pageSize - 1;
-    const pageLabel = expectedPages
-      ? `sales_records (صفحة ${pageIndex + 1}/${expectedPages})`
-      : `sales_records (صفحة ${pageIndex + 1})`;
-    return executeWithTimeoutRetry<T[]>(
-      async () => {
-        const { data, error } = await sb
-          .from('sales_records')
-          .select('*')
-          .order('id', { ascending: true })
-          .range(from, to);
-        return { data: (data || []) as T[], error };
-      },
-      { timeoutMs, maxRetries, signal, label: pageLabel }
-    );
+  // Pure keyset worker over a disjoint PK range (startExclusive, endInclusive | null).
+  // Uses zero OFFSET and auto-shrinks chunk size on Postgres 57014 statement timeout.
+  const fetchKeysetRange = async (
+    rangeIdx: number,
+    startExclusive: number,
+    endInclusive: number | null
+  ): Promise<T[]> => {
+    let pageSizeIdx = 0;
+    let lastId = startExclusive;
+    let pageNo = 1;
+    const rangeOut: T[] = [];
+
+    while (true) {
+      if (signal?.aborted) throw createAbortError('sales_records');
+      let chunk: T[] = [];
+      let attempt = 0;
+      while (true) {
+        if (signal?.aborted) throw createAbortError('sales_records');
+        const activeSize = pageSizeSteps[pageSizeIdx];
+        try {
+          let query = sb
+            .from('sales_records')
+            .select(selectColumns)
+            .gt('id', lastId)
+            .order('id', { ascending: true })
+            .limit(activeSize);
+          if (endInclusive !== null) {
+            query = query.lte('id', endInclusive);
+          }
+          const res = await withTimeout(
+            Promise.resolve(query),
+            timeoutMs,
+            `sales_records (نطاق ${rangeIdx + 1}, صفحة ${pageNo}, حجم ${activeSize})`,
+            signal
+          );
+
+          if (!res.error) {
+            chunk = (res.data || []) as unknown as T[];
+            rangeOut.push(...chunk);
+            loadedCount += chunk.length;
+            reportProgress();
+            if (chunk.length < activeSize) {
+              return rangeOut;
+            }
+            break;
+          }
+
+          if (isMissingColumnError(res.error) && selectColumns !== '*') {
+            selectColumns = '*';
+            continue;
+          }
+
+          if (isStatementTimeoutError(res.error) && pageSizeIdx < pageSizeSteps.length - 1) {
+            pageSizeIdx++;
+            await sleepMs(250);
+            continue;
+          }
+
+          if (isRetryableSupabaseError(res.error) && attempt < maxRetries) {
+            attempt++;
+            await sleepMs(500 * attempt);
+            continue;
+          }
+
+          throw formatSupabaseError(res.error, `تعذر مزامنة جدول sales_records (صفحة ${pageNo})`);
+        } catch (err) {
+          if (isAbortLikeError(err) || signal?.aborted) {
+            throw createAbortError('sales_records');
+          }
+          const errObj =
+            err && typeof err === 'object'
+              ? (err as { code?: string; message?: string })
+              : { message: String(err) };
+          if (isStatementTimeoutError(errObj) && pageSizeIdx < pageSizeSteps.length - 1) {
+            pageSizeIdx++;
+            await sleepMs(250);
+            continue;
+          }
+          if (isRetryableSupabaseError(errObj) && attempt < maxRetries) {
+            attempt++;
+            await sleepMs(500 * attempt);
+            continue;
+          }
+          if (err instanceof Error) throw err;
+          throw formatSupabaseError(errObj, `تعذر مزامنة جدول sales_records (صفحة ${pageNo})`);
+        }
+      }
+
+      lastId = Number(chunk[chunk.length - 1].id);
+      if (endInclusive !== null && lastId >= endInclusive) {
+        break;
+      }
+      pageNo++;
+    }
+    return rangeOut;
   };
 
   if (signal?.aborted) throw createAbortError('sales_records');
-  setSyncStage('sales_records (صفحة 1)', 'جارٍ تحميل بيانات المبيعات...');
-  const firstPage = await fetchRangePage(0);
-  for (const row of firstPage) {
-    deduped.set(Number(row.id), row);
-  }
-  if (firstPage.length < pageSize) {
-    return Array.from(deduped.values()).sort((a, b) => Number(a.id) - Number(b.id));
-  }
+  reportProgress();
 
-  let nextPageIndex = 1;
-  let reachedEnd = false;
-  while (!reachedEnd) {
-    if (signal?.aborted) throw createAbortError('sales_records');
-    const waveIndices: number[] = [];
-    for (let i = 0; i < concurrency; i++) {
-      waveIndices.push(nextPageIndex + i);
+  // Probe PK bounds (2 O(1) index-only lookups) to partition large tables across 3 disjoint keyset workers.
+  let minId: number | null = null;
+  let maxId: number | null = null;
+  try {
+    const [minRes, maxRes] = await Promise.all([
+      withTimeout(
+        Promise.resolve(sb.from('sales_records').select('id').order('id', { ascending: true }).limit(1)),
+        10_000,
+        'sales_records (min id)',
+        signal
+      ),
+      withTimeout(
+        Promise.resolve(sb.from('sales_records').select('id').order('id', { ascending: false }).limit(1)),
+        10_000,
+        'sales_records (max id)',
+        signal
+      ),
+    ]);
+    if (!minRes.error && !maxRes.error && minRes.data?.[0]?.id && maxRes.data?.[0]?.id) {
+      minId = Number(minRes.data[0].id);
+      maxId = Number(maxRes.data[0].id);
     }
-    const waveLabel = expectedPages
-      ? `sales_records (صفحات ${waveIndices[0] + 1}-${Math.min(waveIndices[waveIndices.length - 1] + 1, expectedPages)}/${expectedPages})`
-      : `sales_records (صفحات ${waveIndices[0] + 1}-${waveIndices[waveIndices.length - 1] + 1})`;
-    setSyncStage(waveLabel, `جارٍ مزامنة بيانات المبيعات (${waveIndices[0] + 1}${expectedPages ? ` من ~${expectedPages}` : ''})...`);
-
-    const results = await Promise.all(waveIndices.map((idx) => fetchRangePage(idx)));
-    for (const chunk of results) {
-      for (const row of chunk) {
-        deduped.set(Number(row.id), row);
-      }
-      if (chunk.length < pageSize) {
-        reachedEnd = true;
-      }
-    }
-    nextPageIndex += concurrency;
+  } catch (err) {
+    if (isAbortLikeError(err) || signal?.aborted) throw createAbortError('sales_records');
+    // Fallback to single sequential keyset worker below
   }
 
-  return Array.from(deduped.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  if (minId !== null && maxId !== null && Number.isFinite(minId) && Number.isFinite(maxId) && maxId - minId >= 2000) {
+    const workerCount = 3;
+    const span = maxId - minId + 1;
+    const ranges: Array<{ startExclusive: number; endInclusive: number | null }> = [];
+    for (let i = 0; i < workerCount; i++) {
+      const startExclusive = i === 0 ? minId - 1 : minId + Math.floor((i * span) / workerCount) - 1;
+      const endInclusive = i === workerCount - 1 ? null : minId + Math.floor(((i + 1) * span) / workerCount) - 1;
+      ranges.push({ startExclusive, endInclusive });
+    }
+    const parts = await Promise.all(
+      ranges.map((r, idx) => fetchKeysetRange(idx, r.startExclusive, r.endInclusive))
+    );
+    const merged: T[] = [];
+    for (const part of parts) {
+      for (const row of part) merged.push(row);
+    }
+    return merged;
+  }
+
+  return fetchKeysetRange(0, 0, null);
 }
 
 async function insertInChunks(table: string, rows: Record<string, unknown>[], chunkSize = 200): Promise<void> {
@@ -1161,19 +1320,30 @@ export async function syncSupabaseToLocalDb(
 
   const wave2Promise = (async () => {
     if (!shouldHydrateBatch || !remoteBatch) return;
-    setSyncStage('tables', 'جارٍ تحميل الجداول الأساسية والمبيعات...');
-    const expectedSalesCount = Number(remoteBatch.vf05n_count || 0) + Number(remoteBatch.zsales_count || 0);
-    const [rawSectors, rawSecPeriodTargets, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawEntityPeriods, rawSales] = await Promise.all([
+    // Wait for Wave 1 optional reads to settle before pulling master tables + sales_records
+    // so we never hit Postgres with 15+ simultaneous queries that trigger statement_timeout.
+    await wave1Promise;
+    setSyncStage('tables', 'جارٍ تحميل الجداول الأساسية...');
+    const [rawSectors, rawSecPeriodTargets, rawChains, rawBranches] = await Promise.all([
       fetchBatchScopedOrFallback<(typeof batchSectors)[number]>('sectors', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
       fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets', { timeoutMs: 15_000, maxRetries: 1, batchId: remoteBatch.id, signal }),
       fetchBatchScopedOrFallback<(typeof batchChains)[number]>('departments_chains', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
       fetchBatchScopedOrFallback<(typeof batchBranches)[number]>('branches', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+    ]);
+    const [rawReps, rawItems, rawCatTargets, rawEntityPeriods] = await Promise.all([
       fetchBatchScopedOrFallback<(typeof batchReps)[number]>('sales_reps', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
       fetchBatchScopedOrFallback<(typeof batchItems)[number]>('items', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
       fetchBatchScopedOrFallback<(typeof batchCatTargets)[number]>('category_targets', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
       fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors', { timeoutMs: 15_000, maxRetries: 1, batchId: remoteBatch.id, signal }),
-      fetchSalesRecordsFast<(typeof batchSales)[number]>({ timeoutMs: 25_000, maxRetries: 1, signal, expectedCount: expectedSalesCount }),
     ]);
+    const expectedSalesCount = Number(remoteBatch.vf05n_count || 0) + Number(remoteBatch.zsales_count || 0);
+    // Fetch sales_records with full DB headroom so Postgres never trips statement_timeout (57014).
+    const rawSales = await fetchSalesRecordsFast<(typeof batchSales)[number]>({
+      timeoutMs: 20_000,
+      maxRetries: 2,
+      signal,
+      expectedCount: expectedSalesCount,
+    });
 
     const byBatchAsc = <T extends { batch_id: number; id: number }>(arr: T[]) =>
       [...arr].sort((a, b) => a.batch_id - b.batch_id || a.id - b.id);

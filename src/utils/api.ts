@@ -82,6 +82,7 @@ async function resolveExecutionMode(): Promise<ApiExecutionMode> {
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 75_000;
+const CLIENT_SUPABASE_REQUEST_TIMEOUT_MS = 450_000;
 const REQUEST_TIMEOUT_ERROR =
   'انتهت مهلة تحميل البيانات من الخادم/Supabase. يرجى التحقق من الاتصال بالإنترنت وإعادة المحاولة.';
 
@@ -105,9 +106,12 @@ function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> 
 
 async function invokeClientApi<T>(url: string, options: RequestInit): Promise<T> {
   try {
+    const timeoutMs = isSupabaseConfigured()
+      ? CLIENT_SUPABASE_REQUEST_TIMEOUT_MS
+      : DEFAULT_REQUEST_TIMEOUT_MS;
     return await raceWithTimeout(
       handleClientApiRequest<T>(url, options, authToken),
-      DEFAULT_REQUEST_TIMEOUT_MS
+      timeoutMs
     );
   } catch (err) {
     if (err instanceof ClientHttpError && err.status === 401) {

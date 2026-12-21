@@ -9,24 +9,35 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
-  getBranchesAnalytics,
-  getCommissionsAnalytics,
-  getDashboardSummary,
-  getDepartmentsChainsBreakdown,
-  getItemCategoriesAnalytics,
-  getItemsAnalytics,
-  getRepsAnalytics,
-  getReturnsBonusAnalytics,
-  getSalesTransactions,
-  getSavedCommissionRules,
-  getSavedRepTargetMode,
-  getTimelineSeries,
-  saveCommissionRules,
-  saveItemCategoryTargets,
-  saveRepManualTargets,
-  saveRepTargetMode,
-  type ItemCategoryTargetInput,
-  type RepManualTargetInput,
+  getDynamicActiveSectors as getDynamicActiveSectorsShared,
+  handleCommitImport,
+  handleGenerateImportTemplate,
+  handleGetBranchesAnalytics,
+  handleGetCommissionRules,
+  handleGetCommissions,
+  handleGetDashboard,
+  handleGetDepartmentManagerRules,
+  handleGetImportHistory,
+  handleGetItemsAnalytics,
+  handleGetRepsAnalytics,
+  handleGetReturnsBonus,
+  handleGetSectors,
+  handleGetSectorsAnalytics,
+  handleGetTimeline,
+  handleGetTransactions,
+  handlePutCommissionRules,
+  handlePutDepartmentManagerRules,
+  handlePutItemCategoryTargets,
+  handlePutRepManualTargets,
+  handlePutRepTargetMode,
+  handleRollbackImport,
+  handleValidateImport,
+  parseStrictUserRole,
+  sanitizeSectorsInput,
+} from './core/handlers/index.ts';
+import type {
+  ItemCategoryTargetInput,
+  RepManualTargetInput,
 } from './server/analytics-engine.ts';
 import {
   createCompetition,
@@ -52,19 +63,7 @@ import {
   type AuthenticatedRequest,
   type DbUserRow,
 } from './server/auth.ts';
-import {
-  getDepartmentManagerRules,
-  saveDepartmentManagerRules,
-} from './src/utils/dept-manager-rules.ts';
 import { initDatabase } from './server/db.ts';
-import {
-  canonicalizeSectorName,
-  commitValidatedImport,
-  generateStandardTemplateWorkbook,
-  getActiveSalesPeriods,
-  rollbackToBatch,
-  validateExcelBuffer,
-} from './server/excel-engine.ts';
 import {
   enrichAuditWithGemini,
   executeAutoFix,
@@ -72,7 +71,7 @@ import {
   rollbackAutoFix,
   runSmartAudit,
 } from './server/smart-auditor.ts';
-import type { AutoFixActionType, ImportBatchHistoryItem, SalesSource, UserRole } from './src/types/bi.ts';
+import type { AutoFixActionType, UserRole } from './src/types/bi.ts';
 import { normalizeSectorQueryInput } from './src/utils/sector-filter.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -309,83 +308,72 @@ async function startServer() {
   });
 
   // ==================== ANALYTICS ROUTES ====================
-  const parseSource = (raw: unknown): SalesSource => (raw === 'ZSALES' ? 'ZSALES' : 'VF05N');
+  const buildFilter = (req: AuthenticatedRequest) => ({
+    source: typeof req.query.source === 'string' ? req.query.source : undefined,
+    startDate: typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined,
+    endDate: typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined,
+    sector: normalizeSectorQueryInput(req.query.sector, req.query.sectors),
+  });
+  const ctxFor = (req: AuthenticatedRequest) => ({ db, user: req.user ?? null });
 
   app.get('/api/analytics/dashboard', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-
-    const data = getDashboardSummary(db, req.user!, { source, startDate, endDate, sector });
-    res.json(data);
+    try {
+      res.json(handleGetDashboard(ctxFor(req), buildFilter(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل ملخص لوحة القيادة');
+    }
   });
 
   app.get('/api/analytics/sectors', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-
-    const summary = getDashboardSummary(db, req.user!, { source, startDate, endDate, sector });
-    const chains = getDepartmentsChainsBreakdown(db, req.user!, { source, startDate, endDate, sector });
-    res.json({ sectors: summary.sectors, aggregations: summary.aggregations, chains });
+    try {
+      res.json(handleGetSectorsAnalytics(ctxFor(req), buildFilter(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل تحليل القطاعات');
+    }
   });
 
   app.get('/api/analytics/branches', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-
-    const result = getBranchesAnalytics(db, req.user!, { source, startDate, endDate, sector });
-    if (result.diagnostics.differenceCount !== 0 || result.diagnostics.consolidatedDuplicateNameCount > 0) {
-      console.log('[Branches/Reps Diagnostics]', JSON.stringify(result.diagnostics));
+    try {
+      const result = handleGetBranchesAnalytics(ctxFor(req), buildFilter(req));
+      if (result.diagnostics.differenceCount !== 0 || result.diagnostics.consolidatedDuplicateNameCount > 0) {
+        console.log('[Branches/Reps Diagnostics]', JSON.stringify(result.diagnostics));
+      }
+      res.json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل تحليل الفروع');
     }
-    res.json(result);
   });
 
   app.get('/api/analytics/reps', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-    const rawMode = typeof req.query.targetMode === 'string' ? req.query.targetMode.trim() : '';
-    const targetMode =
-      rawMode === 'manual' || rawMode === 'auto' ? rawMode : getSavedRepTargetMode(db);
-
-    const reps = getRepsAnalytics(db, req.user!, { source, startDate, endDate, sector, targetMode });
-    const { diagnostics } = getBranchesAnalytics(db, req.user!, { source, startDate, endDate, sector });
-    res.json({ reps, targetMode, diagnostics });
+    try {
+      res.json(
+        handleGetRepsAnalytics(ctxFor(req), {
+          ...buildFilter(req),
+          targetMode: typeof req.query.targetMode === 'string' ? req.query.targetMode : undefined,
+        })
+      );
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل تحليل المناديب');
+    }
   });
 
   app.put('/api/analytics/reps/target-mode', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
-    const { targetMode } = req.body as { targetMode?: string };
-    if (targetMode !== 'auto' && targetMode !== 'manual') {
-      res.status(400).json({ error: 'وضع الأهداف غير صالح (يجب أن يكون auto أو manual)' });
-      return;
-    }
     try {
-      const saved = saveRepTargetMode(db, targetMode, req.user!);
-      res.json({ success: true, targetMode: saved });
+      res.json(handlePutRepTargetMode(ctxFor(req), req.body as { targetMode?: string }));
     } catch (err) {
       sendRouteError(res, err, 'تعذر تحديث وضع أهداف المناديب');
     }
   });
 
   app.put('/api/analytics/reps/manual-targets', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
-    const { targets, startDate, endDate, periodKey } = req.body as {
-      targets?: RepManualTargetInput[];
-      startDate?: string;
-      endDate?: string;
-      periodKey?: string;
-    };
-    if (!Array.isArray(targets)) {
-      res.status(400).json({ error: 'صيغة أهداف المناديب غير صالحة' });
-      return;
-    }
     try {
-      saveRepManualTargets(db, targets, req.user!, { startDate, endDate, periodKey });
+      const body = req.body as {
+        targets?: RepManualTargetInput[];
+        startDate?: string;
+        endDate?: string;
+        periodKey?: string;
+      };
+      handlePutRepManualTargets(ctxFor(req), body);
       res.json({ success: true });
     } catch (err) {
       sendRouteError(res, err, 'تعذر حفظ الأهداف اليدوية للمناديب');
@@ -393,123 +381,100 @@ async function startServer() {
   });
 
   app.get('/api/analytics/items', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-    const jobTitle = typeof req.query.jobTitle === 'string' ? req.query.jobTitle.trim() : undefined;
-
-    const categoryAnalysis = getItemCategoriesAnalytics(db, req.user!, {
-      source,
-      startDate,
-      endDate,
-      sector,
-      jobTitle,
-    });
-    const items = getItemsAnalytics(db, req.user!, { source, startDate, endDate, sector });
-    res.json({ ...categoryAnalysis, items });
+    try {
+      res.json(
+        handleGetItemsAnalytics(ctxFor(req), {
+          ...buildFilter(req),
+          jobTitle: typeof req.query.jobTitle === 'string' ? req.query.jobTitle : undefined,
+        })
+      );
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل تحليل الأصناف');
+    }
   });
 
   app.put('/api/analytics/item-category-targets', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
-    const { targets, startDate, endDate, periodKey } = req.body as {
-      targets?: ItemCategoryTargetInput[];
-      startDate?: string;
-      endDate?: string;
-      periodKey?: string;
-    };
-    if (!Array.isArray(targets)) {
-      res.status(400).json({ error: 'صيغة أهداف الفئات غير صالحة' });
-      return;
-    }
     try {
-      saveItemCategoryTargets(db, targets, req.user!, { startDate, endDate, periodKey });
-      res.json({ success: true });
+      const body = req.body as {
+        targets?: ItemCategoryTargetInput[];
+        startDate?: string;
+        endDate?: string;
+        periodKey?: string;
+      };
+      res.json(handlePutItemCategoryTargets(ctxFor(req), body));
     } catch (err) {
       sendRouteError(res, err, 'تعذر حفظ أهداف الفئات');
     }
   });
 
-  app.get('/api/analytics/department-manager-rules', requireAuth, (_req, res) => {
-    res.json({ rules: getDepartmentManagerRules(db) });
+  app.get('/api/analytics/department-manager-rules', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      res.json(handleGetDepartmentManagerRules(ctxFor(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل قواعد مديري الإدارات');
+    }
   });
 
   app.put('/api/analytics/department-manager-rules', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
     try {
-      const body = req.body as { rules?: unknown };
-      const saved = saveDepartmentManagerRules(db, body?.rules ?? body, req.user!);
-      res.json({ success: true, rules: saved });
+      res.json(handlePutDepartmentManagerRules(ctxFor(req), req.body as { rules?: unknown }));
     } catch (err) {
       sendRouteError(res, err, 'تعذر حفظ قواعد مديري الإدارات');
     }
   });
 
   app.get('/api/analytics/timeline', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-
-    const series = getTimelineSeries(db, req.user!, { source, startDate, endDate, sector });
-    res.json({ series });
+    try {
+      res.json(handleGetTimeline(ctxFor(req), buildFilter(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل السلسلة الزمنية');
+    }
   });
 
   app.get('/api/analytics/transactions', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-    const linkStatusRaw = typeof req.query.linkStatus === 'string' ? req.query.linkStatus : 'all';
-    const linkStatus = ['all', 'linked', 'unlinked_branch', 'unlinked_sector', 'returns'].includes(linkStatusRaw)
-      ? (linkStatusRaw as 'all' | 'linked' | 'unlinked_branch' | 'unlinked_sector' | 'returns')
-      : 'all';
-    const page = Number(req.query.page || 1);
-    const pageSize = Number(req.query.pageSize || 50);
-    const exportAll = req.query.exportAll === '1' || req.query.exportAll === 'true';
-
-    const result = getSalesTransactions(db, req.user!, {
-      source,
-      startDate,
-      endDate,
-      sector,
-      search,
-      linkStatus,
-      page,
-      pageSize,
-      exportAll,
-    });
-    res.json(result);
+    try {
+      res.json(
+        handleGetTransactions(ctxFor(req), {
+          ...buildFilter(req),
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          linkStatus: typeof req.query.linkStatus === 'string' ? req.query.linkStatus : 'all',
+          page: Number(req.query.page || 1),
+          pageSize: Number(req.query.pageSize || 50),
+          exportAll: req.query.exportAll === '1' || req.query.exportAll === 'true',
+        })
+      );
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل سجل المعاملات');
+    }
   });
 
   app.get('/api/analytics/returns-bonus', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-
-    const result = getReturnsBonusAnalytics(db, req.user!, { source, startDate, endDate, sector });
-    res.json(result);
+    try {
+      res.json(handleGetReturnsBonus(ctxFor(req), buildFilter(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل تحليل المرتجعات والبونص');
+    }
   });
 
   app.get('/api/analytics/commissions', requireAuth, (req: AuthenticatedRequest, res) => {
-    const source = parseSource(req.query.source);
-    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : undefined;
-    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : undefined;
-    const sector = normalizeSectorQueryInput(req.query.sector, req.query.sectors);
-
-    const result = getCommissionsAnalytics(db, req.user!, { source, startDate, endDate, sector });
-    res.json(result);
+    try {
+      res.json(handleGetCommissions(ctxFor(req), buildFilter(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل تحليل العمولات');
+    }
   });
 
-  app.get('/api/analytics/commission-rules', requireAuth, (_req: AuthenticatedRequest, res) => {
-    res.json({ rules: getSavedCommissionRules(db) });
+  app.get('/api/analytics/commission-rules', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      res.json(handleGetCommissionRules(ctxFor(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل قواعد العمولات');
+    }
   });
 
   app.put('/api/analytics/commission-rules', requireAuth, requireTargetEditor, (req: AuthenticatedRequest, res) => {
-    const body = req.body as { rules?: unknown };
     try {
-      const saved = saveCommissionRules(db, body?.rules ?? body, req.user!);
-      res.json({ success: true, rules: saved });
+      res.json(handlePutCommissionRules(ctxFor(req), req.body as { rules?: unknown }));
     } catch (err) {
       sendRouteError(res, err, 'تعذر حفظ قواعد العمولات');
     }
@@ -639,138 +604,55 @@ async function startServer() {
     try {
       const decodedFilename = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
       const filename = /[\u0600-\u06FF]/.test(decodedFilename) ? decodedFilename : req.file.originalname;
-      const existingPeriods = getActiveSalesPeriods(db);
-      const report = validateExcelBuffer(req.file.buffer, filename, existingPeriods, db);
-      res.json(report);
+      res.json(handleValidateImport(ctxFor(req), { bytes: req.file.buffer, filename }));
     } catch (err) {
       sendRouteError(res, err, 'تعذر تحليل ملف Excel');
     }
   });
 
   app.post('/api/import/commit', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
-    const { validationToken } = req.body as { validationToken?: string };
-    if (!validationToken) {
-      res.status(400).json({ error: 'رمز التحقق مطلوب لاعتماد الاستيراد' });
-      return;
-    }
     try {
-      const batch = commitValidatedImport(db, validationToken, {
-        id: req.user!.id,
-        fullName: req.user!.fullName,
-      });
-      res.json({ success: true, batch });
+      res.json(handleCommitImport(ctxFor(req), req.body as { validationToken?: string }));
     } catch (err) {
       sendRouteError(res, err, 'فشل اعتماد البيانات');
     }
   });
 
-  app.get('/api/import/history', requireAuth, requireAdmin, (_req, res) => {
-    const rows = db
-      .prepare(`SELECT * FROM import_batches ORDER BY id DESC`)
-      .all() as Array<{
-      id: number;
-      batch_uuid: string;
-      filename: string;
-      imported_by_name: string;
-      status: 'active' | 'archived';
-      vf05n_count: number;
-      vf05n_sales_total: number;
-      vf05n_net_sales_total?: number;
-      vf05n_tax_total: number;
-      zsales_count: number;
-      zsales_sales_total: number;
-      zsales_net_sales_total?: number;
-      zsales_tax_total: number;
-      unlinked_branch_count: number;
-      unlinked_sector_count: number;
-      created_at: string;
-    }>;
-
-    const batches: ImportBatchHistoryItem[] = rows.map((r) => ({
-      id: r.id,
-      batchUuid: r.batch_uuid,
-      filename: r.filename,
-      importedByName: r.imported_by_name,
-      status: r.status,
-      vf05nCount: r.vf05n_count,
-      vf05nSalesTotal: r.vf05n_sales_total,
-      vf05nNetSalesTotal: r.vf05n_net_sales_total ?? 0,
-      vf05nTaxTotal: r.vf05n_tax_total,
-      zsalesCount: r.zsales_count,
-      zsalesSalesTotal: r.zsales_sales_total,
-      zsalesNetSalesTotal: r.zsales_net_sales_total ?? 0,
-      zsalesTaxTotal: r.zsales_tax_total,
-      unlinkedBranchCount: r.unlinked_branch_count,
-      unlinkedSectorCount: r.unlinked_sector_count,
-      createdAt: r.created_at,
-    }));
-
-    res.json({ batches });
+  app.get('/api/import/history', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      res.json(handleGetImportHistory(ctxFor(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل سجل الاستيراد');
+    }
   });
 
-  app.post('/api/import/rollback/:batchId', requireAuth, requireAdmin, (req, res) => {
-    const batchId = Number(req.params.batchId);
-    if (!Number.isInteger(batchId) || batchId <= 0) {
-      res.status(400).json({ error: 'معرف النسخة غير صالح' });
-      return;
-    }
+  app.post('/api/import/rollback/:batchId', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
     try {
-      const restored = rollbackToBatch(db, batchId);
-      res.json({ success: true, batch: restored });
+      res.json(handleRollbackImport(ctxFor(req), { batchId: Number(req.params.batchId) }));
     } catch (err) {
       sendRouteError(res, err, 'تعذر استرجاع النسخة', { treatNotFoundAs404: true });
     }
   });
 
-  app.get('/api/import/template', requireAuth, requireAdmin, (_req, res) => {
-    const buffer = Buffer.from(generateStandardTemplateWorkbook());
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', 'attachment; filename="FMCG_Sales_Template.xlsx"');
-    res.send(buffer);
+  app.get('/api/import/template', requireAuth, requireAdmin, (req: AuthenticatedRequest, res) => {
+    try {
+      const buffer = Buffer.from(handleGenerateImportTemplate(ctxFor(req)));
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', 'attachment; filename="FMCG_Sales_Template.xlsx"');
+      res.send(buffer);
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر إنشاء قالب Excel');
+    }
   });
 
-  const hasAllSectorsMarker = (list: string[]): boolean =>
-    list.some((s) => {
-      const clean = s.trim();
-      return clean === 'الكل' || clean.toLowerCase() === 'all';
-    });
-
-  const getDynamicActiveSectors = (): string[] => {
-    try {
-      const activeBatch = db
-        .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
-        .get() as { id: number } | undefined;
-      const rows = (
-        activeBatch
-          ? db
-              .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE batch_id = ? AND TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
-              .all(activeBatch.id)
-          : db
-              .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
-              .all()
-      ) as Array<{ sector_name: string }>;
-      return Array.from(
-        new Set(
-          rows
-            .map((r) => canonicalizeSectorName(r.sector_name).trim())
-            .filter(Boolean)
-        )
-      );
-    } catch {
-      return [];
-    }
-  };
+  const getDynamicActiveSectors = (): string[] => getDynamicActiveSectorsShared(db);
 
   app.get('/api/sectors', requireAuth, (req: AuthenticatedRequest, res) => {
-    const u = req.user!;
-    const activeSectors = getDynamicActiveSectors();
-    if (u.role === 'admin' || hasAllSectorsMarker(u.allowedSectors)) {
-      res.json({ sectors: activeSectors });
-      return;
+    try {
+      res.json(handleGetSectors(ctxFor(req)));
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل القطاعات');
     }
-    const userSet = new Set(u.allowedSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
-    const intersected = activeSectors.filter((s) => userSet.has(canonicalizeSectorName(s).trim()));
-    res.json({ sectors: intersected.length > 0 ? intersected : Array.from(userSet) });
   });
 
   // ==================== USER MANAGEMENT ROUTES ====================
@@ -778,27 +660,6 @@ async function startServer() {
     const rows = db.prepare('SELECT * FROM users ORDER BY id ASC').all() as DbUserRow[];
     res.json({ users: rows.map(mapDbUserToProfile), availableSectors: getDynamicActiveSectors() });
   });
-
-  const parseStrictUserRole = (raw: unknown): UserRole | null => {
-    if (raw === 'admin' || raw === 'sector_manager' || raw === 'standard_user') {
-      return raw;
-    }
-    return null;
-  };
-
-  const sanitizeSectorsInput = (raw: unknown, availableSectors: string[] = []): string[] => {
-    if (!Array.isArray(raw)) return [];
-    const list = raw.map((s) => String(s || '').trim()).filter(Boolean);
-    if (hasAllSectorsMarker(list)) {
-      return ['ALL'];
-    }
-    const canonical = list.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean);
-    if (availableSectors.length === 0) {
-      return Array.from(new Set(canonical));
-    }
-    const allowedSet = new Set(availableSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
-    return Array.from(new Set(canonical.filter((s) => allowedSet.has(s))));
-  };
 
   app.post('/api/users', requireAuth, requireAdmin, (req, res) => {
     const { username, fullName, email, role, allowedSectors, password, mustChangePassword } = req.body as {

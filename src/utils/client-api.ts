@@ -1,22 +1,35 @@
 import {
-  getBranchesAnalytics,
-  getCommissionsAnalytics,
-  getDashboardSummary,
-  getDepartmentsChainsBreakdown,
-  getItemCategoriesAnalytics,
-  getItemsAnalytics,
-  getRepsAnalytics,
-  getReturnsBonusAnalytics,
-  getSalesTransactions,
-  getSavedCommissionRules,
-  getSavedRepTargetMode,
-  getTimelineSeries,
-  saveCommissionRules,
-  saveItemCategoryTargets,
-  saveRepManualTargets,
-  saveRepTargetMode,
-  type ItemCategoryTargetInput,
-  type RepManualTargetInput,
+  getDynamicActiveSectors,
+  handleCommitImport,
+  handleGenerateImportTemplate,
+  handleGetBranchesAnalytics,
+  handleGetCommissionRules,
+  handleGetCommissions,
+  handleGetDashboard,
+  handleGetDepartmentManagerRules,
+  handleGetImportHistory,
+  handleGetItemsAnalytics,
+  handleGetRepsAnalytics,
+  handleGetReturnsBonus,
+  handleGetSectors,
+  handleGetSectorsAnalytics,
+  handleGetTimeline,
+  handleGetTransactions,
+  handlePutCommissionRules,
+  handlePutDepartmentManagerRules,
+  handlePutItemCategoryTargets,
+  handlePutRepManualTargets,
+  handlePutRepTargetMode,
+  handleRollbackImport,
+  handleValidateImport,
+  HandlerHttpError,
+  hasAllSectorsMarker,
+  parseStrictUserRole,
+  sanitizeSectorsInput,
+} from '../../core/handlers/index.ts';
+import type {
+  ItemCategoryTargetInput,
+  RepManualTargetInput,
 } from '../../server/analytics-engine.ts';
 import {
   createCompetition,
@@ -33,14 +46,6 @@ import {
   type CompetitionTargetInput,
 } from '../../server/competitions-engine.ts';
 import {
-  canonicalizeSectorName,
-  commitValidatedImport,
-  generateStandardTemplateWorkbook,
-  getActiveSalesPeriods,
-  rollbackToBatch,
-  validateExcelBuffer,
-} from '../../server/excel-engine.ts';
-import {
   executeAutoFix,
   recordRuntimeError,
   rollbackAutoFix,
@@ -50,7 +55,6 @@ import { normalizeSectorQueryInput } from './sector-filter.ts';
 import type {
   AutoFixActionType,
   CompetitionSectorGroupLabels,
-  ImportBatchHistoryItem,
   SalesSource,
   UserProfile,
   UserRole,
@@ -67,12 +71,9 @@ import {
   type ClientDbUserRow,
 } from './client-auth.ts';
 import { exportClientDbBytes, getClientDb, persistClientDb } from './client-db.ts';
-import {
-  getDepartmentManagerRules,
-  saveDepartmentManagerRules,
-} from './dept-manager-rules.ts';
 import { AuthorizationError } from './errors.ts';
 import {
+  getLastSupabaseSyncProgressAt,
   getLastSupabaseSyncStage,
   isSupabaseConfigured,
   supabaseAdminListProfiles,
@@ -107,61 +108,16 @@ export class ClientHttpError extends Error {
   }
 }
 
-const parseSource = (raw: string | null): SalesSource => (raw === 'ZSALES' ? 'ZSALES' : 'VF05N');
-
-const parseStrictUserRole = (raw: unknown): UserRole | null => {
-  if (raw === 'admin' || raw === 'sector_manager' || raw === 'standard_user') {
-    return raw;
-  }
-  return null;
-};
-
-const hasAllSectorsMarker = (list: string[]): boolean =>
-  list.some((s) => {
-    const clean = s.trim();
-    return clean === 'الكل' || clean.toLowerCase() === 'all';
-  });
-
-const getDynamicActiveSectors = (db: Database.Database): string[] => {
+function runSharedHandler<R>(fn: () => R): R {
   try {
-    const activeBatch = db
-      .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
-      .get() as { id: number } | undefined;
-    const rows = (
-      activeBatch
-        ? db
-            .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE batch_id = ? AND TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
-            .all(activeBatch.id)
-        : db
-            .prepare(`SELECT DISTINCT TRIM(sector_name) AS sector_name FROM sectors WHERE TRIM(COALESCE(sector_name, '')) <> '' ORDER BY TRIM(sector_name) ASC`)
-            .all()
-    ) as Array<{ sector_name: string }>;
-    return Array.from(
-      new Set(
-        rows
-          .map((r) => canonicalizeSectorName(r.sector_name))
-          .map((s) => s.trim())
-          .filter(Boolean)
-      )
-    );
-  } catch {
-    return [];
+    return fn();
+  } catch (err) {
+    if (err instanceof HandlerHttpError) {
+      throw new ClientHttpError(err.status, err.message);
+    }
+    throw err;
   }
-};
-
-const sanitizeSectorsInput = (raw: unknown, availableSectors: string[] = []): string[] => {
-  if (!Array.isArray(raw)) return [];
-  const list = raw.map((s) => String(s || '').trim()).filter(Boolean);
-  if (hasAllSectorsMarker(list)) {
-    return ['ALL'];
-  }
-  const canonical = list.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean);
-  if (availableSectors.length === 0) {
-    return Array.from(new Set(canonical));
-  }
-  const allowedSet = new Set(availableSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
-  return Array.from(new Set(canonical.filter((s) => allowedSet.has(s))));
-};
+}
 
 const ALLOWED_AUTOFIX_ACTIONS = new Set<AutoFixActionType>([
   'FIX_NON_FINITE_NUMBERS',
@@ -204,7 +160,8 @@ function requireTargetEditorUser(user: UserProfile | null): UserProfile {
 }
 
 const CLOUD_SYNC_THROTTLE_MS = 15_000;
-const CLOUD_SYNC_TIMEOUT_MS = 70_000;
+const CLOUD_SYNC_TIMEOUT_MS = 45_000; // Inactivity/stall timeout when no new rows/pages arrive
+const CLOUD_SYNC_MAX_DURATION_MS = 420_000; // Absolute 7-minute safety ceiling for very large batches
 let lastCloudSyncAt = 0;
 let cloudSyncInFlight: Promise<void> | null = null;
 let cloudSyncAbortController: AbortController | null = null;
@@ -217,19 +174,41 @@ function buildCloudSyncTimeoutError(): Error {
   );
 }
 
-function raceSyncTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout?: () => void): Promise<T> {
+/**
+ * Resolves when `promise` settles, or rejects only if NO forward sync progress
+ * occurs for `stallTimeoutMs` OR total elapsed time exceeds `maxDurationMs`.
+ */
+function raceSyncWithProgressWatchdog<T>(
+  promise: Promise<T>,
+  stallTimeoutMs: number,
+  maxDurationMs: number,
+  onTimeout?: () => void
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      onTimeout?.();
-      reject(buildCloudSyncTimeoutError());
-    }, timeoutMs);
+    const startedAt = Date.now();
+    let settled = false;
+    const interval = setInterval(() => {
+      if (settled) return;
+      const now = Date.now();
+      const lastProgress = Math.max(startedAt, getLastSupabaseSyncProgressAt());
+      if (now - lastProgress >= stallTimeoutMs || now - startedAt >= maxDurationMs) {
+        settled = true;
+        clearInterval(interval);
+        onTimeout?.();
+        reject(buildCloudSyncTimeoutError());
+      }
+    }, 2_000);
     promise.then(
       (val) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        clearInterval(interval);
         resolve(val);
       },
       (err) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        clearInterval(interval);
         reject(err);
       }
     );
@@ -246,7 +225,7 @@ async function ensureCloudSynced(
     return;
   }
   if (cloudSyncInFlight) {
-    await raceSyncTimeout(cloudSyncInFlight, CLOUD_SYNC_TIMEOUT_MS);
+    await raceSyncWithProgressWatchdog(cloudSyncInFlight, CLOUD_SYNC_TIMEOUT_MS, CLOUD_SYNC_MAX_DURATION_MS);
     return;
   }
   const controller = new AbortController();
@@ -254,7 +233,7 @@ async function ensureCloudSynced(
   const syncPromise = (async () => {
     try {
       const u = opts?.user ?? null;
-      const res = await raceSyncTimeout(
+      const res = await raceSyncWithProgressWatchdog(
         syncSupabaseToLocalDb(db, {
           forceBatch: opts?.forceBatch,
           isAdmin: u ? u.role === 'admin' : undefined,
@@ -262,6 +241,7 @@ async function ensureCloudSynced(
           signal: controller.signal,
         }),
         CLOUD_SYNC_TIMEOUT_MS,
+        CLOUD_SYNC_MAX_DURATION_MS,
         () => controller.abort()
       );
       lastCloudSyncAt = Date.now();
@@ -494,6 +474,7 @@ export async function handleClientApiRequest<T>(
   }
 
   // ==================== ANALYTICS ====================
+  const ctx = { db, user: currentUser };
   const extractClientSector = () => {
     const secAll = searchParams.getAll('sector');
     const secsAll = searchParams.getAll('sectors');
@@ -502,242 +483,140 @@ export async function handleClientApiRequest<T>(
       secsAll.length > 0 ? secsAll : undefined
     );
   };
+  const extractAnalyticsInput = () => ({
+    source: searchParams.get('source') as SalesSource | null,
+    startDate: searchParams.get('startDate')?.trim() || undefined,
+    endDate: searchParams.get('endDate')?.trim() || undefined,
+    sector: extractClientSector(),
+  });
 
   if (pathname === '/api/analytics/dashboard' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    return getDashboardSummary(db, u, { source, startDate, endDate, sector }) as T;
+    return runSharedHandler(() => handleGetDashboard(ctx, extractAnalyticsInput())) as T;
   }
 
   if (pathname === '/api/analytics/sectors' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    const summary = getDashboardSummary(db, u, { source, startDate, endDate, sector });
-    const chains = getDepartmentsChainsBreakdown(db, u, { source, startDate, endDate, sector });
-    return { sectors: summary.sectors, aggregations: summary.aggregations, chains } as T;
+    return runSharedHandler(() => handleGetSectorsAnalytics(ctx, extractAnalyticsInput())) as T;
   }
 
   if (pathname === '/api/analytics/branches' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    return getBranchesAnalytics(db, u, { source, startDate, endDate, sector }) as T;
+    return runSharedHandler(() => handleGetBranchesAnalytics(ctx, extractAnalyticsInput())) as T;
   }
 
   if (pathname === '/api/analytics/reps' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    const rawMode = searchParams.get('targetMode')?.trim() || '';
-    const targetMode =
-      rawMode === 'manual' || rawMode === 'auto' ? rawMode : getSavedRepTargetMode(db);
-    const reps = getRepsAnalytics(db, u, { source, startDate, endDate, sector, targetMode });
-    const { diagnostics } = getBranchesAnalytics(db, u, { source, startDate, endDate, sector });
-    return { reps, targetMode, diagnostics } as T;
+    return runSharedHandler(() =>
+      handleGetRepsAnalytics(ctx, {
+        ...extractAnalyticsInput(),
+        targetMode: searchParams.get('targetMode'),
+      })
+    ) as T;
   }
 
   if (pathname === '/api/analytics/reps/target-mode' && method === 'PUT') {
-    const u = requireTargetEditorUser(currentUser);
-    const { targetMode } = parseJsonBody<{ targetMode?: string }>(options.body);
-    if (targetMode !== 'auto' && targetMode !== 'manual') {
-      throw new ClientHttpError(400, 'وضع الأهداف غير صالح (يجب أن يكون auto أو manual)');
+    const body = parseJsonBody<{ targetMode?: string }>(options.body);
+    const result = runSharedHandler(() => handlePutRepTargetMode(ctx, body));
+    if (useSupabase) {
+      await supabaseSaveRepTargetMode(result.targetMode);
+      lastCloudSyncAt = Date.now();
     }
-    try {
-      const saved = saveRepTargetMode(db, targetMode, u);
-      if (useSupabase) {
-        await supabaseSaveRepTargetMode(saved);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true, targetMode: saved } as T;
-    } catch (err) {
-      if (err instanceof AuthorizationError) {
-        throw new ClientHttpError(403, err.message);
-      }
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر تحديث وضع أهداف المناديب');
-    }
+    await persistClientDb();
+    return result as T;
   }
 
   if (pathname === '/api/analytics/reps/manual-targets' && method === 'PUT') {
-    const u = requireTargetEditorUser(currentUser);
-    const { targets, startDate, endDate, periodKey } = parseJsonBody<{
+    const body = parseJsonBody<{
       targets?: RepManualTargetInput[];
       startDate?: string;
       endDate?: string;
       periodKey?: string;
     }>(options.body);
-    if (!Array.isArray(targets)) {
-      throw new ClientHttpError(400, 'صيغة أهداف المناديب غير صالحة');
+    const { savedCodes } = runSharedHandler(() => handlePutRepManualTargets(ctx, body));
+    if (useSupabase) {
+      await supabaseUpsertRepManualTargetsFromDb(db, savedCodes);
+      lastCloudSyncAt = Date.now();
     }
-    try {
-      const savedCodes = saveRepManualTargets(db, targets, u, { startDate, endDate, periodKey });
-      if (useSupabase) {
-        await supabaseUpsertRepManualTargetsFromDb(db, savedCodes);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true } as T;
-    } catch (err) {
-      if (err instanceof AuthorizationError) {
-        throw new ClientHttpError(403, err.message);
-      }
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ الأهداف اليدوية للمناديب');
-    }
+    await persistClientDb();
+    return { success: true } as T;
   }
 
   if (pathname === '/api/analytics/items' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    const jobTitle = searchParams.get('jobTitle')?.trim() || undefined;
-    const categoryAnalysis = getItemCategoriesAnalytics(db, u, { source, startDate, endDate, sector, jobTitle });
-    const items = getItemsAnalytics(db, u, { source, startDate, endDate, sector });
-    return { ...categoryAnalysis, items } as T;
+    return runSharedHandler(() =>
+      handleGetItemsAnalytics(ctx, {
+        ...extractAnalyticsInput(),
+        jobTitle: searchParams.get('jobTitle')?.trim() || undefined,
+      })
+    ) as T;
   }
 
   if (pathname === '/api/analytics/item-category-targets' && method === 'PUT') {
-    const u = requireTargetEditorUser(currentUser);
-    const { targets, startDate, endDate, periodKey } = parseJsonBody<{
+    const body = parseJsonBody<{
       targets?: ItemCategoryTargetInput[];
       startDate?: string;
       endDate?: string;
       periodKey?: string;
     }>(options.body);
-    if (!Array.isArray(targets)) {
-      throw new ClientHttpError(400, 'صيغة أهداف الفئات غير صالحة');
+    const result = runSharedHandler(() => handlePutItemCategoryTargets(ctx, body));
+    if (useSupabase) {
+      await supabaseSyncItemCategoryTargetsFromDb(db);
+      lastCloudSyncAt = Date.now();
     }
-    try {
-      saveItemCategoryTargets(db, targets, u, { startDate, endDate, periodKey });
-      if (useSupabase) {
-        await supabaseSyncItemCategoryTargetsFromDb(db);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true } as T;
-    } catch (err) {
-      if (err instanceof AuthorizationError) {
-        throw new ClientHttpError(403, err.message);
-      }
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ أهداف الفئات');
-    }
+    await persistClientDb();
+    return result as T;
   }
 
   if (pathname === '/api/analytics/timeline' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    const series = getTimelineSeries(db, u, { source, startDate, endDate, sector });
-    return { series } as T;
+    return runSharedHandler(() => handleGetTimeline(ctx, extractAnalyticsInput())) as T;
   }
 
   if (pathname === '/api/analytics/transactions' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    const search = searchParams.get('search') || undefined;
-    const linkStatusRaw = searchParams.get('linkStatus') || 'all';
-    const linkStatus = ['all', 'linked', 'unlinked_branch', 'unlinked_sector', 'returns'].includes(linkStatusRaw)
-      ? (linkStatusRaw as 'all' | 'linked' | 'unlinked_branch' | 'unlinked_sector' | 'returns')
-      : 'all';
-    const page = Number(searchParams.get('page') || 1);
-    const pageSize = Number(searchParams.get('pageSize') || 50);
     const exportAllRaw = searchParams.get('exportAll');
-    const exportAll = exportAllRaw === '1' || exportAllRaw === 'true';
-    return getSalesTransactions(db, u, {
-      source,
-      startDate,
-      endDate,
-      sector,
-      search,
-      linkStatus,
-      page,
-      pageSize,
-      exportAll,
-    }) as T;
+    return runSharedHandler(() =>
+      handleGetTransactions(ctx, {
+        ...extractAnalyticsInput(),
+        search: searchParams.get('search') || undefined,
+        linkStatus: searchParams.get('linkStatus'),
+        page: Number(searchParams.get('page') || 1),
+        pageSize: Number(searchParams.get('pageSize') || 50),
+        exportAll: exportAllRaw === '1' || exportAllRaw === 'true',
+      })
+    ) as T;
   }
 
   if (pathname === '/api/analytics/returns-bonus' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    return getReturnsBonusAnalytics(db, u, { source, startDate, endDate, sector }) as T;
+    return runSharedHandler(() => handleGetReturnsBonus(ctx, extractAnalyticsInput())) as T;
   }
 
   if (pathname === '/api/analytics/commissions' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const source = parseSource(searchParams.get('source'));
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    const sector = extractClientSector();
-    return getCommissionsAnalytics(db, u, { source, startDate, endDate, sector }) as T;
+    return runSharedHandler(() => handleGetCommissions(ctx, extractAnalyticsInput())) as T;
   }
 
   if (pathname === '/api/analytics/commission-rules' && method === 'GET') {
-    requireUser(currentUser);
-    return { rules: getSavedCommissionRules(db) } as T;
+    return runSharedHandler(() => handleGetCommissionRules(ctx)) as T;
   }
 
   if (pathname === '/api/analytics/commission-rules' && method === 'PUT') {
-    const u = requireTargetEditorUser(currentUser);
     const body = parseJsonBody<{ rules?: unknown }>(options.body);
-    try {
-      const saved = saveCommissionRules(db, body?.rules ?? body, u);
-      if (useSupabase) {
-        await supabaseSaveCommissionRules(saved);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true, rules: saved } as T;
-    } catch (err) {
-      if (err instanceof ClientHttpError) throw err;
-      if (err instanceof AuthorizationError) {
-        throw new ClientHttpError(403, err.message);
-      }
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ قواعد العمولات');
+    const result = runSharedHandler(() => handlePutCommissionRules(ctx, body));
+    if (useSupabase) {
+      await supabaseSaveCommissionRules(result.rules);
+      lastCloudSyncAt = Date.now();
     }
+    await persistClientDb();
+    return result as T;
   }
 
   if (pathname === '/api/analytics/department-manager-rules' && method === 'GET') {
-    requireUser(currentUser);
-    return { rules: getDepartmentManagerRules(db) } as T;
+    return runSharedHandler(() => handleGetDepartmentManagerRules(ctx)) as T;
   }
 
   if (pathname === '/api/analytics/department-manager-rules' && method === 'PUT') {
-    const u = requireTargetEditorUser(currentUser);
     const body = parseJsonBody<{ rules?: unknown }>(options.body);
-    try {
-      const saved = saveDepartmentManagerRules(db, body?.rules ?? body, u);
-      if (useSupabase) {
-        await supabaseSaveDepartmentManagerRules(saved);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true, rules: saved } as T;
-    } catch (err) {
-      if (err instanceof ClientHttpError) throw err;
-      if (err instanceof AuthorizationError) {
-        throw new ClientHttpError(403, err.message);
-      }
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ قواعد مديري الإدارات');
+    const result = runSharedHandler(() => handlePutDepartmentManagerRules(ctx, body));
+    if (useSupabase) {
+      await supabaseSaveDepartmentManagerRules(result.rules);
+      lastCloudSyncAt = Date.now();
     }
+    await persistClientDb();
+    return result as T;
   }
 
   // ==================== COMPETITIONS ====================
@@ -908,42 +787,32 @@ export async function handleClientApiRequest<T>(
     if (!(file instanceof File) || file.size === 0) {
       throw new ClientHttpError(400, 'لم يتم إرفاق ملف Excel صالح');
     }
-    try {
-      if (useSupabase) {
-        await ensureCloudSynced(db, { force: true });
-      }
-      const existingPeriods = getActiveSalesPeriods(db);
-      const arrBuf = await file.arrayBuffer();
-      const report = validateExcelBuffer(new Uint8Array(arrBuf), file.name, existingPeriods, db);
-      await persistClientDb();
-      return report as T;
-    } catch (err) {
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر تحليل ملف Excel');
+    if (useSupabase) {
+      await ensureCloudSynced(db, { force: true });
     }
+    const arrBuf = await file.arrayBuffer();
+    const report = runSharedHandler(() =>
+      handleValidateImport(ctx, { bytes: new Uint8Array(arrBuf), filename: file.name })
+    );
+    await persistClientDb();
+    return report as T;
   }
 
   if (pathname === '/api/import/commit' && method === 'POST') {
-    const u = requireAdminUser(currentUser);
+    requireAdminUser(currentUser);
     const { validationToken } = parseJsonBody<{ validationToken?: string }>(options.body);
-    if (!validationToken) {
-      throw new ClientHttpError(400, 'رمز التحقق مطلوب لاعتماد الاستيراد');
+    if (useSupabase) {
+      await ensureCloudSynced(db, { force: true });
     }
-    try {
-      if (useSupabase) {
-        await ensureCloudSynced(db, { force: true });
-      }
-      const batch = commitValidatedImport(db, validationToken, { id: u.id, fullName: u.fullName });
-      if (useSupabase) {
-        const { batch: remoteBatch, deltaSummary } = await supabasePushCommittedBatch(db, batch.id);
-        lastCloudSyncAt = Date.now();
-        await persistClientDb();
-        return { success: true, batch: remoteBatch, deltaSummary } as T;
-      }
+    const { batch } = runSharedHandler(() => handleCommitImport(ctx, { validationToken }));
+    if (useSupabase) {
+      const { batch: remoteBatch, deltaSummary } = await supabasePushCommittedBatch(db, batch.id);
+      lastCloudSyncAt = Date.now();
       await persistClientDb();
-      return { success: true, batch } as T;
-    } catch (err) {
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'فشل اعتماد البيانات');
+      return { success: true, batch: remoteBatch, deltaSummary } as T;
     }
+    await persistClientDb();
+    return { success: true, batch } as T;
   }
 
   if (pathname === '/api/import/history' && method === 'GET') {
@@ -952,43 +821,7 @@ export async function handleClientApiRequest<T>(
       const batches = await supabaseListImportBatches();
       return { batches } as T;
     }
-    const rows = db.prepare(`SELECT * FROM import_batches ORDER BY id DESC`).all() as Array<{
-      id: number;
-      batch_uuid: string;
-      filename: string;
-      imported_by_name: string;
-      status: 'active' | 'archived';
-      vf05n_count: number;
-      vf05n_sales_total: number;
-      vf05n_net_sales_total?: number;
-      vf05n_tax_total: number;
-      zsales_count: number;
-      zsales_sales_total: number;
-      zsales_net_sales_total?: number;
-      zsales_tax_total: number;
-      unlinked_branch_count: number;
-      unlinked_sector_count: number;
-      created_at: string;
-    }>;
-    const batches: ImportBatchHistoryItem[] = rows.map((r) => ({
-      id: r.id,
-      batchUuid: r.batch_uuid,
-      filename: r.filename,
-      importedByName: r.imported_by_name,
-      status: r.status,
-      vf05nCount: r.vf05n_count,
-      vf05nSalesTotal: r.vf05n_sales_total,
-      vf05nNetSalesTotal: r.vf05n_net_sales_total ?? 0,
-      vf05nTaxTotal: r.vf05n_tax_total,
-      zsalesCount: r.zsales_count,
-      zsalesSalesTotal: r.zsales_sales_total,
-      zsalesNetSalesTotal: r.zsales_net_sales_total ?? 0,
-      zsalesTaxTotal: r.zsales_tax_total,
-      unlinkedBranchCount: r.unlinked_branch_count,
-      unlinkedSectorCount: r.unlinked_sector_count,
-      createdAt: r.created_at,
-    }));
-    return { batches } as T;
+    return runSharedHandler(() => handleGetImportHistory(ctx)) as T;
   }
 
   const rollbackBatchMatch = pathname.match(/^\/api\/import\/rollback\/(\d+)$/);
@@ -1002,33 +835,23 @@ export async function handleClientApiRequest<T>(
         await persistClientDb();
         return { success: true, batch: restored } as T;
       }
-      const restored = rollbackToBatch(db, batchId);
+      const result = runSharedHandler(() => handleRollbackImport(ctx, { batchId }));
       await persistClientDb();
-      return { success: true, batch: restored } as T;
+      return result as T;
     } catch (err) {
+      if (err instanceof ClientHttpError) throw err;
       throw new ClientHttpError(404, err instanceof Error ? err.message : 'تعذر استرجاع النسخة');
     }
   }
 
   // ==================== DYNAMIC SECTORS ====================
   if (pathname === '/api/sectors' && method === 'GET') {
-    const u = requireUser(currentUser);
+    requireUser(currentUser);
     if (useSupabase) {
       const remoteSectors = await supabaseListAvailableSectors();
-      if (u.role === 'admin' || hasAllSectorsMarker(u.allowedSectors)) {
-        return { sectors: remoteSectors } as T;
-      }
-      const userSet = new Set(u.allowedSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
-      const intersected = remoteSectors.filter((s) => userSet.has(canonicalizeSectorName(s).trim()));
-      return { sectors: intersected.length > 0 ? intersected : Array.from(userSet) } as T;
+      return runSharedHandler(() => handleGetSectors(ctx, { sourceSectors: remoteSectors })) as T;
     }
-    const localSectors = getDynamicActiveSectors(db);
-    if (u.role === 'admin' || hasAllSectorsMarker(u.allowedSectors)) {
-      return { sectors: localSectors } as T;
-    }
-    const userSet = new Set(u.allowedSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean));
-    const intersected = localSectors.filter((s) => userSet.has(canonicalizeSectorName(s).trim()));
-    return { sectors: intersected.length > 0 ? intersected : Array.from(userSet) } as T;
+    return runSharedHandler(() => handleGetSectors(ctx)) as T;
   }
 
   // ==================== USER MANAGEMENT ====================
@@ -1388,7 +1211,7 @@ export async function handleClientDownload(
 
   const parsedUrl = new URL(rawUrl, 'http://localhost');
   if (parsedUrl.pathname === '/api/import/template') {
-    const bytes = generateStandardTemplateWorkbook();
+    const bytes = runSharedHandler(() => handleGenerateImportTemplate({ db, user: currentUser }));
     return {
       blob: new Blob([bytes.buffer as ArrayBuffer], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

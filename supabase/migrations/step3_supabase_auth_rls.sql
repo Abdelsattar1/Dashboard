@@ -203,6 +203,26 @@ AS $$
   SELECT COALESCE(public.current_user_role() IN ('admin', 'sector_manager'), FALSE);
 $$;
 
+CREATE OR REPLACE FUNCTION public.current_user_allowed_sectors()
+RETURNS JSONB
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+  SELECT COALESCE(
+    (
+      SELECT up.allowed_sectors
+      FROM public.user_profiles up
+      WHERE up.auth_uid = auth.uid()
+        AND up.is_active = TRUE
+        AND jsonb_typeof(up.allowed_sectors) = 'array'
+      LIMIT 1
+    ),
+    '[]'::jsonb
+  );
+$$;
+
 CREATE OR REPLACE FUNCTION public.has_sector_access(p_sector TEXT)
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -433,6 +453,7 @@ REVOKE EXECUTE ON FUNCTION public.is_active_app_user() FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.is_app_admin() FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.is_target_editor() FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.has_sector_access(TEXT) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.current_user_allowed_sectors() FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.get_my_profile() FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.admin_list_user_profiles() FROM PUBLIC, anon;
 REVOKE EXECUTE ON FUNCTION public.admin_update_user_profile(UUID, TEXT, TEXT, JSONB, BOOLEAN) FROM PUBLIC, anon;
@@ -443,6 +464,7 @@ GRANT EXECUTE ON FUNCTION public.is_active_app_user() TO authenticated, service_
 GRANT EXECUTE ON FUNCTION public.is_app_admin() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.is_target_editor() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.has_sector_access(TEXT) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.current_user_allowed_sectors() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.get_my_profile() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.admin_list_user_profiles() TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.admin_update_user_profile(UUID, TEXT, TEXT, JSONB, BOOLEAN) TO authenticated, service_role;
@@ -610,9 +632,21 @@ CREATE POLICY "rls_update" ON public.entity_period_sectors FOR UPDATE TO authent
 CREATE POLICY "rls_delete" ON public.entity_period_sectors FOR DELETE TO authenticated
   USING ((SELECT public.is_app_admin()));
 
--- sales_records: strictly sector-scoped read; admin write/delete
+-- sales_records: strictly sector-scoped read using InitPlan-cached lookups (zero per-row subqueries)
 CREATE POLICY "rls_read" ON public.sales_records FOR SELECT TO authenticated
-  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(resolved_sector));
+  USING (
+    (SELECT public.is_app_admin())
+    OR (
+      (SELECT public.is_active_app_user())
+      AND resolved_sector IS NOT NULL
+      AND trim(resolved_sector) <> ''
+      AND (
+        (SELECT public.current_user_allowed_sectors()) ? trim(resolved_sector)
+        OR (SELECT public.current_user_allowed_sectors()) ? 'ALL'
+        OR (SELECT public.current_user_allowed_sectors()) ? 'الكل'
+      )
+    )
+  );
 CREATE POLICY "rls_insert" ON public.sales_records FOR INSERT TO authenticated
   WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
 CREATE POLICY "rls_update" ON public.sales_records FOR UPDATE TO authenticated
