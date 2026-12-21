@@ -77,10 +77,35 @@ import { computeCommissionSummaryKpis } from '../src/utils/commissions.ts';
 import { getDepartmentManagerRules, saveDepartmentManagerRules } from '../src/utils/dept-manager-rules.ts';
 import {
   getDynamicActiveSectors,
+  handleAiAnalyzeAudit,
+  handleAuditAutofix,
+  handleAuditRollback,
+  handleChangeOwnPassword,
   handleCommitImport,
+  handleCreateCompetition,
+  handleCreateUser,
+  handleDeleteCompetition,
+  handleDeleteUser,
+  handleExportProjectZip,
+  handleGetAuthMe,
+  handleGetAuthStatus,
+  handleGetCompetitionAnalytics,
   handleGetDashboard,
   handleGetSectors,
+  handleGetSupabaseStatus,
+  handleHealthCheck,
+  handleListCompetitions,
+  handleListUsers,
+  handleLogin,
+  handlePutCompetitionTargets,
   handlePutRepTargetMode,
+  handleRecordRuntimeError,
+  handleResetUserPassword,
+  handleRunSmartAudit,
+  handleSetupAdmin,
+  handleUpdateCompetition,
+  handleUpdateSupabaseUser,
+  handleUpdateUser,
   HandlerHttpError,
   normalizeHandlerError,
   sanitizeSectorsInput,
@@ -8406,7 +8431,16 @@ function runTests() {
   // ------------------------------------------------------------------
   // 66. Step 3 Unified API Handlers (core/handlers/*) & Zero Node Leakage
   // ------------------------------------------------------------------
-  const handlerFiles = ['index.ts', 'types.ts', 'analytics-handlers.ts', 'sectors-handlers.ts', 'import-handlers.ts'];
+  const handlerFiles = [
+    'index.ts',
+    'types.ts',
+    'analytics-handlers.ts',
+    'sectors-handlers.ts',
+    'import-handlers.ts',
+    'auth-users-handlers.ts',
+    'competitions-handlers.ts',
+    'system-audit-handlers.ts',
+  ];
   const forbiddenNodeRuntimeImport =
     /(?:from\s+['"](?:node:|fs['"]|path['"]|crypto['"]|express['"]|multer['"]|dotenv['"])|require\s*\(|^\s*import\s+(?!type\b)[^;]*['"]better-sqlite3['"])/m;
   for (const hf of handlerFiles) {
@@ -8916,12 +8950,487 @@ async function runAsyncReliabilityTests() {
       step12Sql.includes("IF to_regclass('public.user_profiles') IS NOT NULL THEN"),
       'step1_and_step2_security.sql must not downgrade step3/step4 policies when re-run'
     );
+
+    // ------------------------------------------------------------------
+    // 68. Shared Handlers (auth/users, competitions, system/audit) RBAC & HTTP Status Tests
+    // ------------------------------------------------------------------
+    const uDb = initDatabase(':memory:');
+    try {
+      const nowIso = new Date().toISOString();
+      const dynamicSectorA = 'قطاع اختبار ألف';
+      const dynamicSectorB = 'قطاع اختبار باء';
+      uDb.prepare(
+        `INSERT INTO import_batches (batch_uuid, filename, imported_by_name, status, created_at)
+         VALUES ('uuid-g68', 'test.xlsx', 'admin', 'active', ?)`
+      ).run(nowIso);
+      const g68BatchId = Number(
+        (uDb.prepare(`SELECT id FROM import_batches ORDER BY id DESC LIMIT 1`).get() as { id: number }).id
+      );
+      uDb.prepare(`INSERT INTO sectors (batch_id, sector_code, sector_name) VALUES (?, 'SA', ?), (?, 'SB', ?)`).run(
+        g68BatchId,
+        dynamicSectorA,
+        g68BatchId,
+        dynamicSectorB
+      );
+
+      const signMockToken = (profile: UserProfile) => `tok-${profile.id}-${profile.role}`;
+      const expectHttpError = (fn: () => unknown, status: number, label: string) => {
+        assert.throws(
+          fn,
+          (err: unknown) => err instanceof HandlerHttpError && err.status === status,
+          label
+        );
+      };
+      const expectHttpErrorAsync = async (fn: () => Promise<unknown>, status: number, label: string) => {
+        await assert.rejects(
+          fn,
+          (err: unknown) => err instanceof HandlerHttpError && err.status === status,
+          label
+        );
+      };
+
+      // 68a. Auth lifecycle (status, setup, login, me, change password)
+      const statusBefore = handleGetAuthStatus({ db: uDb, user: null }, { hasEnvPasscode: false, clientMode: false, supabaseConfigured: false, authProvider: 'local' });
+      assert.equal(statusBefore.needsSetup, true, 'fresh DB must need setup');
+      assert.equal(statusBefore.supabaseConfigured, false);
+      const statusSupa = handleGetAuthStatus({ db: uDb, user: null }, { supabaseConfigured: true });
+      assert.equal(statusSupa.needsSetup, false, 'supabase mode must skip local setup');
+      assert.equal(statusSupa.authProvider, 'supabase');
+
+      await expectHttpErrorAsync(
+        () => handleSetupAdmin({ db: uDb, user: null }, { username: 'ab', fullName: 'Admin', password: 'Password123!' }, { hashPassword, signToken: signMockToken }),
+        400,
+        'setupAdmin must reject username < 3 chars with 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleSetupAdmin({ db: uDb, user: null }, { username: 'rootadmin', fullName: '', password: 'Password123!' }, { hashPassword, signToken: signMockToken }),
+        400,
+        'setupAdmin must reject missing fullName with 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleSetupAdmin({ db: uDb, user: null }, { username: 'rootadmin', fullName: 'Admin', password: 'short' }, { hashPassword, signToken: signMockToken }),
+        400,
+        'setupAdmin must reject short password with 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleSetupAdmin({ db: uDb, user: null }, { username: 'rootadmin', fullName: 'Admin', password: 'Password123!' }, { hashPassword, signToken: signMockToken, blockedReason: 'disabled in cloud' }),
+        403,
+        'setupAdmin must honor blockedReason with 403'
+      );
+
+      const setupRes = await handleSetupAdmin(
+        { db: uDb, user: null },
+        { username: 'RootAdmin', fullName: 'المدير العام', email: 'admin@example.com', password: 'Password123!' },
+        { hashPassword, signToken: signMockToken }
+      );
+      assert.equal(setupRes.user.role, 'admin');
+      assert.equal(setupRes.user.username, 'rootadmin');
+      assert.equal('password_hash' in setupRes.user, false, 'user response must never expose password_hash');
+      const g68Admin = setupRes.user;
+
+      const statusAfter = handleGetAuthStatus({ db: uDb, user: null });
+      assert.equal(statusAfter.needsSetup, false, 'needsSetup must flip to false after admin creation');
+
+      await expectHttpErrorAsync(
+        () => handleSetupAdmin({ db: uDb, user: null }, { username: 'admin2', fullName: 'Second', password: 'Password123!' }, { hashPassword, signToken: signMockToken }),
+        403,
+        'second setupAdmin must return 403'
+      );
+
+      await expectHttpErrorAsync(
+        () => handleLogin({ db: uDb, user: null }, { username: '', password: '' }, { verifyPassword, signToken: signMockToken }),
+        400,
+        'login with missing credentials must return 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleLogin({ db: uDb, user: null }, { username: 'rootadmin', password: 'WrongPassword!' }, { verifyPassword, signToken: signMockToken }),
+        401,
+        'login with wrong password must return 401'
+      );
+      const loginOk = await handleLogin(
+        { db: uDb, user: null },
+        { username: 'rootadmin', password: 'Password123!' },
+        { verifyPassword, signToken: signMockToken }
+      );
+      assert.equal(loginOk.token, signMockToken(g68Admin));
+
+      expectHttpError(() => handleGetAuthMe({ db: uDb, user: null }), 401, 'auth/me without user must return 401');
+      assert.equal(handleGetAuthMe({ db: uDb, user: g68Admin }).user.id, g68Admin.id);
+
+      await expectHttpErrorAsync(
+        () => handleChangeOwnPassword({ db: uDb, user: null }, { currentPassword: 'Password123!', newPassword: 'NewPassword123!' }, { hashPassword, verifyPassword }),
+        401,
+        'changeOwnPassword without user must return 401'
+      );
+      await expectHttpErrorAsync(
+        () => handleChangeOwnPassword({ db: uDb, user: g68Admin }, { currentPassword: 'Password123!', newPassword: 'short' }, { hashPassword, verifyPassword }),
+        400,
+        'changeOwnPassword with short new password must return 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleChangeOwnPassword({ db: uDb, user: g68Admin }, { currentPassword: 'wrong', newPassword: 'NewPassword123!' }, { hashPassword, verifyPassword }),
+        400,
+        'changeOwnPassword with wrong current password must return 400'
+      );
+
+      // 68b. Users RBAC, dynamic sector validation, anti-self-elevation, 404/409
+      const managerProfile: UserProfile = {
+        id: 901,
+        username: 'mgr',
+        fullName: 'مدير قطاع',
+        email: null,
+        role: 'sector_manager',
+        allowedSectors: [dynamicSectorA],
+        mustChangePassword: false,
+        isActive: true,
+        createdAt: nowIso,
+      };
+      const viewerProfile: UserProfile = {
+        ...managerProfile,
+        id: 902,
+        username: 'viewer',
+        fullName: 'مستخدم عادي',
+        role: 'standard_user',
+      };
+
+      expectHttpError(() => handleListUsers({ db: uDb, user: null }), 401, 'listUsers unauth -> 401');
+      expectHttpError(() => handleListUsers({ db: uDb, user: managerProfile }), 403, 'listUsers sector_manager -> 403');
+      expectHttpError(() => handleListUsers({ db: uDb, user: viewerProfile }), 403, 'listUsers standard_user -> 403');
+
+      const listedInit = handleListUsers({ db: uDb, user: g68Admin });
+      assert.deepEqual(listedInit.availableSectors, [dynamicSectorA, dynamicSectorB]);
+      assert.equal(listedInit.users.length, 1);
+
+      await expectHttpErrorAsync(
+        () => handleCreateUser({ db: uDb, user: managerProfile }, { username: 'newu', fullName: 'X', role: 'standard_user', allowedSectors: [dynamicSectorA], password: 'Password123!' }, { hashPassword }),
+        403,
+        'createUser non-admin -> 403'
+      );
+      await expectHttpErrorAsync(
+        () => handleCreateUser({ db: uDb, user: g68Admin }, { username: 'badrole', fullName: 'X', role: 'superadmin', allowedSectors: [dynamicSectorA], password: 'Password123!' }, { hashPassword }),
+        400,
+        'createUser invalid role -> 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleCreateUser({ db: uDb, user: g68Admin }, { username: 'noall', fullName: 'X', role: 'sector_manager', allowedSectors: ['ALL'], password: 'Password123!' }, { hashPassword }),
+        400,
+        'createUser non-admin with ALL marker -> 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleCreateUser({ db: uDb, user: g68Admin }, { username: 'ghostsec', fullName: 'X', role: 'standard_user', allowedSectors: ['قطاع غير موجود'], password: 'Password123!' }, { hashPassword }),
+        400,
+        'createUser unknown sector -> 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleCreateUser({ db: uDb, user: g68Admin }, { username: 'rootadmin', fullName: 'Dup', role: 'standard_user', allowedSectors: [dynamicSectorA], password: 'Password123!' }, { hashPassword }),
+        409,
+        'createUser duplicate username -> 409'
+      );
+      await expectHttpErrorAsync(
+        () => handleCreateUser({ db: uDb, user: g68Admin }, { username: 'cloudblocked', fullName: 'Cloud', role: 'standard_user', allowedSectors: [dynamicSectorA], password: 'Password123!' }, { hashPassword, disabledReason: 'cloud only' }),
+        403,
+        'createUser disabledReason -> 403'
+      );
+
+      const createdUserRes = await handleCreateUser(
+        { db: uDb, user: g68Admin },
+        { username: 'emp1', fullName: 'موظف أول', role: 'sector_manager', allowedSectors: [dynamicSectorA], password: 'TempPassword1!' },
+        { hashPassword }
+      );
+      assert.equal(createdUserRes.user.role, 'sector_manager');
+      assert.equal(createdUserRes.user.mustChangePassword, true);
+      assert.deepEqual(createdUserRes.user.allowedSectors, [dynamicSectorA]);
+      assert.equal('password_hash' in createdUserRes.user, false);
+
+      // Login inactive check & must_change_password cannot reuse temp password
+      await expectHttpErrorAsync(
+        () => handleChangeOwnPassword({ db: uDb, user: createdUserRes.user }, { currentPassword: 'TempPassword1!', newPassword: 'TempPassword1!' }, { hashPassword, verifyPassword }),
+        400,
+        'changeOwnPassword must reject reusing temp password'
+      );
+      const changedOk = await handleChangeOwnPassword(
+        { db: uDb, user: createdUserRes.user },
+        { currentPassword: 'TempPassword1!', newPassword: 'FinalPassword9!' },
+        { hashPassword, verifyPassword }
+      );
+      assert.equal(changedOk.user.mustChangePassword, false);
+
+      // Reset password
+      await expectHttpErrorAsync(
+        () => handleResetUserPassword({ db: uDb, user: viewerProfile }, { targetId: createdUserRes.user.id, temporaryPassword: 'ResetPassword1!' }, { hashPassword }),
+        403,
+        'resetPassword non-admin -> 403'
+      );
+      await expectHttpErrorAsync(
+        () => handleResetUserPassword({ db: uDb, user: g68Admin }, { targetId: 0, temporaryPassword: 'ResetPassword1!' }, { hashPassword }),
+        400,
+        'resetPassword bad id -> 400'
+      );
+      await expectHttpErrorAsync(
+        () => handleResetUserPassword({ db: uDb, user: g68Admin }, { targetId: 99999, temporaryPassword: 'ResetPassword1!' }, { hashPassword }),
+        404,
+        'resetPassword missing user -> 404'
+      );
+      const resetOk = await handleResetUserPassword(
+        { db: uDb, user: g68Admin },
+        { targetId: createdUserRes.user.id, temporaryPassword: 'ResetPassword1!' },
+        { hashPassword }
+      );
+      assert.equal(resetOk.user.mustChangePassword, true);
+
+      // Update user & anti-self-demotion/deactivation
+      await expectHttpErrorAsync(
+        () => handleUpdateUser({ db: uDb, user: g68Admin }, { targetId: g68Admin.id, role: 'standard_user' }, { hashPassword }),
+        400,
+        'admin cannot self-demote'
+      );
+      await expectHttpErrorAsync(
+        () => handleUpdateUser({ db: uDb, user: g68Admin }, { targetId: g68Admin.id, isActive: false }, { hashPassword }),
+        400,
+        'admin cannot self-deactivate'
+      );
+      await expectHttpErrorAsync(
+        () => handleUpdateUser({ db: uDb, user: g68Admin }, { targetId: 99999, fullName: 'Ghost' }, { hashPassword }),
+        404,
+        'updateUser missing user -> 404'
+      );
+      const updatedUserRes = await handleUpdateUser(
+        { db: uDb, user: g68Admin },
+        { targetId: createdUserRes.user.id, allowedSectors: [dynamicSectorB], isActive: false },
+        { hashPassword }
+      );
+      assert.equal(updatedUserRes.user.isActive, false);
+      assert.deepEqual(updatedUserRes.user.allowedSectors, [dynamicSectorB]);
+      await expectHttpErrorAsync(
+        () => handleLogin({ db: uDb, user: null }, { username: 'emp1', password: 'ResetPassword1!' }, { verifyPassword, signToken: signMockToken }),
+        401,
+        'inactive user cannot login -> 401'
+      );
+
+      // Supabase profile update handler (allows explicit [] revoke, rejects invalid non-empty sectors, blocks self-demote)
+      const supaTarget: UserProfile = {
+        ...managerProfile,
+        id: 50,
+        authUid: 'uid-50',
+      };
+      const supaAdmin: UserProfile = {
+        ...g68Admin,
+        id: 1,
+        authUid: 'uid-1',
+      };
+      await expectHttpErrorAsync(
+        () =>
+          handleUpdateSupabaseUser(
+            { db: uDb, user: managerProfile },
+            { targetId: 50, role: 'standard_user' },
+            {
+              listProfiles: async () => [supaAdmin, supaTarget],
+              listAvailableSectors: async () => [dynamicSectorA],
+              updateProfile: async (_uid, patch) => ({ ...supaTarget, ...patch }),
+            }
+          ),
+        403,
+        'updateSupabaseUser non-admin -> 403'
+      );
+      await expectHttpErrorAsync(
+        () =>
+          handleUpdateSupabaseUser(
+            { db: uDb, user: supaAdmin },
+            { targetId: 1, role: 'standard_user' },
+            {
+              listProfiles: async () => [supaAdmin, supaTarget],
+              listAvailableSectors: async () => [dynamicSectorA],
+              updateProfile: async (_uid, patch) => ({ ...supaAdmin, ...patch }),
+            }
+          ),
+        400,
+        'updateSupabaseUser self-demote -> 400'
+      );
+      await expectHttpErrorAsync(
+        () =>
+          handleUpdateSupabaseUser(
+            { db: uDb, user: supaAdmin },
+            { targetId: 50, allowedSectors: ['قطاع غير مسجل'] },
+            {
+              listProfiles: async () => [supaAdmin, supaTarget],
+              listAvailableSectors: async () => [dynamicSectorA],
+              updateProfile: async (_uid, patch) => ({ ...supaTarget, ...patch }),
+            }
+          ),
+        400,
+        'updateSupabaseUser invalid non-empty sector -> 400'
+      );
+      await expectHttpErrorAsync(
+        () =>
+          handleUpdateSupabaseUser(
+            { db: uDb, user: supaAdmin },
+            { targetId: 999, allowedSectors: [dynamicSectorA] },
+            {
+              listProfiles: async () => [supaAdmin, supaTarget],
+              listAvailableSectors: async () => [dynamicSectorA],
+              updateProfile: async (_uid, patch) => ({ ...supaTarget, ...patch }),
+            }
+          ),
+        404,
+        'updateSupabaseUser missing profile -> 404'
+      );
+      const revokedRes = await handleUpdateSupabaseUser(
+        { db: uDb, user: supaAdmin },
+        { targetId: 50, allowedSectors: [] },
+        {
+          listProfiles: async () => [supaAdmin, supaTarget],
+          listAvailableSectors: async () => [dynamicSectorA],
+          updateProfile: async (_uid, patch) => ({ ...supaTarget, ...patch }),
+        }
+      );
+      assert.deepEqual(revokedRes.user.allowedSectors, [], 'explicit empty allowedSectors must revoke access');
+
+      // Delete user
+      expectHttpError(() => handleDeleteUser({ db: uDb, user: g68Admin }, { targetId: g68Admin.id }), 400, 'admin cannot delete self');
+      expectHttpError(() => handleDeleteUser({ db: uDb, user: managerProfile }, { targetId: createdUserRes.user.id }), 403, 'deleteUser non-admin -> 403');
+      expectHttpError(() => handleDeleteUser({ db: uDb, user: g68Admin }, { targetId: 99999 }), 404, 'deleteUser missing -> 404');
+      expectHttpError(() => handleDeleteUser({ db: uDb, user: g68Admin }, { targetId: createdUserRes.user.id }, { disabledReason: 'cloud only' }), 403, 'deleteUser disabledReason -> 403');
+      assert.equal(handleDeleteUser({ db: uDb, user: g68Admin }, { targetId: createdUserRes.user.id }).success, true);
+
+      // 68c. Competitions handlers RBAC & 400/404
+      expectHttpError(() => handleListCompetitions({ db: uDb, user: null }), 401, 'listCompetitions unauth -> 401');
+      assert.ok(Array.isArray(handleListCompetitions({ db: uDb, user: viewerProfile }).competitions));
+      expectHttpError(() => handleGetCompetitionAnalytics({ db: uDb, user: null }, {}), 401, 'compAnalytics unauth -> 401');
+      assert.ok(handleGetCompetitionAnalytics({ db: uDb, user: viewerProfile }, {}) !== undefined);
+
+      expectHttpError(() => handleCreateCompetition({ db: uDb, user: managerProfile }, { name: 'مسابقة' }), 403, 'createCompetition non-admin -> 403');
+      expectHttpError(() => handleCreateCompetition({ db: uDb, user: g68Admin }, { name: '   ' }), 400, 'createCompetition blank name -> 400');
+      const createdComp = handleCreateCompetition({ db: uDb, user: g68Admin }, { name: 'مسابقة الربع الأول' }).competition;
+      assert.ok(createdComp.id > 0);
+
+      expectHttpError(() => handleUpdateCompetition({ db: uDb, user: viewerProfile }, { competitionId: createdComp.id, name: 'x' }), 403, 'updateCompetition non-admin -> 403');
+      expectHttpError(() => handleUpdateCompetition({ db: uDb, user: g68Admin }, { competitionId: 0, name: 'x' }), 400, 'updateCompetition bad id -> 400');
+      expectHttpError(() => handleUpdateCompetition({ db: uDb, user: g68Admin }, { competitionId: 99999, name: 'x' }), 404, 'updateCompetition missing -> 404');
+      assert.equal(handleUpdateCompetition({ db: uDb, user: g68Admin }, { competitionId: createdComp.id, name: 'مسابقة محدثة' }).competition.name, 'مسابقة محدثة');
+
+      expectHttpError(() => handlePutCompetitionTargets({ db: uDb, user: null }, { competitionId: createdComp.id, targets: [] }), 401, 'putCompTargets unauth -> 401');
+      expectHttpError(() => handlePutCompetitionTargets({ db: uDb, user: viewerProfile }, { competitionId: createdComp.id, targets: [] }), 403, 'putCompTargets standard_user -> 403');
+      expectHttpError(() => handlePutCompetitionTargets({ db: uDb, user: managerProfile }, { competitionId: 0, targets: [] }), 400, 'putCompTargets bad id -> 400');
+      expectHttpError(() => handlePutCompetitionTargets({ db: uDb, user: managerProfile }, { competitionId: createdComp.id, targets: 'invalid' as unknown as [] }), 400, 'putCompTargets non-array targets -> 400');
+      expectHttpError(() => handlePutCompetitionTargets({ db: uDb, user: g68Admin }, { competitionId: 99999, targets: [] }), 404, 'putCompTargets missing comp -> 404');
+      assert.equal(handlePutCompetitionTargets({ db: uDb, user: managerProfile }, { competitionId: createdComp.id, targets: [] }).success, true);
+
+      expectHttpError(() => handleDeleteCompetition({ db: uDb, user: managerProfile }, { competitionId: createdComp.id }), 403, 'deleteCompetition non-admin -> 403');
+      expectHttpError(() => handleDeleteCompetition({ db: uDb, user: g68Admin }, { competitionId: -5 }), 400, 'deleteCompetition bad id -> 400');
+      expectHttpError(() => handleDeleteCompetition({ db: uDb, user: g68Admin }, { competitionId: 99999 }), 404, 'deleteCompetition missing -> 404');
+      assert.equal(handleDeleteCompetition({ db: uDb, user: g68Admin }, { competitionId: createdComp.id }).success, true);
+
+      // 68d. System & Audit handlers RBAC, safe 500/502 scrubbing
+      assert.deepEqual(handleHealthCheck({ mode: 'client' }), { status: 'ok', mode: 'client' });
+
+      await expectHttpErrorAsync(
+        () => handleGetSupabaseStatus({ db: uDb, user: null }, { configured: false }),
+        401,
+        'supabaseStatus unauth -> 401'
+      );
+      await expectHttpErrorAsync(
+        () => handleGetSupabaseStatus({ db: uDb, user: managerProfile }, { configured: false }),
+        403,
+        'supabaseStatus non-admin -> 403'
+      );
+      await assert.rejects(
+        () =>
+          handleGetSupabaseStatus(
+            { db: uDb, user: g68Admin },
+            {
+              configured: true,
+              checkFn: async () => {
+                throw new Error('SELECT secret FROM pg_shadow\n    at internal.ts:42');
+              },
+            }
+          ),
+        (err: unknown) =>
+          err instanceof HandlerHttpError &&
+          err.status === 500 &&
+          !err.message.includes('pg_shadow') &&
+          !err.message.includes('internal.ts'),
+        'supabaseStatus must scrub internal DB/stack details on 500'
+      );
+
+      expectHttpError(() => handleRecordRuntimeError({ db: uDb, user: null }, { message: 'boom' }), 401, 'recordRuntimeError unauth -> 401');
+      expectHttpError(() => handleRecordRuntimeError({ db: uDb, user: viewerProfile }, { message: '   ' }), 400, 'recordRuntimeError empty msg -> 400');
+      const recRes = handleRecordRuntimeError({ db: uDb, user: viewerProfile }, { kind: 'error', tabName: 'dashboard', message: 'Runtime boom test' });
+      assert.equal(recRes.recorded, true);
+      assert.ok(recRes.id > 0);
+
+      expectHttpError(() => handleRunSmartAudit({ db: uDb, user: managerProfile }), 403, 'runSmartAudit non-admin -> 403');
+      expectHttpError(() => handleRunSmartAudit({ db: uDb, user: viewerProfile }), 403, 'runSmartAudit viewer -> 403');
+      const auditRes = handleRunSmartAudit({ db: uDb, user: g68Admin }, { aiConfigured: false });
+      assert.ok(auditRes.report !== undefined);
+
+      await expectHttpErrorAsync(() => handleAiAnalyzeAudit({ db: uDb, user: managerProfile }), 403, 'aiAnalyzeAudit non-admin -> 403');
+      const aiFallback = (await handleAiAnalyzeAudit({ db: uDb, user: g68Admin }, { aiConfigured: false })) as { usedAi: boolean };
+      assert.equal(aiFallback.usedAi, false);
+      await assert.rejects(
+        () =>
+          handleAiAnalyzeAudit(
+            { db: uDb, user: g68Admin },
+            {
+              runAiFn: async () => {
+                throw new Error('SQLITE_ERROR: secret stack\n    at model.ts:9');
+              },
+            }
+          ),
+        (err: unknown) =>
+          err instanceof HandlerHttpError &&
+          err.status === 502 &&
+          !err.message.includes('SQLITE_ERROR') &&
+          !err.message.includes('model.ts'),
+        'aiAnalyzeAudit failure must return 502 with scrubbed message'
+      );
+
+      expectHttpError(() => handleAuditAutofix({ db: uDb, user: managerProfile }, { actionType: 'FIX_RESOLVE_RUNTIME_ERRORS' }), 403, 'auditAutofix non-admin -> 403');
+      expectHttpError(() => handleAuditAutofix({ db: uDb, user: g68Admin }, { actionType: 'DROP_ALL_TABLES' }), 400, 'auditAutofix invalid action -> 400');
+
+      expectHttpError(() => handleAuditRollback({ db: uDb, user: managerProfile }, { backupId: 1 }), 403, 'auditRollback non-admin -> 403');
+      expectHttpError(() => handleAuditRollback({ db: uDb, user: g68Admin }, { backupId: 0 }), 400, 'auditRollback bad id -> 400');
+      expectHttpError(() => handleAuditRollback({ db: uDb, user: g68Admin }, { backupId: 99999 }), 404, 'auditRollback missing id -> 404');
+
+      await expectHttpErrorAsync(
+        () =>
+          handleExportProjectZip(
+            { db: uDb, user: null },
+            { buildExport: async () => ({ bytes: new Uint8Array([1]), filename: 'x.zip', contentType: 'application/zip' }) }
+          ),
+        401,
+        'exportProjectZip unauth -> 401'
+      );
+      await expectHttpErrorAsync(
+        () =>
+          handleExportProjectZip(
+            { db: uDb, user: managerProfile },
+            { buildExport: async () => ({ bytes: new Uint8Array([1]), filename: 'x.zip', contentType: 'application/zip' }) }
+          ),
+        403,
+        'exportProjectZip non-admin -> 403'
+      );
+      const exportOk = await handleExportProjectZip(
+        { db: uDb, user: g68Admin },
+        { buildExport: async () => ({ bytes: new Uint8Array([1, 2, 3]), filename: 'backup.zip', contentType: 'application/zip' }) }
+      );
+      assert.equal(exportOk.filename, 'backup.zip');
+
+      // Closed DB -> safe 500
+      uDb.close();
+      expectHttpError(() => handleListUsers({ db: uDb, user: g68Admin }), 500, 'closed DB in listUsers -> 500');
+    } finally {
+      try {
+        uDb.close();
+      } catch {
+        // already closed
+      }
+    }
   } finally {
     console.error = origConsoleError;
     console.warn = origConsoleWarn;
   }
 
-  console.log('All Sales BI Engine tests PASSED (67/67 assertion groups verified).');
+  console.log('All Sales BI Engine tests PASSED (68/68 assertion groups verified).');
 }
 
 runTests();

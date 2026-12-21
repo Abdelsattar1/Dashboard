@@ -1,10 +1,21 @@
 import {
-  getDynamicActiveSectors,
+  handleAiAnalyzeAudit,
+  handleAuditAutofix,
+  handleAuditRollback,
+  handleChangeOwnPassword,
   handleCommitImport,
+  handleCreateCompetition,
+  handleCreateUser,
+  handleDeleteCompetition,
+  handleDeleteUser,
+  handleExportProjectZip,
   handleGenerateImportTemplate,
+  handleGetAuthMe,
+  handleGetAuthStatus,
   handleGetBranchesAnalytics,
   handleGetCommissionRules,
   handleGetCommissions,
+  handleGetCompetitionAnalytics,
   handleGetDashboard,
   handleGetDepartmentManagerRules,
   handleGetImportHistory,
@@ -13,65 +24,57 @@ import {
   handleGetReturnsBonus,
   handleGetSectors,
   handleGetSectorsAnalytics,
+  handleGetSupabaseStatus,
   handleGetTimeline,
   handleGetTransactions,
+  handleHealthCheck,
+  handleListCompetitions,
+  handleListUsers,
+  handleLogin,
   handlePutCommissionRules,
+  handlePutCompetitionTargets,
   handlePutDepartmentManagerRules,
   handlePutItemCategoryTargets,
   handlePutRepManualTargets,
   handlePutRepTargetMode,
+  handleRecordRuntimeError,
+  handleResetUserPassword,
   handleRollbackImport,
+  handleRunSmartAudit,
+  handleSetupAdmin,
+  handleUpdateCompetition,
+  handleUpdateSupabaseUser,
+  handleUpdateUser,
   handleValidateImport,
   HandlerHttpError,
-  hasAllSectorsMarker,
-  parseStrictUserRole,
-  sanitizeSectorsInput,
 } from '../../core/handlers/index.ts';
 import type {
   ItemCategoryTargetInput,
   RepManualTargetInput,
 } from '../../server/analytics-engine.ts';
 import {
-  createCompetition,
   DEFAULT_COMP_GROUP1_LABEL,
   DEFAULT_COMP_GROUP2_LABEL,
-  deleteCompetition,
-  getAvailableCatalogItems,
-  getCompetitionAnalytics,
   listCompetitions,
-  saveCompetitionTargets,
   toStoredCompetitionGroupLabel,
-  updateCompetition,
   type CompetitionItemInput,
   type CompetitionTargetInput,
 } from '../../server/competitions-engine.ts';
-import {
-  executeAutoFix,
-  recordRuntimeError,
-  rollbackAutoFix,
-  runSmartAudit,
-} from '../../server/smart-audit-core.ts';
 import { normalizeSectorQueryInput } from './sector-filter.ts';
 import type {
-  AutoFixActionType,
   CompetitionSectorGroupLabels,
   SalesSource,
   UserProfile,
-  UserRole,
 } from '../types/bi.ts';
 import {
   clearActiveSupabaseSession,
-  hasAnyAdminAccountClient,
   hashPasswordClient,
   issueClientSessionToken,
-  mapClientUserRow,
   resolveClientSessionUser,
   setActiveSupabaseSession,
   verifyPasswordClient,
-  type ClientDbUserRow,
 } from './client-auth.ts';
 import { exportClientDbBytes, getClientDb, persistClientDb } from './client-db.ts';
-import { AuthorizationError } from './errors.ts';
 import {
   getLastSupabaseSyncProgressAt,
   getLastSupabaseSyncStage,
@@ -119,14 +122,16 @@ function runSharedHandler<R>(fn: () => R): R {
   }
 }
 
-const ALLOWED_AUTOFIX_ACTIONS = new Set<AutoFixActionType>([
-  'FIX_NON_FINITE_NUMBERS',
-  'FIX_DUPLICATE_BRANCH_RECORDS',
-  'FIX_DUPLICATE_ITEM_CATALOG',
-  'FIX_SYNC_COMPETITION_TARGET_TOTALS',
-  'FIX_CANONICALIZE_TARGETS_AND_SCOPES',
-  'FIX_RESOLVE_RUNTIME_ERRORS',
-]);
+async function runSharedHandlerAsync<R>(fn: () => Promise<R>): Promise<R> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof HandlerHttpError) {
+      throw new ClientHttpError(err.status, err.message);
+    }
+    throw err;
+  }
+}
 
 function parseJsonBody<T>(body: BodyInit | null | undefined): T {
   if (!body) return {} as T;
@@ -147,14 +152,6 @@ function requireAdminUser(user: UserProfile | null): UserProfile {
   const u = requireUser(user);
   if (u.role !== 'admin') {
     throw new ClientHttpError(403, 'هذه العملية متاحة لمدير النظام (Admin) فقط');
-  }
-  return u;
-}
-
-function requireTargetEditorUser(user: UserProfile | null): UserProfile {
-  const u = requireUser(user);
-  if (u.role !== 'admin' && u.role !== 'sector_manager') {
-    throw new ClientHttpError(403, 'تعديل الأهداف متاح للأدمن ومدير القطاع أو الإدارة فقط');
   }
   return u;
 }
@@ -277,135 +274,66 @@ export async function handleClientApiRequest<T>(
 
   // ==================== HEALTH & AUTH ====================
   if (pathname === '/api/health' && method === 'GET') {
-    return { status: 'ok', mode: useSupabase ? 'supabase' : 'client' } as T;
+    return handleHealthCheck({ mode: useSupabase ? 'supabase' : 'client' }) as T;
   }
 
   if (pathname === '/api/auth/status' && method === 'GET') {
-    if (useSupabase) {
-      return {
-        needsSetup: false,
-        hasEnvPasscode: false,
-        clientMode: true,
-        supabaseConfigured: true,
-        authProvider: 'supabase',
-      } as T;
-    }
-
-    return {
-      needsSetup: !hasAnyAdminAccountClient(db),
-      hasEnvPasscode: false,
-      clientMode: true,
-      supabaseConfigured: false,
-      authProvider: 'local',
-    } as T;
+    return runSharedHandler(() =>
+      handleGetAuthStatus(
+        { db, user: null },
+        {
+          hasEnvPasscode: false,
+          clientMode: true,
+          supabaseConfigured: useSupabase,
+          authProvider: useSupabase ? 'supabase' : 'local',
+        }
+      )
+    ) as T;
   }
 
   if (pathname === '/api/auth/setup-admin' && method === 'POST') {
-    const { username, fullName, email, password } = parseJsonBody<{
+    const body = parseJsonBody<{
       username?: string;
       fullName?: string;
       email?: string;
       password?: string;
     }>(options.body);
 
-    const cleanUsername = String(username || '').trim().toLowerCase();
-    const cleanName = String(fullName || '').trim();
-    const cleanPass = String(password || '');
-
-    if (!cleanUsername || cleanUsername.length < 3) {
-      throw new ClientHttpError(400, 'يجب أن يكون اسم المستخدم 3 أحرف على الأقل');
-    }
-    if (!cleanName) {
-      throw new ClientHttpError(400, 'يرجى إدخال الاسم الكامل');
-    }
-    if (cleanPass.length < 8) {
-      throw new ClientHttpError(400, 'يجب أن تكون كلمة المرور 8 أحرف على الأقل');
-    }
-
-    const pwHash = await hashPasswordClient(cleanPass);
-
-    if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم إيقاف إنشاء حساب المدير مباشرة من المتصفح على Supabase لحماية جدول المستخدمين. استخدم بوابة الخادم (Server API) أو Supabase Auth.'
-      );
-    }
-
-    if (hasAnyAdminAccountClient(db)) {
-      throw new ClientHttpError(403, 'تم إعداد حساب مدير النظام مسبقًا. يرجى تسجيل الدخول.');
-    }
-
-    const now = new Date().toISOString();
-    const resInsert = db
-      .prepare(
-        `INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
-         VALUES (?, ?, ?, 'admin', ?, ?, 0, 1, ?)`
-      )
-      .run(
-        cleanUsername,
-        cleanName,
-        email ? String(email).trim() : null,
-        JSON.stringify(['ALL']),
-        pwHash,
-        now
-      );
-
+    const result = await runSharedHandlerAsync(() =>
+      handleSetupAdmin({ db, user: null }, body, {
+        hashPassword: hashPasswordClient,
+        signToken: (profile) => issueClientSessionToken(profile.id),
+        blockedReason: useSupabase
+          ? 'تم إيقاف إنشاء حساب المدير مباشرة من المتصفح على Supabase لحماية جدول المستخدمين. استخدم بوابة الخادم (Server API) أو Supabase Auth.'
+          : undefined,
+      })
+    );
     await persistClientDb();
-    const createdRow = db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(Number(resInsert.lastInsertRowid)) as ClientDbUserRow;
-    const profile = mapClientUserRow(createdRow);
-    const token = issueClientSessionToken(profile.id);
-    return { token, user: profile } as T;
+    return result as T;
   }
 
   if (pathname === '/api/auth/login' && method === 'POST') {
-    const { username, email, password } = parseJsonBody<{
+    const body = parseJsonBody<{
       username?: string;
       email?: string;
       password?: string;
     }>(options.body);
-    const cleanEmailOrUser = String(email || username || '').trim().toLowerCase();
-    const cleanPass = String(password || '');
 
-    if (!cleanEmailOrUser || !cleanPass) {
-      throw new ClientHttpError(
-        400,
-        useSupabase
-          ? 'يرجى إدخال البريد الإلكتروني وكلمة المرور'
-          : 'يرجى إدخال اسم المستخدم وكلمة المرور'
-      );
-    }
-
-    if (useSupabase) {
-      try {
-        const { accessToken, user } = await supabaseSignInWithPassword(cleanEmailOrUser, cleanPass);
-        setActiveSupabaseSession(accessToken, user);
-        // Reset throttle so the initial dashboard load executes a single guarded sync with timeout & error UI
-        lastCloudSyncAt = 0;
-        return { token: accessToken, user } as T;
-      } catch (err) {
-        if (err instanceof ClientHttpError) throw err;
-        throw new ClientHttpError(401, err instanceof Error ? err.message : 'تعذر تسجيل الدخول عبر Supabase Auth');
-      }
-    }
-
-    const row = db
-      .prepare('SELECT * FROM users WHERE lower(username) = ?')
-      .get(cleanEmailOrUser) as ClientDbUserRow | undefined;
-
-    if (!row || row.is_active !== 1) {
-      throw new ClientHttpError(401, 'بيانات الدخول غير صحيحة أو الحساب غير مفعل');
-    }
-
-    const ok = await verifyPasswordClient(cleanPass, row.password_hash);
-    if (!ok) {
-      throw new ClientHttpError(401, 'بيانات الدخول غير صحيحة');
-    }
-
-    const profile = mapClientUserRow(row);
-    const token = issueClientSessionToken(profile.id);
-    return { token, user: profile } as T;
+    const result = await runSharedHandlerAsync(() =>
+      handleLogin({ db, user: null }, body, {
+        verifyPassword: verifyPasswordClient,
+        signToken: (profile) => issueClientSessionToken(profile.id),
+        supabaseSignIn: useSupabase
+          ? async (email, password) => {
+              const { accessToken, user } = await supabaseSignInWithPassword(email, password);
+              setActiveSupabaseSession(accessToken, user);
+              lastCloudSyncAt = 0;
+              return { token: accessToken, user };
+            }
+          : undefined,
+      })
+    );
+    return result as T;
   }
 
   let currentUser = resolveClientSessionUser(db, authToken);
@@ -436,41 +364,24 @@ export async function handleClientApiRequest<T>(
         throw new ClientHttpError(401, 'انتهت صلاحية الجلسة. يرجى تسجيل الدخول مرة أخرى.');
       }
       setActiveSupabaseSession(activeSess.accessToken, activeSess.user);
-      return { user: activeSess.user } as T;
+      return runSharedHandler(() => handleGetAuthMe({ db, user: activeSess.user })) as T;
     }
-    const u = requireUser(currentUser);
-    return { user: u } as T;
+    return runSharedHandler(() => handleGetAuthMe({ db, user: currentUser })) as T;
   }
 
   if (pathname === '/api/auth/change-password' && method === 'POST') {
-    const u = requireUser(currentUser);
-    const { currentPassword, newPassword } = parseJsonBody<{ currentPassword?: string; newPassword?: string }>(
-      options.body
+    const body = parseJsonBody<{ currentPassword?: string; newPassword?: string }>(options.body);
+    const result = await runSharedHandlerAsync(() =>
+      handleChangeOwnPassword({ db, user: currentUser }, body, {
+        hashPassword: hashPasswordClient,
+        verifyPassword: verifyPasswordClient,
+        supabaseChangePassword: useSupabase ? supabaseChangeOwnPassword : undefined,
+      })
     );
-    if (!newPassword || newPassword.length < 8) {
-      throw new ClientHttpError(400, 'كلمة المرور الجديدة يجب أن لا تقل عن 8 أحرف');
+    if (!useSupabase) {
+      await persistClientDb();
     }
-    if (useSupabase) {
-      await supabaseChangeOwnPassword(newPassword);
-      return { success: true, user: u } as T;
-    }
-    const row = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id) as ClientDbUserRow | undefined;
-    if (!row || !(await verifyPasswordClient(String(currentPassword || ''), row.password_hash))) {
-      throw new ClientHttpError(400, 'كلمة المرور الحالية غير صحيحة');
-    }
-    if (row.must_change_password === 1 && String(currentPassword || '') === newPassword) {
-      throw new ClientHttpError(400, 'كلمة المرور الجديدة يجب أن تختلف عن كلمة المرور المبدئية');
-    }
-    const nextHash = await hashPasswordClient(newPassword);
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?').run(nextHash, u.id);
-    await persistClientDb();
-    const updated = db
-      .prepare(
-        `SELECT id, username, full_name, email, role, allowed_sectors, must_change_password, is_active, created_at
-         FROM users WHERE id = ?`
-      )
-      .get(u.id) as Omit<ClientDbUserRow, 'password_hash'>;
-    return { success: true, user: mapClientUserRow(updated) } as T;
+    return result as T;
   }
 
   // ==================== ANALYTICS ====================
@@ -621,74 +532,61 @@ export async function handleClientApiRequest<T>(
 
   // ==================== COMPETITIONS ====================
   if (pathname === '/api/competitions' && method === 'GET') {
-    requireUser(currentUser);
-    return {
-      competitions: listCompetitions(db),
-      catalogItems: getAvailableCatalogItems(db),
-    } as T;
+    return runSharedHandler(() => handleListCompetitions(ctx)) as T;
   }
 
   if (pathname === '/api/competitions/analytics' && method === 'GET') {
-    const u = requireUser(currentUser);
-    const compIdRaw = searchParams.get('competitionId') ? Number(searchParams.get('competitionId')) : null;
-    const compId = compIdRaw && Number.isInteger(compIdRaw) && compIdRaw > 0 ? compIdRaw : null;
-    const sector = extractClientSector();
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    return getCompetitionAnalytics(db, u, compId, { sector, startDate, endDate }) as T;
+    return runSharedHandler(() =>
+      handleGetCompetitionAnalytics(ctx, {
+        competitionId: searchParams.get('competitionId'),
+        sector: extractClientSector(),
+        startDate: searchParams.get('startDate')?.trim() || undefined,
+        endDate: searchParams.get('endDate')?.trim() || undefined,
+      })
+    ) as T;
   }
 
   const compAnalyticsMatch = pathname.match(/^\/api\/competitions\/(\d+)\/analytics$/);
   if (compAnalyticsMatch && method === 'GET') {
-    const u = requireUser(currentUser);
-    const compId = Number(compAnalyticsMatch[1]);
-    const sector = extractClientSector();
-    const startDate = searchParams.get('startDate')?.trim() || undefined;
-    const endDate = searchParams.get('endDate')?.trim() || undefined;
-    return getCompetitionAnalytics(db, u, compId > 0 ? compId : null, { sector, startDate, endDate }) as T;
+    return runSharedHandler(() =>
+      handleGetCompetitionAnalytics(ctx, {
+        competitionId: Number(compAnalyticsMatch[1]),
+        sector: extractClientSector(),
+        startDate: searchParams.get('startDate')?.trim() || undefined,
+        endDate: searchParams.get('endDate')?.trim() || undefined,
+      })
+    ) as T;
   }
 
   if (pathname === '/api/competitions' && method === 'POST') {
-    const u = requireAdminUser(currentUser);
-    const { name, items, group1Label, group2Label, sectorGroupLabels } = parseJsonBody<{
+    const body = parseJsonBody<{
       name?: string;
       items?: CompetitionItemInput[];
       group1Label?: string;
       group2Label?: string;
       sectorGroupLabels?: CompetitionSectorGroupLabels;
     }>(options.body);
-    try {
-      const created = createCompetition(
-        db,
-        { id: u.id },
-        { name: String(name || ''), items, group1Label, group2Label, sectorGroupLabels }
-      );
-      if (useSupabase) {
-        const remoteCompId = await supabaseCreateCompetition(db, u.id, created.name, created.items, {
-          group1Label: toStoredCompetitionGroupLabel(created.group1Label, DEFAULT_COMP_GROUP1_LABEL),
-          group2Label: toStoredCompetitionGroupLabel(created.group2Label, DEFAULT_COMP_GROUP2_LABEL),
-          sectorGroupLabels: created.sectorGroupLabels ?? {},
-        });
-        lastCloudSyncAt = Date.now();
-        await persistClientDb();
-        const syncedList = listCompetitions(db);
-        const syncedComp = syncedList.find((c) => c.id === remoteCompId) || created;
-        return { competition: syncedComp } as T;
-      }
+    const { competition: created } = runSharedHandler(() => handleCreateCompetition(ctx, body));
+    if (useSupabase) {
+      const remoteCompId = await supabaseCreateCompetition(db, currentUser!.id, created.name, created.items, {
+        group1Label: toStoredCompetitionGroupLabel(created.group1Label, DEFAULT_COMP_GROUP1_LABEL),
+        group2Label: toStoredCompetitionGroupLabel(created.group2Label, DEFAULT_COMP_GROUP2_LABEL),
+        sectorGroupLabels: created.sectorGroupLabels ?? {},
+      });
+      lastCloudSyncAt = Date.now();
       await persistClientDb();
-      return { competition: created } as T;
-    } catch (err) {
-      if (err instanceof ClientHttpError) throw err;
-      if (err instanceof AuthorizationError) throw new ClientHttpError(403, err.message);
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر إنشاء المسابقة');
+      const syncedList = listCompetitions(db);
+      const syncedComp = syncedList.find((c) => c.id === remoteCompId) || created;
+      return { competition: syncedComp } as T;
     }
+    await persistClientDb();
+    return { competition: created } as T;
   }
 
   const compItemMatch = pathname.match(/^\/api\/competitions\/(\d+)$/);
   if (compItemMatch && method === 'PUT') {
-    requireAdminUser(currentUser);
     const compId = Number(compItemMatch[1]);
-    const { name, isActive, items, sectorScope, group1Label, group2Label, sectorGroupLabels } = parseJsonBody<{
+    const body = parseJsonBody<{
       name?: string;
       isActive?: boolean;
       items?: CompetitionItemInput[];
@@ -697,84 +595,56 @@ export async function handleClientApiRequest<T>(
       group2Label?: string;
       sectorGroupLabels?: CompetitionSectorGroupLabels;
     }>(options.body);
-    try {
-      const updated = updateCompetition(db, compId, {
-        name,
-        isActive,
-        items,
-        sectorScope,
-        group1Label,
-        group2Label,
-        sectorGroupLabels,
+    const { competition: updated } = runSharedHandler(() =>
+      handleUpdateCompetition(ctx, { competitionId: compId, ...body })
+    );
+    if (useSupabase) {
+      const cleanScope = body.sectorScope !== undefined ? String(body.sectorScope || '').trim() : undefined;
+      const remoteItems =
+        body.items !== undefined
+          ? cleanScope !== undefined
+            ? updated.items.filter((it) => String(it.sector || '').trim() === cleanScope)
+            : updated.items
+          : undefined;
+      await supabaseUpdateCompetition(db, compId, {
+        name: updated.name,
+        isActive: updated.isActive,
+        group1Label: toStoredCompetitionGroupLabel(updated.group1Label, DEFAULT_COMP_GROUP1_LABEL),
+        group2Label: toStoredCompetitionGroupLabel(updated.group2Label, DEFAULT_COMP_GROUP2_LABEL),
+        sectorGroupLabels: updated.sectorGroupLabels ?? {},
+        sectorScope: cleanScope,
+        items: remoteItems,
       });
-      if (useSupabase) {
-        const cleanScope = sectorScope !== undefined ? String(sectorScope || '').trim() : undefined;
-        const remoteItems =
-          items !== undefined
-            ? cleanScope !== undefined
-              ? updated.items.filter((it) => String(it.sector || '').trim() === cleanScope)
-              : updated.items
-            : undefined;
-        await supabaseUpdateCompetition(db, compId, {
-          name: updated.name,
-          isActive: updated.isActive,
-          group1Label: toStoredCompetitionGroupLabel(updated.group1Label, DEFAULT_COMP_GROUP1_LABEL),
-          group2Label: toStoredCompetitionGroupLabel(updated.group2Label, DEFAULT_COMP_GROUP2_LABEL),
-          sectorGroupLabels: updated.sectorGroupLabels ?? {},
-          sectorScope: cleanScope,
-          items: remoteItems,
-        });
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { competition: updated } as T;
-    } catch (err) {
-      if (err instanceof ClientHttpError) throw err;
-      if (err instanceof AuthorizationError) throw new ClientHttpError(403, err.message);
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر تحديث المسابقة');
+      lastCloudSyncAt = Date.now();
     }
+    await persistClientDb();
+    return { competition: updated } as T;
   }
 
   if (compItemMatch && method === 'DELETE') {
-    requireAdminUser(currentUser);
     const compId = Number(compItemMatch[1]);
-    try {
-      deleteCompetition(db, compId);
-      if (useSupabase) {
-        await supabaseDeleteCompetition(db, compId);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true } as T;
-    } catch (err) {
-      if (err instanceof ClientHttpError) throw err;
-      if (err instanceof AuthorizationError) throw new ClientHttpError(403, err.message);
-      throw new ClientHttpError(404, err instanceof Error ? err.message : 'تعذر حذف المسابقة');
+    const result = runSharedHandler(() => handleDeleteCompetition(ctx, { competitionId: compId }));
+    if (useSupabase) {
+      await supabaseDeleteCompetition(db, compId);
+      lastCloudSyncAt = Date.now();
     }
+    await persistClientDb();
+    return result as T;
   }
 
   const compTargetsMatch = pathname.match(/^\/api\/competitions\/(\d+)\/targets$/);
   if (compTargetsMatch && method === 'PUT') {
-    const u = requireTargetEditorUser(currentUser);
     const compId = Number(compTargetsMatch[1]);
-    const { targets } = parseJsonBody<{ targets?: CompetitionTargetInput[] }>(options.body);
-    if (!Array.isArray(targets)) {
-      throw new ClientHttpError(400, 'صيغة الأهداف غير صالحة');
+    const body = parseJsonBody<{ targets?: CompetitionTargetInput[] }>(options.body);
+    const result = runSharedHandler(() =>
+      handlePutCompetitionTargets(ctx, { competitionId: compId, targets: body.targets })
+    );
+    if (useSupabase) {
+      await supabaseSyncCompetitionTargetsFromDb(db, compId);
+      lastCloudSyncAt = Date.now();
     }
-    try {
-      saveCompetitionTargets(db, compId, targets, u);
-      if (useSupabase) {
-        await supabaseSyncCompetitionTargetsFromDb(db, compId);
-        lastCloudSyncAt = Date.now();
-      }
-      await persistClientDb();
-      return { success: true } as T;
-    } catch (err) {
-      if (err instanceof AuthorizationError) {
-        throw new ClientHttpError(403, err.message);
-      }
-      throw new ClientHttpError(400, err instanceof Error ? err.message : 'تعذر حفظ الأهداف الكمية');
-    }
+    await persistClientDb();
+    return result as T;
   }
 
   // ==================== EXCEL IMPORT ====================
@@ -856,181 +726,66 @@ export async function handleClientApiRequest<T>(
 
   // ==================== USER MANAGEMENT ====================
   if (pathname === '/api/users' && method === 'GET') {
-    requireAdminUser(currentUser);
     if (useSupabase) {
+      requireAdminUser(currentUser);
       const [users, availableSectors] = await Promise.all([
         supabaseAdminListProfiles(),
         supabaseListAvailableSectors(),
       ]);
-      return { users, availableSectors } as T;
+      return runSharedHandler(() =>
+        handleListUsers(ctx, { remoteUsers: users, remoteAvailableSectors: availableSectors })
+      ) as T;
     }
-    const rows = db
-      .prepare(
-        `SELECT id, username, full_name, email, role, allowed_sectors, must_change_password, is_active, created_at
-         FROM users ORDER BY id ASC`
-      )
-      .all() as Array<Omit<ClientDbUserRow, 'password_hash'>>;
-    return { users: rows.map(mapClientUserRow), availableSectors: getDynamicActiveSectors(db) } as T;
+    return runSharedHandler(() => handleListUsers(ctx)) as T;
   }
 
   if (pathname === '/api/users' && method === 'POST') {
-    requireAdminUser(currentUser);
-    const { username, fullName, email, role, allowedSectors, password, mustChangePassword } = parseJsonBody<{
+    const body = parseJsonBody<{
       username?: string;
       fullName?: string;
-      email?: string;
+      email?: string | null;
       role?: string;
       allowedSectors?: string[];
       password?: string;
       mustChangePassword?: boolean;
     }>(options.body);
 
-    const cleanUsername = String(username || '').trim().toLowerCase();
-    const cleanName = String(fullName || '').trim();
-    const cleanPass = String(password || '');
-    const cleanRole = parseStrictUserRole(role ?? 'standard_user');
-    const forceFirstChange = typeof mustChangePassword === 'boolean' ? mustChangePassword : true;
-
-    if (!cleanRole) throw new ClientHttpError(400, 'الدور الوظيفي المحدد غير صالح');
-    if (!cleanUsername || cleanUsername.length < 3) {
-      throw new ClientHttpError(400, 'اسم المستخدم يجب أن يكون 3 أحرف على الأقل');
-    }
-    if (!cleanName) throw new ClientHttpError(400, 'يرجى إدخال الاسم الكامل');
-    if (cleanPass.length < 8) {
-      throw new ClientHttpError(400, 'كلمة المرور المبدئية يجب أن لا تقل عن 8 أحرف');
-    }
-
-    const availableSectors = getDynamicActiveSectors(db);
-    const sectors =
-      cleanRole === 'admin'
-        ? ['ALL']
-        : sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
-    if (cleanRole !== 'admin' && sectors.length === 0) {
-      throw new ClientHttpError(
-        400,
-        availableSectors.length === 0
-          ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
-          : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة'
-      );
-    }
-
-    const pwHash = await hashPasswordClient(cleanPass);
-
-    if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل إدارة المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
-      );
-    }
-
-    const exists = db.prepare('SELECT id FROM users WHERE lower(username) = ?').get(cleanUsername);
-    if (exists) throw new ClientHttpError(409, 'اسم المستخدم مسجل بالفعل');
-
-    const now = new Date().toISOString();
-    const resInsert = db
-      .prepare(
-        `INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-      )
-      .run(
-        cleanUsername,
-        cleanName,
-        email ? String(email).trim() : null,
-        cleanRole,
-        JSON.stringify(sectors),
-        pwHash,
-        forceFirstChange ? 1 : 0,
-        now
-      );
-
+    const result = await runSharedHandlerAsync(() =>
+      handleCreateUser(ctx, body, {
+        hashPassword: hashPasswordClient,
+        disabledReason: useSupabase
+          ? 'تم تعطيل إدارة المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+          : undefined,
+      })
+    );
     await persistClientDb();
-    const created = db
-      .prepare('SELECT * FROM users WHERE id = ?')
-      .get(Number(resInsert.lastInsertRowid)) as ClientDbUserRow;
-    return { user: mapClientUserRow(created) } as T;
+    return result as T;
   }
 
   const resetPwMatch = pathname.match(/^\/api\/users\/(\d+)\/reset-password$/);
   if (resetPwMatch && method === 'POST') {
-    requireAdminUser(currentUser);
     const targetId = Number(resetPwMatch[1]);
-    const { temporaryPassword } = parseJsonBody<{ temporaryPassword?: string }>(options.body);
-    const cleanPass = String(temporaryPassword || '');
-    if (cleanPass.length < 8) {
-      throw new ClientHttpError(400, 'كلمة المرور المبدئية يجب أن لا تقل عن 8 أحرف');
-    }
-    const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as ClientDbUserRow | undefined;
-    if (!existing) throw new ClientHttpError(404, 'المستخدم غير موجود');
-
-    const nextHash = await hashPasswordClient(cleanPass);
-    if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل إعادة تعيين كلمات المرور مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
-      );
-    }
-
-    db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?').run(nextHash, targetId);
+    const body = parseJsonBody<{ temporaryPassword?: string }>(options.body);
+    const result = await runSharedHandlerAsync(() =>
+      handleResetUserPassword(
+        ctx,
+        { targetId, temporaryPassword: body.temporaryPassword },
+        {
+          hashPassword: hashPasswordClient,
+          disabledReason: useSupabase
+            ? 'تم تعطيل إعادة تعيين كلمات المرور مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+            : undefined,
+        }
+      )
+    );
     await persistClientDb();
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as ClientDbUserRow;
-    return { user: mapClientUserRow(updated) } as T;
+    return result as T;
   }
 
   const userPatchMatch = pathname.match(/^\/api\/users\/(\d+)$/);
   if (userPatchMatch && method === 'PATCH') {
-    const admin = requireAdminUser(currentUser);
     const targetId = Number(userPatchMatch[1]);
-    if (useSupabase) {
-      const profiles = await supabaseAdminListProfiles();
-      const targetProfile = profiles.find((p) => p.id === targetId);
-      if (!targetProfile || !targetProfile.authUid) {
-        throw new ClientHttpError(404, 'ملف المستخدم غير موجود');
-      }
-      const { fullName, role, allowedSectors, isActive } = parseJsonBody<{
-        fullName?: string;
-        role?: string;
-        allowedSectors?: string[];
-        isActive?: boolean;
-      }>(options.body);
-      let nextRole: UserRole = targetProfile.role;
-      if (role !== undefined) {
-        const parsed = parseStrictUserRole(role);
-        if (!parsed) throw new ClientHttpError(400, 'الدور الوظيفي المحدد غير صالح');
-        nextRole = parsed;
-      }
-      const nextActive = typeof isActive === 'boolean' ? isActive : targetProfile.isActive;
-      if (targetId === admin.id && (nextRole !== 'admin' || !nextActive)) {
-        throw new ClientHttpError(400, 'لا يمكنك تعطيل حسابك أو خفض صلاحيتك أثناء تسجيل الدخول');
-      }
-      let nextSectorsList = targetProfile.allowedSectors;
-      if (nextRole === 'admin') {
-        nextSectorsList = ['ALL'];
-      } else if (allowedSectors !== undefined) {
-        const availableSectors = await supabaseListAvailableSectors();
-        const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
-        if (Array.isArray(allowedSectors) && allowedSectors.length > 0 && cleaned.length === 0) {
-          throw new ClientHttpError(
-            400,
-            availableSectors.length === 0
-              ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
-              : 'القطاعات المحددة غير موجودة في قائمة القطاعات المعتمدة'
-          );
-        }
-        nextSectorsList = cleaned;
-      }
-      const updated = await supabaseAdminUpdateProfile(targetProfile.authUid, {
-        fullName: fullName ? String(fullName).trim() : undefined,
-        role: nextRole,
-        allowedSectors: nextSectorsList,
-        isActive: nextActive,
-      });
-      return { user: updated } as T;
-    }
-
-    const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as ClientDbUserRow | undefined;
-    if (!existing) throw new ClientHttpError(404, 'المستخدم غير موجود');
-
-    const { fullName, email, role, allowedSectors, isActive, newPassword, mustChangePassword } = parseJsonBody<{
+    const body = parseJsonBody<{
       fullName?: string;
       email?: string | null;
       role?: string;
@@ -1040,125 +795,62 @@ export async function handleClientApiRequest<T>(
       mustChangePassword?: boolean;
     }>(options.body);
 
-    let nextRole: UserRole =
-      existing.role === 'admin'
-        ? 'admin'
-        : existing.role === 'sector_manager'
-          ? 'sector_manager'
-          : 'standard_user';
-    if (role !== undefined) {
-      const parsed = parseStrictUserRole(role);
-      if (!parsed) throw new ClientHttpError(400, 'الدور الوظيفي المحدد غير صالح');
-      nextRole = parsed;
-    }
-
-    const nextActive = typeof isActive === 'boolean' ? (isActive ? 1 : 0) : existing.is_active;
-    if (targetId === admin.id && (nextRole !== 'admin' || nextActive === 0)) {
-      throw new ClientHttpError(400, 'لا يمكنك تعطيل حسابك أو خفض صلاحيتك أثناء تسجيل الدخول');
-    }
-
-    const availableSectors = getDynamicActiveSectors(db);
-    let nextSectorsList: string[] = [];
-    if (nextRole === 'admin') {
-      nextSectorsList = ['ALL'];
-    } else if (allowedSectors !== undefined) {
-      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
-      if (cleaned.length === 0) {
-        throw new ClientHttpError(
-          400,
-          availableSectors.length === 0
-            ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
-            : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة'
-        );
-      }
-      nextSectorsList = cleaned;
-    } else {
-      let existingList: string[] = [];
-      try {
-        const parsed = JSON.parse(existing.allowed_sectors);
-        if (Array.isArray(parsed)) {
-          existingList = sanitizeSectorsInput(parsed, availableSectors, { allowAllMarker: false });
-        }
-      } catch {
-        existingList = [];
-      }
-      if (existingList.length === 0) {
-        throw new ClientHttpError(
-          400,
-          availableSectors.length === 0
-            ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
-            : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة'
-        );
-      }
-      nextSectorsList = existingList;
-    }
-    const nextSectorsJson = JSON.stringify(nextSectorsList);
-
-    if (newPassword && newPassword.length > 0 && newPassword.length < 8) {
-      throw new ClientHttpError(400, 'كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل');
-    }
-    const hasNewPass = Boolean(newPassword && newPassword.length >= 8);
-    const nextHash = hasNewPass ? await hashPasswordClient(newPassword!) : existing.password_hash;
-    const nextMustChange =
-      typeof mustChangePassword === 'boolean'
-        ? mustChangePassword
-          ? 1
-          : 0
-        : hasNewPass
-          ? 0
-          : existing.must_change_password;
-
-    const nextFullName = fullName ? String(fullName).trim() : existing.full_name;
-    const nextEmail = email !== undefined ? (email ? String(email).trim() : null) : existing.email;
-
     if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل تحديث المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
-      );
+      return (await runSharedHandlerAsync(() =>
+        handleUpdateSupabaseUser(
+          ctx,
+          {
+            targetId,
+            fullName: body.fullName,
+            role: body.role,
+            allowedSectors: body.allowedSectors,
+            isActive: body.isActive,
+          },
+          {
+            listProfiles: supabaseAdminListProfiles,
+            listAvailableSectors: supabaseListAvailableSectors,
+            updateProfile: supabaseAdminUpdateProfile,
+          }
+        )
+      )) as T;
     }
 
-    db.prepare(
-      `UPDATE users
-       SET full_name = ?, email = ?, role = ?, allowed_sectors = ?, is_active = ?, password_hash = ?, must_change_password = ?
-       WHERE id = ?`
-    ).run(nextFullName, nextEmail, nextRole, nextSectorsJson, nextActive, nextHash, nextMustChange, targetId);
-
+    const result = await runSharedHandlerAsync(() =>
+      handleUpdateUser(ctx, { targetId, ...body }, { hashPassword: hashPasswordClient })
+    );
     await persistClientDb();
-    const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as ClientDbUserRow;
-    return { user: mapClientUserRow(updated) } as T;
+    return result as T;
   }
 
   if (userPatchMatch && method === 'DELETE') {
-    const admin = requireAdminUser(currentUser);
     const targetId = Number(userPatchMatch[1]);
-    if (targetId === admin.id) {
-      throw new ClientHttpError(400, 'لا يمكنك حذف حسابك النشط');
-    }
-    if (useSupabase) {
-      throw new ClientHttpError(
-        403,
-        'تم تعطيل حذف المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
-      );
-    }
-    db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+    const result = runSharedHandler(() =>
+      handleDeleteUser(
+        ctx,
+        { targetId },
+        {
+          disabledReason: useSupabase
+            ? 'تم تعطيل حذف المستخدمين مباشرة من المتصفح على Supabase. استخدم بوابة الخادم أو Edge Function محمية.'
+            : undefined,
+        }
+      )
+    );
     await persistClientDb();
-    return { success: true } as T;
+    return result as T;
   }
 
   // ==================== SUPABASE STATUS ====================
   if (pathname === '/api/admin/supabase-status' && method === 'GET') {
-    requireAdminUser(currentUser);
-    const result = await supabaseTestConnection();
-    return {
-      configured: useSupabase,
-      ...result,
-    } as T;
+    return (await runSharedHandlerAsync(() =>
+      handleGetSupabaseStatus(ctx, {
+        configured: useSupabase,
+        checkFn: supabaseTestConnection,
+      })
+    )) as T;
   }
 
   // ==================== SMART AUDITOR & RUNTIME ERRORS ====================
   if (pathname === '/api/audit/runtime-errors' && method === 'POST') {
-    const u = requireUser(currentUser);
     const body = parseJsonBody<{
       kind?: string;
       tabName?: string;
@@ -1168,10 +860,7 @@ export async function handleClientApiRequest<T>(
       lineNo?: number;
       colNo?: number;
     }>(options.body);
-    if (!String(body.message || '').trim()) {
-      throw new ClientHttpError(400, 'رسالة الخطأ مطلوبة');
-    }
-    const log = recordRuntimeError(db, { id: u.id, username: u.username }, body);
+    const { recorded, id, log } = runSharedHandler(() => handleRecordRuntimeError(ctx, body));
     if (useSupabase && log.id > 0) {
       supabaseInsertRuntimeError({
         kind: log.kind,
@@ -1181,51 +870,42 @@ export async function handleClientApiRequest<T>(
         sourceUrl: log.sourceUrl,
         lineNo: log.lineNo,
         colNo: log.colNo,
-        userId: u.id,
-        username: u.username,
+        userId: currentUser!.id,
+        username: currentUser!.username,
         occurredAt: log.occurredAt,
       }).catch(() => {});
     }
     await persistClientDb();
-    return { recorded: true, id: log.id } as T;
+    return { recorded, id } as T;
   }
 
   if ((pathname === '/api/admin/audit/latest' && method === 'GET') || (pathname === '/api/admin/audit/run' && method === 'POST')) {
-    const admin = requireAdminUser(currentUser);
-    const report = runSmartAudit(db, admin, { aiConfigured: false });
+    const result = runSharedHandler(() => handleRunSmartAudit(ctx, { aiConfigured: false }));
     await persistClientDb();
-    return { report } as T;
+    return result as T;
   }
 
   if (pathname === '/api/admin/audit/ai-analyze' && method === 'POST') {
-    const admin = requireAdminUser(currentUser);
-    const report = runSmartAudit(db, admin, { aiConfigured: false });
-    return {
-      usedAi: false,
-      aiSummary:
-        'يعمل المراجع الذكي في وضع المتصفح المحلي بمحرك القواعد الكامل بدون الحاجة إلى خادم خارجي.',
-      report,
-    } as T;
+    return (await runSharedHandlerAsync(() =>
+      handleAiAnalyzeAudit(ctx, { aiConfigured: false })
+    )) as T;
   }
 
   if (pathname === '/api/admin/audit/autofix' && method === 'POST') {
-    const admin = requireAdminUser(currentUser);
-    const { actionType, findingCode } = parseJsonBody<{ actionType?: string; findingCode?: string }>(options.body);
-    if (!actionType || !ALLOWED_AUTOFIX_ACTIONS.has(actionType as AutoFixActionType)) {
-      throw new ClientHttpError(400, 'نوع الإصلاح التلقائي غير مدعوم');
-    }
-    const result = executeAutoFix(db, admin, actionType as AutoFixActionType, findingCode, {
-      aiConfigured: false,
-    });
+    const body = parseJsonBody<{ actionType?: string; findingCode?: string }>(options.body);
+    const result = runSharedHandler(() =>
+      handleAuditAutofix(ctx, body, { aiConfigured: false })
+    );
     await persistClientDb();
     return result as T;
   }
 
   const auditRollbackMatch = pathname.match(/^\/api\/admin\/audit\/rollback\/(\d+)$/);
   if (auditRollbackMatch && method === 'POST') {
-    const admin = requireAdminUser(currentUser);
     const backupId = Number(auditRollbackMatch[1]);
-    const result = rollbackAutoFix(db, admin, backupId, { aiConfigured: false });
+    const result = runSharedHandler(() =>
+      handleAuditRollback(ctx, { backupId }, { aiConfigured: false })
+    );
     await persistClientDb();
     return result as T;
   }
@@ -1240,11 +920,11 @@ export async function handleClientDownload(
 ): Promise<{ blob: Blob; filename: string }> {
   const db = await getClientDb();
   const currentUser = resolveClientSessionUser(db, authToken);
-  requireAdminUser(currentUser);
+  const ctx = { db, user: currentUser };
 
   const parsedUrl = new URL(rawUrl, 'http://localhost');
   if (parsedUrl.pathname === '/api/import/template') {
-    const bytes = runSharedHandler(() => handleGenerateImportTemplate({ db, user: currentUser }));
+    const bytes = runSharedHandler(() => handleGenerateImportTemplate(ctx));
     return {
       blob: new Blob([bytes.buffer as ArrayBuffer], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -1254,13 +934,24 @@ export async function handleClientDownload(
   }
 
   if (parsedUrl.pathname === '/api/admin/export-project-zip') {
-    const bytes = exportClientDbBytes();
-    if (!bytes) {
-      throw new ClientHttpError(400, 'لا توجد بيانات محفوظة للتصدير بعد');
-    }
+    const payload = await runSharedHandlerAsync(() =>
+      handleExportProjectZip(ctx, {
+        buildExport: async () => {
+          const bytes = exportClientDbBytes();
+          if (!bytes) {
+            throw new HandlerHttpError(400, 'لا توجد بيانات محفوظة للتصدير بعد');
+          }
+          return {
+            bytes,
+            filename: 'fmcg-sales-database-backup.sqlite',
+            contentType: 'application/octet-stream',
+          };
+        },
+      })
+    );
     return {
-      blob: new Blob([bytes.buffer as ArrayBuffer], { type: 'application/octet-stream' }),
-      filename: 'fmcg-sales-database-backup.sqlite',
+      blob: new Blob([payload.bytes.buffer as ArrayBuffer], { type: payload.contentType }),
+      filename: payload.filename,
     };
   }
 
