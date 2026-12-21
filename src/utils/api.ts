@@ -81,7 +81,7 @@ async function resolveExecutionMode(): Promise<ApiExecutionMode> {
   return detectPromise;
 }
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 35_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 75_000;
 const REQUEST_TIMEOUT_ERROR =
   'انتهت مهلة تحميل البيانات من الخادم/Supabase. يرجى التحقق من الاتصال بالإنترنت وإعادة المحاولة.';
 

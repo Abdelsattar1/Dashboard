@@ -94,21 +94,44 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+function createAbortError(label: string): Error {
+  const err = new Error(`تم إلغاء الاتصال أثناء: ${label}`);
+  err.name = 'AbortError';
+  return err;
+}
+
+function isAbortLikeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; message?: string };
+  return e.name === 'AbortError' || String(e.message || '').includes('تم إلغاء الاتصال');
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(label));
+  }
   return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () => finish(() => reject(createAbortError(label)));
     const timer = setTimeout(() => {
       const secs = Math.max(1, Math.round(timeoutMs / 1000));
-      reject(new Error(`انتهت مهلة الاتصال (${secs} ثانية) أثناء: ${label}. تحقق من الاتصال أو سياسات RLS في Supabase.`));
+      finish(() =>
+        reject(new Error(`انتهت مهلة الاتصال (${secs} ثانية) أثناء: ${label}. تحقق من الاتصال أو سياسات RLS في Supabase.`))
+      );
     }, timeoutMs);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
+      (val) => finish(() => resolve(val)),
+      (err) => finish(() => reject(err))
     );
   });
 }
@@ -120,6 +143,7 @@ async function executeWithTimeoutRetry<T>(
     baseDelayMs?: number;
     timeoutMs?: number;
     label?: string;
+    signal?: AbortSignal;
     onRetry?: (attempt: number, err: { code?: string; message?: string }) => void;
   } = {}
 ): Promise<T> {
@@ -127,21 +151,28 @@ async function executeWithTimeoutRetry<T>(
   const baseDelayMs = opts.baseDelayMs ?? 600;
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const label = opts.label ?? 'استعلام Supabase';
+  const signal = opts.signal;
   let lastErr: { code?: string; message?: string } | null = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) {
+      throw createAbortError(label);
+    }
     try {
-      const res = await withTimeout(operation(), timeoutMs, label);
+      const res = await withTimeout(operation(), timeoutMs, label, signal);
       if (!res.error) {
         return res.data as T;
       }
       lastErr = res.error;
-      if (!isRetryableSupabaseError(res.error) || attempt >= maxRetries) {
+      if (!isRetryableSupabaseError(res.error) || attempt >= maxRetries || signal?.aborted) {
         throw formatSupabaseError(res.error, `تعذر تنفيذ العملية في Supabase (${label})`);
       }
       const nextAttempt = attempt + 1;
       opts.onRetry?.(nextAttempt, res.error);
       await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
     } catch (err) {
+      if (isAbortLikeError(err) || signal?.aborted) {
+        throw createAbortError(label);
+      }
       const errObj =
         err && typeof err === 'object'
           ? (err as { code?: string; message?: string })
@@ -167,6 +198,23 @@ export function subscribeSupabaseSyncProgress(listener: SyncProgressListener): (
   return () => {
     syncProgressListeners.delete(listener);
   };
+}
+
+let lastSupabaseSyncStage = '';
+
+export function getLastSupabaseSyncStage(): string {
+  return lastSupabaseSyncStage;
+}
+
+function setSyncStage(stage: string, message?: string, percent = 0): void {
+  lastSupabaseSyncStage = stage;
+  if (message) {
+    emitSyncProgress({
+      phase: 'rehydrating',
+      message,
+      percent,
+    });
+  }
 }
 
 function emitSyncProgress(progress: SupabaseSyncProgress, localListener?: SyncProgressListener): void {
@@ -652,7 +700,7 @@ export async function supabaseDeleteUser(_id: number): Promise<void> {
 async function fetchAllPaged<T extends { id: number }>(
   table: string,
   batchId?: number,
-  opts?: { timeoutMs?: number; maxRetries?: number }
+  opts?: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal }
 ): Promise<T[]> {
   const sb = getSupabaseClient();
   const pageSize = 1000;
@@ -660,7 +708,11 @@ async function fetchAllPaged<T extends { id: number }>(
   const out: T[] = [];
   const timeoutMs = opts?.timeoutMs ?? 20_000;
   const maxRetries = opts?.maxRetries ?? 1;
+  const signal = opts?.signal;
+  let pageNo = 1;
   while (true) {
+    if (signal?.aborted) throw createAbortError(`مزامنة جدول ${table}`);
+    setSyncStage(pageNo === 1 ? table : `${table} (صفحة ${pageNo})`);
     const chunk = await executeWithTimeoutRetry(
       async () => {
         let query = sb
@@ -675,13 +727,104 @@ async function fetchAllPaged<T extends { id: number }>(
         const { data, error } = await query;
         return { data: (data || []) as T[], error };
       },
-      { timeoutMs, maxRetries, label: `مزامنة جدول ${table}` }
+      { timeoutMs, maxRetries, signal, label: `مزامنة جدول ${table} (صفحة ${pageNo})` }
     );
     out.push(...chunk);
     if (chunk.length < pageSize) break;
     lastId = Number(chunk[chunk.length - 1].id);
+    pageNo++;
   }
   return out;
+}
+
+async function fetchBatchScopedOrFallback<T extends { id: number; batch_id: number }>(
+  table: string,
+  batchId: number,
+  opts?: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal; allowUnfilteredFallback?: boolean }
+): Promise<T[]> {
+  const scoped = await fetchAllPaged<T>(table, batchId, opts);
+  if (scoped.length > 0 || opts?.allowUnfilteredFallback === false) {
+    return scoped;
+  }
+  return fetchAllPaged<T>(table, undefined, opts);
+}
+
+async function fetchSalesRecordsFast<T extends { id: number }>(
+  opts?: {
+    timeoutMs?: number;
+    maxRetries?: number;
+    signal?: AbortSignal;
+    expectedCount?: number;
+  }
+): Promise<T[]> {
+  const sb = getSupabaseClient();
+  const pageSize = 1000;
+  const concurrency = 4;
+  const timeoutMs = opts?.timeoutMs ?? 25_000;
+  const maxRetries = opts?.maxRetries ?? 1;
+  const signal = opts?.signal;
+  const expectedPages =
+    typeof opts?.expectedCount === 'number' && opts.expectedCount > 0
+      ? Math.max(1, Math.ceil(opts.expectedCount / pageSize))
+      : null;
+
+  const deduped = new Map<number, T>();
+
+  const fetchRangePage = async (pageIndex: number): Promise<T[]> => {
+    const from = pageIndex * pageSize;
+    const to = from + pageSize - 1;
+    const pageLabel = expectedPages
+      ? `sales_records (صفحة ${pageIndex + 1}/${expectedPages})`
+      : `sales_records (صفحة ${pageIndex + 1})`;
+    return executeWithTimeoutRetry<T[]>(
+      async () => {
+        const { data, error } = await sb
+          .from('sales_records')
+          .select('*')
+          .order('id', { ascending: true })
+          .range(from, to);
+        return { data: (data || []) as T[], error };
+      },
+      { timeoutMs, maxRetries, signal, label: pageLabel }
+    );
+  };
+
+  if (signal?.aborted) throw createAbortError('sales_records');
+  setSyncStage('sales_records (صفحة 1)', 'جارٍ تحميل بيانات المبيعات...');
+  const firstPage = await fetchRangePage(0);
+  for (const row of firstPage) {
+    deduped.set(Number(row.id), row);
+  }
+  if (firstPage.length < pageSize) {
+    return Array.from(deduped.values()).sort((a, b) => Number(a.id) - Number(b.id));
+  }
+
+  let nextPageIndex = 1;
+  let reachedEnd = false;
+  while (!reachedEnd) {
+    if (signal?.aborted) throw createAbortError('sales_records');
+    const waveIndices: number[] = [];
+    for (let i = 0; i < concurrency; i++) {
+      waveIndices.push(nextPageIndex + i);
+    }
+    const waveLabel = expectedPages
+      ? `sales_records (صفحات ${waveIndices[0] + 1}-${Math.min(waveIndices[waveIndices.length - 1] + 1, expectedPages)}/${expectedPages})`
+      : `sales_records (صفحات ${waveIndices[0] + 1}-${waveIndices[waveIndices.length - 1] + 1})`;
+    setSyncStage(waveLabel, `جارٍ مزامنة بيانات المبيعات (${waveIndices[0] + 1}${expectedPages ? ` من ~${expectedPages}` : ''})...`);
+
+    const results = await Promise.all(waveIndices.map((idx) => fetchRangePage(idx)));
+    for (const chunk of results) {
+      for (const row of chunk) {
+        deduped.set(Number(row.id), row);
+      }
+      if (chunk.length < pageSize) {
+        reachedEnd = true;
+      }
+    }
+    nextPageIndex += concurrency;
+  }
+
+  return Array.from(deduped.values()).sort((a, b) => Number(a.id) - Number(b.id));
 }
 
 async function insertInChunks(table: string, rows: Record<string, unknown>[], chunkSize = 200): Promise<void> {
@@ -738,9 +881,10 @@ function extractMonthKey(billingDate: string | null | undefined): string {
 
 export async function syncSupabaseToLocalDb(
   db: Database.Database,
-  opts?: { forceBatch?: boolean; isAdmin?: boolean; authorizedSectors?: string[] }
-): Promise<void> {
+  opts?: { forceBatch?: boolean; isAdmin?: boolean; authorizedSectors?: string[]; signal?: AbortSignal }
+): Promise<{ batchHydrated: boolean; batchCleared: boolean }> {
   const sb = getSupabaseClient();
+  const signal = opts?.signal;
   const allowedSectorSet = new Set(
     (opts?.authorizedSectors || []).map((s) => String(s || '').trim()).filter(Boolean)
   );
@@ -758,20 +902,24 @@ export async function syncSupabaseToLocalDb(
 
   // Users without any assigned sector see an empty local snapshot instead of failing or loading unauthorized rows
   if (enforceSectorFilter && allowedSectorSet.size === 0) {
-    return;
+    return { batchHydrated: false, batchCleared: false };
   }
 
   const fetchOptionalPaged = async <T extends { id: number }>(
     table: string,
-    opts?: { timeoutMs?: number; maxRetries?: number }
+    fetchOpts?: { timeoutMs?: number; maxRetries?: number; batchId?: number; signal?: AbortSignal }
   ): Promise<{ ok: boolean; rows: T[] }> => {
     try {
-      const rows = await fetchAllPaged<T>(table, undefined, {
-        timeoutMs: opts?.timeoutMs ?? 15_000,
-        maxRetries: opts?.maxRetries ?? 1,
+      const rows = await fetchAllPaged<T>(table, fetchOpts?.batchId, {
+        timeoutMs: fetchOpts?.timeoutMs ?? 15_000,
+        maxRetries: fetchOpts?.maxRetries ?? 1,
+        signal: fetchOpts?.signal ?? signal,
       });
       return { ok: true, rows };
     } catch (err) {
+      if (isAbortLikeError(err) || signal?.aborted) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message.toLowerCase() : '';
       const errObj = err && typeof err === 'object' ? (err as { code?: string; message?: string }) : { message: msg };
       if (
@@ -797,7 +945,7 @@ export async function syncSupabaseToLocalDb(
     queryFn: () => PromiseLike<{ data: T[] | null; error: { code?: string; message?: string } | null }>
   ): Promise<{ data: T[]; error: { code?: string; message?: string } | null }> => {
     try {
-      const res = await withTimeout(Promise.resolve(queryFn()), 12_000, label);
+      const res = await withTimeout(Promise.resolve(queryFn()), 12_000, label, signal);
       if (res.error && (isMissingTableError(res.error) || isPermissionDeniedError(res.error))) {
         console.warn(`[Supabase sync] Skipping restricted/unavailable "${label}":`, res.error.message || res.error.code);
         return { data: [], error: null };
@@ -808,22 +956,18 @@ export async function syncSupabaseToLocalDb(
       }
       return { data: res.data || [], error: null };
     } catch (err) {
+      if (isAbortLikeError(err) || signal?.aborted) {
+        throw err;
+      }
       console.warn(`[Supabase sync] Timeout/network error on "${label}":`, err instanceof Error ? err.message : String(err));
       return { data: [], error: { message: err instanceof Error ? err.message : String(err) } };
     }
   };
 
-  const [
-    catTargetsRes,
-    repManualTargetsRes,
-    appSettingsRes,
-    compsRes,
-    compItemsRes,
-    compTargetsRes,
-    errorsRes,
-    backupsRes,
-    activeBatchData,
-  ] = await Promise.all([
+  setSyncStage('import_batches', 'جارٍ التحقق من الدفعة النشطة...');
+
+  // Kick off lightweight config/target reads AND active batch lookup in parallel so Wave 2 never waits on slow optional tables.
+  const wave1Promise = Promise.all([
     fetchOptionalPaged<{
       id: number;
       target_key: string;
@@ -869,7 +1013,11 @@ export async function syncSupabaseToLocalDb(
     fetchOptionalSingleList('audit_fix_backups', () =>
       sb.from('audit_fix_backups').select('*').order('id', { ascending: false }).limit(30)
     ),
-    executeWithTimeoutRetry(
+  ]);
+
+  let activeBatchData: Record<string, unknown> | null = null;
+  try {
+    activeBatchData = await executeWithTimeoutRetry(
       async () => {
         const res = await sb
           .from('import_batches')
@@ -880,17 +1028,14 @@ export async function syncSupabaseToLocalDb(
           .maybeSingle();
         return { data: res.data, error: res.error };
       },
-      { timeoutMs: 12_000, maxRetries: 1, label: 'قراءة الدفعة النشطة (import_batches)' }
-    ),
-  ]);
+      { timeoutMs: 12_000, maxRetries: 1, signal, label: 'قراءة الدفعة النشطة (import_batches)' }
+    );
+  } catch (err) {
+    wave1Promise.catch(() => undefined);
+    throw err;
+  }
 
   const activeBatchRes = { data: activeBatchData, error: null };
-
-  const scopedCatTargets = catTargetsRes.rows.filter((ct) => canIncludeSector(ct.sector_name));
-  const scopedRepManualTargets = {
-    ok: repManualTargetsRes.ok,
-    rows: repManualTargetsRes.rows.filter((rt) => canIncludeSector(rt.sector_name)),
-  };
 
   const remoteBatch = activeBatchRes.data as
     | {
@@ -1014,17 +1159,20 @@ export async function syncSupabaseToLocalDb(
     content_hash?: string | null;
   }> = [];
 
-  if (shouldHydrateBatch && remoteBatch) {
+  const wave2Promise = (async () => {
+    if (!shouldHydrateBatch || !remoteBatch) return;
+    setSyncStage('tables', 'جارٍ تحميل الجداول الأساسية والمبيعات...');
+    const expectedSalesCount = Number(remoteBatch.vf05n_count || 0) + Number(remoteBatch.zsales_count || 0);
     const [rawSectors, rawSecPeriodTargets, rawChains, rawBranches, rawReps, rawItems, rawCatTargets, rawEntityPeriods, rawSales] = await Promise.all([
-      fetchAllPaged<(typeof batchSectors)[number]>('sectors', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets', { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchAllPaged<(typeof batchChains)[number]>('departments_chains', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchAllPaged<(typeof batchBranches)[number]>('branches', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchAllPaged<(typeof batchReps)[number]>('sales_reps', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchAllPaged<(typeof batchItems)[number]>('items', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchAllPaged<(typeof batchCatTargets)[number]>('category_targets', undefined, { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors', { timeoutMs: 15_000, maxRetries: 1 }),
-      fetchAllPaged<(typeof batchSales)[number]>('sales_records', undefined, { timeoutMs: 25_000, maxRetries: 1 }),
+      fetchBatchScopedOrFallback<(typeof batchSectors)[number]>('sectors', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets', { timeoutMs: 15_000, maxRetries: 1, batchId: remoteBatch.id, signal }),
+      fetchBatchScopedOrFallback<(typeof batchChains)[number]>('departments_chains', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchBranches)[number]>('branches', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchReps)[number]>('sales_reps', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchItems)[number]>('items', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchCatTargets)[number]>('category_targets', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors', { timeoutMs: 15_000, maxRetries: 1, batchId: remoteBatch.id, signal }),
+      fetchSalesRecordsFast<(typeof batchSales)[number]>({ timeoutMs: 25_000, maxRetries: 1, signal, expectedCount: expectedSalesCount }),
     ]);
 
     const byBatchAsc = <T extends { batch_id: number; id: number }>(arr: T[]) =>
@@ -1106,7 +1254,32 @@ export async function syncSupabaseToLocalDb(
         return !deltaMonths.has(m) && sr.batch_id === monthOwnerBatch.get(m);
       }),
     ];
+  })();
+
+  const [
+    [
+      catTargetsRes,
+      repManualTargetsRes,
+      appSettingsRes,
+      compsRes,
+      compItemsRes,
+      compTargetsRes,
+      errorsRes,
+      backupsRes,
+    ],
+  ] = await Promise.all([wave1Promise, wave2Promise]);
+
+  if (signal?.aborted) {
+    throw createAbortError('حفظ البيانات محلياً');
   }
+
+  const scopedCatTargets = catTargetsRes.rows.filter((ct) => canIncludeSector(ct.sector_name));
+  const scopedRepManualTargets = {
+    ok: repManualTargetsRes.ok,
+    rows: repManualTargetsRes.rows.filter((rt) => canIncludeSector(rt.sector_name)),
+  };
+
+  setSyncStage('sqlite_commit', 'جارٍ تحديث قاعدة البيانات المحلية...');
 
   db.pragma('foreign_keys = OFF');
   try {
@@ -1476,6 +1649,8 @@ export async function syncSupabaseToLocalDb(
       }
     });
     tx();
+    setSyncStage('done');
+    return { batchHydrated: shouldHydrateBatch, batchCleared: shouldClearBatch };
   } finally {
     db.pragma('foreign_keys = ON');
   }

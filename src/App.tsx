@@ -384,7 +384,7 @@ export default function App() {
       watchdogFired = true;
       setLoading(false);
       setSectionError('انتهت مهلة تحميل البيانات من Supabase. تحقق من الاتصال أو سياسات RLS ثم اضغط «إعادة المحاولة».');
-    }, 38_000);
+    }, 80_000);
 
     const loadSectionData = async () => {
       setLoading(true);

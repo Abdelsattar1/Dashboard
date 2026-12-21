@@ -462,12 +462,12 @@ DROP POLICY IF EXISTS "user_profiles_service_role_all" ON public.user_profiles;
 
 CREATE POLICY "user_profiles_select_self_or_admin"
   ON public.user_profiles FOR SELECT TO authenticated
-  USING (auth_uid = auth.uid() OR public.is_app_admin());
+  USING (auth_uid = (SELECT auth.uid()) OR (SELECT public.is_app_admin()));
 
 CREATE POLICY "user_profiles_admin_update"
   ON public.user_profiles FOR UPDATE TO authenticated
-  USING (public.is_app_admin())
-  WITH CHECK (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()))
+  WITH CHECK ((SELECT public.is_app_admin()));
 
 CREATE POLICY "user_profiles_service_role_all"
   ON public.user_profiles FOR ALL TO service_role
@@ -521,194 +521,203 @@ END $$;
 
 -- import_batches: readable by active users; write/delete strictly admin
 CREATE POLICY "rls_read" ON public.import_batches FOR SELECT TO authenticated
-  USING (public.is_active_app_user());
+  USING ((SELECT public.is_active_app_user()));
 CREATE POLICY "rls_insert" ON public.import_batches FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
+  WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
 CREATE POLICY "rls_update" ON public.import_batches FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
 CREATE POLICY "rls_delete" ON public.import_batches FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- sectors: sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.sectors FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.sectors FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(sector_name)) > 0);
 CREATE POLICY "rls_update" ON public.sectors FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(sector_name)) > 0);
 CREATE POLICY "rls_delete" ON public.sectors FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- sector_period_targets: sector-scoped read; admin/sector_manager (own sector) insert/update; admin delete
 CREATE POLICY "rls_read" ON public.sector_period_targets FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.sector_period_targets FOR INSERT TO authenticated
-  WITH CHECK ((public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name))) AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  WITH CHECK (((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name))) AND batch_id > 0 AND length(trim(sector_name)) > 0);
 CREATE POLICY "rls_update" ON public.sector_period_targets FOR UPDATE TO authenticated
-  USING (public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name)))
-  WITH CHECK ((public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name))) AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  USING ((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name)))
+  WITH CHECK (((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name))) AND batch_id > 0 AND length(trim(sector_name)) > 0);
 CREATE POLICY "rls_delete" ON public.sector_period_targets FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- departments_chains: sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.departments_chains FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.departments_chains FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(chain_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(chain_code)) > 0);
 CREATE POLICY "rls_update" ON public.departments_chains FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(chain_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(chain_code)) > 0);
 CREATE POLICY "rls_delete" ON public.departments_chains FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- branches: sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.branches FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.branches FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(branch_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(branch_code)) > 0);
 CREATE POLICY "rls_update" ON public.branches FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(branch_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(branch_code)) > 0);
 CREATE POLICY "rls_delete" ON public.branches FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- sales_reps: sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.sales_reps FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.sales_reps FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(rep_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(rep_code)) > 0);
 CREATE POLICY "rls_update" ON public.sales_reps FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(rep_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(rep_code)) > 0);
 CREATE POLICY "rls_delete" ON public.sales_reps FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- items: readable by active users (shared product catalog); admin write/delete
 CREATE POLICY "rls_read" ON public.items FOR SELECT TO authenticated
-  USING (public.is_active_app_user());
+  USING ((SELECT public.is_active_app_user()));
 CREATE POLICY "rls_insert" ON public.items FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(item_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(item_code)) > 0);
 CREATE POLICY "rls_update" ON public.items FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(item_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(item_code)) > 0);
 CREATE POLICY "rls_delete" ON public.items FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- category_targets: sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.category_targets FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.category_targets FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(category_name)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(category_name)) > 0);
 CREATE POLICY "rls_update" ON public.category_targets FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND length(trim(category_name)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND length(trim(category_name)) > 0);
 CREATE POLICY "rls_delete" ON public.category_targets FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- entity_period_sectors: sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.entity_period_sectors FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.entity_period_sectors FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
 CREATE POLICY "rls_update" ON public.entity_period_sectors FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
 CREATE POLICY "rls_delete" ON public.entity_period_sectors FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- sales_records: strictly sector-scoped read; admin write/delete
 CREATE POLICY "rls_read" ON public.sales_records FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(resolved_sector));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(resolved_sector));
 CREATE POLICY "rls_insert" ON public.sales_records FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
+  WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
 CREATE POLICY "rls_update" ON public.sales_records FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
 CREATE POLICY "rls_delete" ON public.sales_records FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
+
+-- Performance indexes for fast batch-scoped & sector-scoped RLS reads
+DO $$
+BEGIN
+  IF to_regclass('public.sales_records') IS NOT NULL THEN
+    CREATE INDEX IF NOT EXISTS idx_sales_records_batch_id_id ON public.sales_records (batch_id, id);
+    CREATE INDEX IF NOT EXISTS idx_sales_records_resolved_sector ON public.sales_records (resolved_sector);
+  END IF;
+END $$;
 
 -- item_category_targets: sector-scoped read; admin/sector_manager (own sector) insert/update; admin delete
 CREATE POLICY "rls_read" ON public.item_category_targets FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.item_category_targets FOR INSERT TO authenticated
-  WITH CHECK ((public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name))) AND length(trim(target_key)) > 0 AND target_value >= 0);
+  WITH CHECK (((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name))) AND length(trim(target_key)) > 0 AND target_value >= 0);
 CREATE POLICY "rls_update" ON public.item_category_targets FOR UPDATE TO authenticated
-  USING (public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name)))
-  WITH CHECK ((public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name))) AND length(trim(target_key)) > 0 AND target_value >= 0);
+  USING ((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name)))
+  WITH CHECK (((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name))) AND length(trim(target_key)) > 0 AND target_value >= 0);
 CREATE POLICY "rls_delete" ON public.item_category_targets FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- rep_manual_targets: sector-scoped read; admin/sector_manager (own sector) insert/update; admin delete
 CREATE POLICY "rls_read" ON public.rep_manual_targets FOR SELECT TO authenticated
-  USING (public.is_app_admin() OR public.has_sector_access(sector_name));
+  USING ((SELECT public.is_app_admin()) OR public.has_sector_access(sector_name));
 CREATE POLICY "rls_insert" ON public.rep_manual_targets FOR INSERT TO authenticated
-  WITH CHECK ((public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name))) AND length(trim(rep_code)) > 0 AND target_value >= 0);
+  WITH CHECK (((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name))) AND length(trim(rep_code)) > 0 AND target_value >= 0);
 CREATE POLICY "rls_update" ON public.rep_manual_targets FOR UPDATE TO authenticated
-  USING (public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name)))
-  WITH CHECK ((public.is_app_admin() OR (public.is_target_editor() AND public.has_sector_access(sector_name))) AND length(trim(rep_code)) > 0 AND target_value >= 0);
+  USING ((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name)))
+  WITH CHECK (((SELECT public.is_app_admin()) OR ((SELECT public.is_target_editor()) AND public.has_sector_access(sector_name))) AND length(trim(rep_code)) > 0 AND target_value >= 0);
 CREATE POLICY "rls_delete" ON public.rep_manual_targets FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- app_settings: readable by active users; write by target_editor/admin; delete by admin
 CREATE POLICY "rls_read" ON public.app_settings FOR SELECT TO authenticated
-  USING (public.is_active_app_user());
+  USING ((SELECT public.is_active_app_user()));
 CREATE POLICY "rls_insert" ON public.app_settings FOR INSERT TO authenticated
-  WITH CHECK (public.is_target_editor() AND length(trim(setting_key)) > 0);
+  WITH CHECK ((SELECT public.is_target_editor()) AND length(trim(setting_key)) > 0);
 CREATE POLICY "rls_update" ON public.app_settings FOR UPDATE TO authenticated
-  USING (public.is_target_editor()) WITH CHECK (public.is_target_editor() AND length(trim(setting_key)) > 0);
+  USING ((SELECT public.is_target_editor())) WITH CHECK ((SELECT public.is_target_editor()) AND length(trim(setting_key)) > 0);
 CREATE POLICY "rls_delete" ON public.app_settings FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- competitions & competition_items: readable by active users; admin write/delete
 CREATE POLICY "rls_read" ON public.competitions FOR SELECT TO authenticated
-  USING (public.is_active_app_user());
+  USING ((SELECT public.is_active_app_user()));
 CREATE POLICY "rls_insert" ON public.competitions FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND length(trim(name)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(name)) > 0);
 CREATE POLICY "rls_update" ON public.competitions FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND length(trim(name)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(name)) > 0);
 CREATE POLICY "rls_delete" ON public.competitions FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 CREATE POLICY "rls_read" ON public.competition_items FOR SELECT TO authenticated
-  USING (public.is_active_app_user());
+  USING ((SELECT public.is_active_app_user()));
 CREATE POLICY "rls_insert" ON public.competition_items FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND competition_id > 0 AND length(trim(item_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND competition_id > 0 AND length(trim(item_code)) > 0);
 CREATE POLICY "rls_update" ON public.competition_items FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND competition_id > 0 AND length(trim(item_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND competition_id > 0 AND length(trim(item_code)) > 0);
 CREATE POLICY "rls_delete" ON public.competition_items FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- competition_targets: readable by active users; target_editor insert/update; admin delete
 CREATE POLICY "rls_read" ON public.competition_targets FOR SELECT TO authenticated
-  USING (public.is_active_app_user());
+  USING ((SELECT public.is_active_app_user()));
 CREATE POLICY "rls_insert" ON public.competition_targets FOR INSERT TO authenticated
-  WITH CHECK (public.is_target_editor() AND competition_id > 0 AND length(trim(participant_key)) > 0);
+  WITH CHECK ((SELECT public.is_target_editor()) AND competition_id > 0 AND length(trim(participant_key)) > 0);
 CREATE POLICY "rls_update" ON public.competition_targets FOR UPDATE TO authenticated
-  USING (public.is_target_editor()) WITH CHECK (public.is_target_editor() AND competition_id > 0 AND length(trim(participant_key)) > 0);
+  USING ((SELECT public.is_target_editor())) WITH CHECK ((SELECT public.is_target_editor()) AND competition_id > 0 AND length(trim(participant_key)) > 0);
 CREATE POLICY "rls_delete" ON public.competition_targets FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- runtime_error_logs: any active user may log errors; only admin may read/update/delete
 CREATE POLICY "rls_read" ON public.runtime_error_logs FOR SELECT TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 CREATE POLICY "rls_insert" ON public.runtime_error_logs FOR INSERT TO authenticated
-  WITH CHECK (public.is_active_app_user() AND length(trim(message)) > 0);
+  WITH CHECK ((SELECT public.is_active_app_user()) AND length(trim(message)) > 0);
 CREATE POLICY "rls_update" ON public.runtime_error_logs FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND length(trim(message)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(message)) > 0);
 CREATE POLICY "rls_delete" ON public.runtime_error_logs FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 -- audit_runs & audit_fix_backups: strictly admin only
 CREATE POLICY "rls_read" ON public.audit_runs FOR SELECT TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 CREATE POLICY "rls_insert" ON public.audit_runs FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND health_score >= 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND health_score >= 0);
 CREATE POLICY "rls_update" ON public.audit_runs FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND health_score >= 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND health_score >= 0);
 CREATE POLICY "rls_delete" ON public.audit_runs FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 CREATE POLICY "rls_read" ON public.audit_fix_backups FOR SELECT TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 CREATE POLICY "rls_insert" ON public.audit_fix_backups FOR INSERT TO authenticated
-  WITH CHECK (public.is_app_admin() AND length(trim(finding_code)) > 0);
+  WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(finding_code)) > 0);
 CREATE POLICY "rls_update" ON public.audit_fix_backups FOR UPDATE TO authenticated
-  USING (public.is_app_admin()) WITH CHECK (public.is_app_admin() AND length(trim(finding_code)) > 0);
+  USING ((SELECT public.is_app_admin())) WITH CHECK ((SELECT public.is_app_admin()) AND length(trim(finding_code)) > 0);
 CREATE POLICY "rls_delete" ON public.audit_fix_backups FOR DELETE TO authenticated
-  USING (public.is_app_admin());
+  USING ((SELECT public.is_app_admin()));
 
 NOTIFY pgrst, 'reload schema';
 

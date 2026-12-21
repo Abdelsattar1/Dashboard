@@ -8336,6 +8336,10 @@ function runTests() {
   assert.ok(supabaseSyncSrc.includes("sb.rpc('get_my_profile')"), 'supabase-sync must keep get_my_profile RPC with timeout');
   assert.ok(supabaseSyncSrc.includes('fetchOptionalSingleList'), 'supabase-sync must handle optional table errors without hanging');
   assert.ok(supabaseSyncSrc.includes('isMissingTableError(errObj)'), 'fetchOptionalPaged must gracefully handle missing/restricted tables');
+  assert.ok(supabaseSyncSrc.includes('fetchSalesRecordsFast'), 'supabase-sync must fetch sales_records in concurrent waves');
+  assert.ok(supabaseSyncSrc.includes('fetchBatchScopedOrFallback'), 'supabase-sync must scope master tables to active batch first');
+  assert.ok(supabaseSyncSrc.includes('getLastSupabaseSyncStage'), 'supabase-sync must expose live stage for timeout diagnostics');
+  assert.ok(supabaseSyncSrc.includes('batchHydrated'), 'supabase-sync must signal when batch was hydrated for IndexedDB persistence');
 
   const clientDbSrc = fs.readFileSync(path.join(process.cwd(), 'src', 'utils', 'client-db.ts'), 'utf8');
   assert.ok(clientDbSrc.includes('req.onblocked'), 'client-db openIdb must handle blocked events');
@@ -8345,7 +8349,13 @@ function runTests() {
   assert.ok(apiSrc.includes('new AbortController()'), 'api.ts must abort stalled server fetch calls');
 
   assert.ok(clientApiSrc.includes('CLOUD_SYNC_TIMEOUT_MS'), 'client-api must bound cloudSyncInFlight duration');
+  assert.ok(clientApiSrc.includes('controller.abort()'), 'client-api must abort timed-out background syncs');
+  assert.ok(clientApiSrc.includes('res?.batchHydrated'), 'client-api must persist hydrated cloud batch to IndexedDB');
   assert.ok(clientApiSrc.includes("pathname !== '/api/sectors'"), '/api/sectors must not wait on full batch cloud sync');
+
+  const step3SqlSrc = fs.readFileSync(path.join(process.cwd(), 'supabase', 'migrations', 'step3_supabase_auth_rls.sql'), 'utf8');
+  assert.ok(step3SqlSrc.includes('(SELECT public.is_app_admin())'), 'step3 SQL must wrap is_app_admin() with InitPlan SELECT caching');
+  assert.ok(step3SqlSrc.includes('idx_sales_records_batch_id_id'), 'step3 SQL must index sales_records(batch_id, id)');
 
   assert.ok(appSrc.includes('sectionError'), 'App.tsx must surface load errors instead of swallowing them');
   assert.ok(appSrc.includes('إعادة المحاولة'), 'App.tsx must offer a retry button on load error');

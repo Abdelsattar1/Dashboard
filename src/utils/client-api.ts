@@ -73,6 +73,7 @@ import {
 } from './dept-manager-rules.ts';
 import { AuthorizationError } from './errors.ts';
 import {
+  getLastSupabaseSyncStage,
   isSupabaseConfigured,
   supabaseAdminListProfiles,
   supabaseAdminUpdateProfile,
@@ -203,14 +204,24 @@ function requireTargetEditorUser(user: UserProfile | null): UserProfile {
 }
 
 const CLOUD_SYNC_THROTTLE_MS = 15_000;
-const CLOUD_SYNC_TIMEOUT_MS = 30_000;
+const CLOUD_SYNC_TIMEOUT_MS = 70_000;
 let lastCloudSyncAt = 0;
 let cloudSyncInFlight: Promise<void> | null = null;
+let cloudSyncAbortController: AbortController | null = null;
 
-function raceSyncTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+function buildCloudSyncTimeoutError(): Error {
+  const stage = getLastSupabaseSyncStage();
+  const detail = stage ? ` (آخر مرحلة: ${stage})` : '';
+  return new Error(
+    `انتهت مهلة مزامنة البيانات مع Supabase${detail}. يرجى التحقق من الاتصال أو سياسات RLS وإعادة المحاولة.`
+  );
+}
+
+function raceSyncTimeout<T>(promise: Promise<T>, timeoutMs: number, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error('انتهت مهلة مزامنة البيانات مع Supabase. يرجى التحقق من الاتصال أو سياسات RLS وإعادة المحاولة.'));
+      onTimeout?.();
+      reject(buildCloudSyncTimeoutError());
     }, timeoutMs);
     promise.then(
       (val) => {
@@ -238,19 +249,32 @@ async function ensureCloudSynced(
     await raceSyncTimeout(cloudSyncInFlight, CLOUD_SYNC_TIMEOUT_MS);
     return;
   }
+  const controller = new AbortController();
+  cloudSyncAbortController = controller;
   const syncPromise = (async () => {
     try {
       const u = opts?.user ?? null;
-      await raceSyncTimeout(
+      const res = await raceSyncTimeout(
         syncSupabaseToLocalDb(db, {
           forceBatch: opts?.forceBatch,
           isAdmin: u ? u.role === 'admin' : undefined,
           authorizedSectors: u ? u.allowedSectors : undefined,
+          signal: controller.signal,
         }),
-        CLOUD_SYNC_TIMEOUT_MS
+        CLOUD_SYNC_TIMEOUT_MS,
+        () => controller.abort()
       );
       lastCloudSyncAt = Date.now();
+      if (res?.batchHydrated || res?.batchCleared) {
+        // Persist hydrated batch to IndexedDB so subsequent reloads skip re-downloading all sales_records
+        void persistClientDb().catch((err) => {
+          console.warn('[Client DB] Failed to persist hydrated cloud batch:', err);
+        });
+      }
     } finally {
+      if (cloudSyncAbortController === controller) {
+        cloudSyncAbortController = null;
+      }
       cloudSyncInFlight = null;
     }
   })();
