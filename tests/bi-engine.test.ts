@@ -76,14 +76,26 @@ import {
 import { computeCommissionSummaryKpis } from '../src/utils/commissions.ts';
 import { getDepartmentManagerRules, saveDepartmentManagerRules } from '../src/utils/dept-manager-rules.ts';
 import {
+  getDynamicActiveSectors,
   handleCommitImport,
   handleGetDashboard,
   handleGetSectors,
   handlePutRepTargetMode,
   HandlerHttpError,
   normalizeHandlerError,
+  sanitizeSectorsInput,
 } from '../core/handlers/index.ts';
-import { computeSalesDeltaPlan } from '../src/utils/supabase-sync.ts';
+import {
+  __setSupabaseClientForTest,
+  buildDisjointKeysetRanges,
+  computeSalesDeltaPlan,
+  executeWithTimeoutRetry,
+  fetchAllPaged,
+  fetchBatchScopedOrFallback,
+  fetchSalesRecordsFast,
+  mergeUniqueRowsById,
+  syncSupabaseToLocalDb,
+} from '../src/utils/supabase-sync.ts';
 
 const SUPABASE_SCHEMA_SQL = fs.readFileSync(
   path.join(process.cwd(), 'supabase', 'schema.sql'),
@@ -8290,7 +8302,8 @@ function runTests() {
   assert.equal(serverSrc.includes('Admin@2026'), false, 'Hardcoded default password must not exist');
   assert.ok(serverSrc.includes('timingSafeEnvPasscodeEqual'));
   assert.ok(serverSrc.includes('function sendRouteError'));
-  assert.ok(serverSrc.includes('res.status(500).json({ error: fallbackMsg });'));
+  assert.ok(serverSrc.includes('const normalized = normalizeHandlerError(err, fallbackMsg, options);'));
+  assert.ok(serverSrc.includes('res.status(normalized.status).json({ error: normalized.message });'));
 
   // ------------------------------------------------------------------
   // 64. Step 3 Supabase Auth, user_profiles Trigger, Sector RLS & LoginView
@@ -8442,10 +8455,480 @@ function runTests() {
   assert.ok(handleGetDashboard({ db: hDb, user: adminUser }, { source: 'VF05N' }).kpis !== undefined);
   hDb.close();
 
-  console.log('All Sales BI Engine tests PASSED (66/66 assertion groups verified).');
+  console.log('Sync BI Engine tests PASSED (66/66 assertion groups verified).');
+}
+
+async function runAsyncReliabilityTests() {
+  // ------------------------------------------------------------------
+  // 67. Error Normalization, Dynamic Sectors, Supabase Sync Abort/Paging,
+  //     XLSX ESM Import & RLS Consistency
+  // ------------------------------------------------------------------
+  const origConsoleError = console.error;
+  const origConsoleWarn = console.warn;
+  console.error = () => undefined;
+  console.warn = () => undefined;
+
+  try {
+    // 67a. normalizeHandlerError HTTP status separation & zero DB/stack leak
+    const fallbackMsg = 'تعذر تنفيذ الطلب حالياً';
+    assert.equal(normalizeHandlerError(new HandlerHttpError(401, 'غير مصرح'), fallbackMsg).status, 401);
+    assert.equal(normalizeHandlerError(new HandlerHttpError(403, 'ممنوع'), fallbackMsg).status, 403);
+    assert.equal(normalizeHandlerError(new HandlerHttpError(404, 'غير موجود'), fallbackMsg).status, 404);
+    assert.equal(normalizeHandlerError(new HandlerHttpError(400, 'مدخل غير صالح'), fallbackMsg).status, 400);
+    assert.equal(normalizeHandlerError(new HandlerHttpError(409, 'تعارض'), fallbackMsg).status, 409);
+
+    assert.equal(
+      normalizeHandlerError(new Error('المستخدم غير موجود'), fallbackMsg, { treatNotFoundAs404: true }).status,
+      404
+    );
+    assert.equal(
+      normalizeHandlerError(new Error('اسم المستخدم مسجل بالفعل'), fallbackMsg).status,
+      409
+    );
+    assert.equal(
+      normalizeHandlerError(new Error('صيغة التاريخ غير صالحة YYYY-MM'), fallbackMsg).status,
+      400
+    );
+
+    const leakedErrors: unknown[] = [
+      new Error('Unexpected internal crash at /srv/app/db.ts:91:14'),
+      new Error('SELECT * FROM public.user_profiles WHERE auth_uid = 123'),
+      new TypeError('Cannot read properties of undefined (reading "id")'),
+      new ReferenceError('foo is not defined'),
+      new RangeError('Maximum call stack size exceeded'),
+      Object.assign(new Error('SQLITE_CONSTRAINT: UNIQUE constraint failed: users.username'), {
+        name: 'SqliteError',
+        code: 'SQLITE_CONSTRAINT',
+      }),
+      new HandlerHttpError(500, 'SQLITE_ERROR: SELECT secret FROM app_users'),
+    ];
+    for (const err of leakedErrors) {
+      const normalized = normalizeHandlerError(err, fallbackMsg);
+      assert.equal(normalized.status, 500, `Expected 500 for internal error: ${String(err)}`);
+      assert.equal(normalized.message, fallbackMsg, 'Client message must not leak stack traces or DB internals');
+      assert.equal(/SQLITE_|SELECT\s|at\s+\S+:\d+:\d+|TypeError|ReferenceError/i.test(normalized.message), false);
+    }
+
+    // 67b. Dynamic sectors: DB errors vs empty table & strict fail-closed validation
+    const secDb = initDatabase(':memory:');
+    assert.deepEqual(getDynamicActiveSectors(secDb), [], 'Empty DB with no sectors should return []');
+
+    // Insert dynamic sectors without an active batch
+    const archivedBatchId = Number(
+      secDb
+        .prepare(
+          `INSERT INTO import_batches (batch_uuid, filename, imported_by_name, status, created_at) VALUES ('b-arch', 'old.xlsx', 'admin', 'archived', ?)`
+        )
+        .run(new Date().toISOString()).lastInsertRowid
+    );
+    secDb.prepare(`INSERT INTO sectors (batch_id, sector_code, sector_name) VALUES (?, 'S1', 'قطاع ديناميكي قديم')`).run(archivedBatchId);
+    assert.deepEqual(getDynamicActiveSectors(secDb), ['قطاع ديناميكي قديم'], 'No active batch reads existing distinct sectors');
+
+    // Add active batch with brand new dynamic sectors (zero hardcoded names)
+    const activeBatchId = Number(
+      secDb
+        .prepare(
+          `INSERT INTO import_batches (batch_uuid, filename, imported_by_name, status, created_at) VALUES ('b-act', 'new.xlsx', 'admin', 'active', ?)`
+        )
+        .run(new Date().toISOString()).lastInsertRowid
+    );
+    secDb.prepare(`INSERT INTO sectors (batch_id, sector_code, sector_name) VALUES (?, 'D1', 'قطاع الصيدليات')`).run(activeBatchId);
+    secDb.prepare(`INSERT INTO sectors (batch_id, sector_code, sector_name) VALUES (?, 'D2', 'قطاع الفنادق')`).run(activeBatchId);
+    secDb.prepare(`INSERT INTO sectors (batch_id, sector_code, sector_name) VALUES (?, 'D3', 'قطاع المطاعم')`).run(activeBatchId);
+    assert.deepEqual(getDynamicActiveSectors(secDb), ['قطاع الصيدليات', 'قطاع الفنادق', 'قطاع المطاعم']);
+
+    // sanitizeSectorsInput fail-closed cases
+    assert.deepEqual(sanitizeSectorsInput(['قطاع وهمي'], []), [], 'Empty availableSectors must fail closed');
+    assert.deepEqual(sanitizeSectorsInput(['ALL'], ['قطاع الصيدليات'], { allowAllMarker: false }), [], 'Non-admin ALL rejected');
+    assert.deepEqual(sanitizeSectorsInput(['الكل'], ['قطاع الصيدليات'], { allowAllMarker: false }), [], 'Non-admin الكل rejected');
+    assert.deepEqual(sanitizeSectorsInput(['ALL'], [], { allowAllMarker: true }), ['ALL'], 'Admin ALL allowed');
+    assert.deepEqual(
+      sanitizeSectorsInput(['قطاع الصيدليات', 'قطاع غير موجود'], ['قطاع الصيدليات', 'قطاع الفنادق'], { allowAllMarker: false }),
+      ['قطاع الصيدليات']
+    );
+
+    const makeTestUser = (role: UserProfile['role'], allowedSectors: string[]): UserProfile => ({
+      id: 99,
+      username: 'tester',
+      fullName: 'Tester',
+      email: 't@example.com',
+      role,
+      allowedSectors,
+      mustChangePassword: false,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    });
+
+    assert.deepEqual(
+      handleGetSectors({ db: secDb, user: makeTestUser('admin', ['ALL']) }).sectors,
+      ['قطاع الصيدليات', 'قطاع الفنادق', 'قطاع المطاعم']
+    );
+    assert.deepEqual(
+      handleGetSectors({ db: secDb, user: makeTestUser('sector_manager', ['قطاع الفنادق']) }).sectors,
+      ['قطاع الفنادق']
+    );
+    assert.deepEqual(
+      handleGetSectors({ db: secDb, user: makeTestUser('sector_manager', ['قطاع الفنادق', 'قطاع المطاعم']) }).sectors,
+      ['قطاع الفنادق', 'قطاع المطاعم']
+    );
+    assert.deepEqual(
+      handleGetSectors({ db: secDb, user: makeTestUser('standard_user', ['قطاع الصيدليات']) }).sectors,
+      ['قطاع الصيدليات']
+    );
+    assert.deepEqual(handleGetSectors({ db: secDb, user: makeTestUser('standard_user', []) }).sectors, []);
+    assert.deepEqual(
+      handleGetSectors({ db: secDb, user: makeTestUser('standard_user', ['قطاع غير موجود']) }).sectors,
+      []
+    );
+    assert.deepEqual(
+      handleGetSectors({ db: secDb, user: makeTestUser('standard_user', ['قطاع الصيدليات']) }, { sourceSectors: [] }).sectors,
+      [],
+      'Empty authoritative sourceSectors must never fall back to userSet'
+    );
+    assert.throws(
+      () =>
+        handleGetSectors(
+          { db: secDb, user: makeTestUser('admin', ['ALL']) },
+          { sourceSectors: null as unknown as string[] }
+        ),
+      (err: unknown) => err instanceof HandlerHttpError && err.status === 500
+    );
+
+    // DB failure in getDynamicActiveSectors / handleGetSectors must throw 500 (never [])
+    secDb.close();
+    assert.throws(
+      () => getDynamicActiveSectors(secDb),
+      (err: unknown) => err instanceof HandlerHttpError && err.status === 500
+    );
+    assert.throws(
+      () => handleGetSectors({ db: secDb, user: makeTestUser('admin', ['ALL']) }),
+      (err: unknown) => err instanceof HandlerHttpError && err.status === 500
+    );
+
+    // 67c. Disjoint keyset ranges & merge deduplication (including id === 0)
+    const rangesZero = buildDisjointKeysetRanges(0, 9, 3);
+    assert.equal(rangesZero.length, 3);
+    assert.equal(rangesZero[0].startExclusive, -1, 'id === 0 must be included by worker 0');
+    assert.equal(rangesZero[rangesZero.length - 1].endInclusive, null, 'Last worker must be open-ended');
+    for (let i = 1; i < rangesZero.length; i++) {
+      assert.equal(
+        rangesZero[i].startExclusive,
+        rangesZero[i - 1].endInclusive,
+        'Adjacent keyset worker ranges must be exact without gaps or overlap'
+      );
+    }
+    const merged = mergeUniqueRowsById([
+      [{ id: 3 }, { id: 1 }, { id: 2 }],
+      [{ id: 2 }, { id: 0 }, { id: 4 }],
+    ]);
+    assert.deepEqual(
+      merged.map((r) => r.id),
+      [0, 1, 2, 3, 4]
+    );
+
+    // Helper: create a chainable mock PostgREST query builder respecting abortSignal
+    const createMockQuery = (
+      executor: (state: {
+        table: string;
+        filters: Record<string, unknown>;
+        gtId: number | null;
+        lteId: number | null;
+        orderAsc: boolean;
+        limitVal: number | null;
+        signal: AbortSignal | null;
+        maybeSingle: boolean;
+      }) => Promise<{ data: unknown; error: unknown }> | { data: unknown; error: unknown }
+    ) => {
+      return {
+        from(table: string) {
+          const state = {
+            table,
+            filters: {} as Record<string, unknown>,
+            gtId: null as number | null,
+            lteId: null as number | null,
+            orderAsc: true,
+            limitVal: null as number | null,
+            signal: null as AbortSignal | null,
+            maybeSingle: false,
+          };
+          const builder: Record<string, unknown> = {
+            select() { return builder; },
+            eq(col: string, val: unknown) { state.filters[col] = val; return builder; },
+            gt(col: string, val: number) { if (col === 'id') state.gtId = val; return builder; },
+            lte(col: string, val: number) { if (col === 'id') state.lteId = val; return builder; },
+            order(_col: string, opts?: { ascending?: boolean }) { state.orderAsc = opts?.ascending !== false; return builder; },
+            limit(n: number) { state.limitVal = n; return builder; },
+            maybeSingle() { state.maybeSingle = true; return builder; },
+            abortSignal(sig: AbortSignal) { state.signal = sig; return builder; },
+            then(onFulfilled: (v: unknown) => unknown, onRejected?: (e: unknown) => unknown) {
+              return Promise.resolve(executor(state)).then(onFulfilled, onRejected);
+            },
+          };
+          return builder;
+        },
+      } as unknown as Parameters<typeof __setSupabaseClientForTest>[0];
+    };
+
+    try {
+      // 67d. executeWithTimeoutRetry: aborts previous attempt before retry & respects allowRetry: false
+      const attemptSignals: AbortSignal[] = [];
+      let concurrentCount = 0;
+      let maxConcurrent = 0;
+      let retryCalls = 0;
+      const retryResult = await executeWithTimeoutRetry(
+        async (sig) => {
+          retryCalls++;
+          attemptSignals.push(sig);
+          concurrentCount++;
+          maxConcurrent = Math.max(maxConcurrent, concurrentCount);
+          try {
+            if (retryCalls === 1) {
+              await new Promise((resolve) => setTimeout(resolve, 120));
+            }
+            return { data: 'ok', error: null };
+          } finally {
+            concurrentCount--;
+          }
+        },
+        { timeoutMs: 25, maxRetries: 1, label: 'test-timeout' }
+      );
+      assert.equal(retryResult, 'ok');
+      assert.equal(retryCalls, 2);
+      assert.equal(attemptSignals[0].aborted, true, 'Timed-out attempt signal must be aborted before retry');
+      assert.equal(maxConcurrent, 1, 'Retry must never overlap the timed-out attempt');
+
+      let nonIdemCalls = 0;
+      await assert.rejects(() =>
+        executeWithTimeoutRetry(
+          async () => {
+            nonIdemCalls++;
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            return { data: null, error: null };
+          },
+          { timeoutMs: 20, maxRetries: 2, allowRetry: false, label: 'non-idempotent-insert' }
+        )
+      );
+      assert.equal(nonIdemCalls, 1, 'Non-idempotent operation with allowRetry=false must never retry');
+
+      // 67e. fetchAllPaged (< pageSize, > pageSize, deduplication)
+      const allRows = [{ id: 1 }, { id: 2 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }];
+      __setSupabaseClientForTest(
+        createMockQuery((st) => {
+          let rows = allRows.slice();
+          if (st.gtId !== null) rows = rows.filter((r) => r.id > st.gtId!);
+          if (st.limitVal !== null) rows = rows.slice(0, st.limitVal);
+          return { data: rows, error: null };
+        })
+      );
+      const pagedSmall = await fetchAllPaged<{ id: number }>('items', undefined, { pageSize: 10 });
+      assert.deepEqual(pagedSmall.map((r) => r.id), [1, 2, 3, 4, 5]);
+      const pagedMulti = await fetchAllPaged<{ id: number }>('items', undefined, { pageSize: 2 });
+      assert.deepEqual(pagedMulti.map((r) => r.id), [1, 2, 3, 4, 5]);
+
+      // 67f. fetchBatchScopedOrFallback defaults to NO cross-batch mixing
+      const mixedRows = [
+        { id: 10, batch_id: 1 },
+        { id: 20, batch_id: 2 },
+      ];
+      __setSupabaseClientForTest(
+        createMockQuery((st) => {
+          let rows = mixedRows.slice();
+          if (typeof st.filters.batch_id === 'number') {
+            rows = rows.filter((r) => r.batch_id === st.filters.batch_id);
+          }
+          if (st.gtId !== null) rows = rows.filter((r) => r.id > st.gtId!);
+          if (st.limitVal !== null) rows = rows.slice(0, st.limitVal);
+          return { data: rows, error: null };
+        })
+      );
+      const strictScoped = await fetchBatchScopedOrFallback('branches', 99);
+      assert.equal(strictScoped.length, 0, 'Default allowUnfilteredFallback=false must not mix other batches');
+      const explicitFallback = await fetchBatchScopedOrFallback('branches', 99, { allowUnfilteredFallback: true });
+      assert.equal(explicitFallback.length, 2, 'Explicit allowUnfilteredFallback=true may fetch master fallback');
+
+      // 67g. fetchSalesRecordsFast: multi-worker parallel fetch + 57014 shrink + sibling abort on error
+      const salesFixture = Array.from({ length: 12 }, (_, idx) => ({ id: idx }));
+      let shrunkSizesSeen: number[] = [];
+      let triggered57014 = false;
+      __setSupabaseClientForTest(
+        createMockQuery((st) => {
+          let rows = salesFixture.slice();
+          if (st.gtId !== null) rows = rows.filter((r) => r.id > st.gtId!);
+          if (st.lteId !== null) rows = rows.filter((r) => r.id <= st.lteId!);
+          rows.sort((a, b) => (st.orderAsc ? a.id - b.id : b.id - a.id));
+          if (st.limitVal !== null) {
+            shrunkSizesSeen.push(st.limitVal);
+            if (!triggered57014 && st.gtId === -1 && st.lteId !== null && st.limitVal === 4) {
+              triggered57014 = true;
+              return { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } };
+            }
+            rows = rows.slice(0, st.limitVal);
+          }
+          return { data: rows, error: null };
+        })
+      );
+      const fastRows = await fetchSalesRecordsFast<{ id: number }>({
+        parallelThreshold: 2,
+        pageSizeSteps: [4, 2, 1],
+        maxRetries: 2,
+      });
+      assert.deepEqual(fastRows.map((r) => r.id), salesFixture.map((r) => r.id));
+      assert.ok(shrunkSizesSeen.includes(2), '57014 timeout must shrink keyset chunk size');
+
+      // Sibling abort on single-worker failure
+      const observedWorkerSignals: AbortSignal[] = [];
+      __setSupabaseClientForTest(
+        createMockQuery((st) => {
+          if (st.limitVal === 1) {
+            return { data: [st.orderAsc ? { id: 1 } : { id: 30 }], error: null };
+          }
+          if (st.signal) observedWorkerSignals.push(st.signal);
+          if (st.gtId !== null && st.gtId > 0) {
+            return { data: null, error: { code: 'PGRST001', message: 'boom worker' } };
+          }
+          return new Promise((resolve) => {
+            st.signal?.addEventListener('abort', () => resolve({ data: null, error: { message: 'aborted' } }), { once: true });
+          });
+        })
+      );
+      await assert.rejects(() => fetchSalesRecordsFast({ parallelThreshold: 2, maxRetries: 0 }));
+      assert.ok(
+        observedWorkerSignals.some((s) => s.aborted),
+        'Sibling worker signal must be aborted when another worker fails'
+      );
+
+      // 67h. syncSupabaseToLocalDb: failed optional fetch must NOT wipe local cached rows,
+      //      and failed sales_records fetch must throw without wiping cached active batch
+      const cacheDb = initDatabase(':memory:');
+      cacheDb
+        .prepare(
+          `INSERT INTO item_category_targets (id, target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at)
+           VALUES (1, 'k1', 'قطاع الصيدليات', 'مندوب', 'أحمد', 'عصائر', '2025-01', 1000, ?)`
+        )
+        .run(new Date().toISOString());
+      cacheDb
+        .prepare(
+          `INSERT INTO import_batches (id, batch_uuid, filename, imported_by_name, status, created_at) VALUES (5, 'uuid-5', 'f.xlsx', 'admin', 'active', ?)`
+        )
+        .run(new Date().toISOString());
+
+      __setSupabaseClientForTest(
+        createMockQuery((st) => {
+          if (st.table === 'import_batches' && st.maybeSingle) {
+            return {
+              data: {
+                id: 9,
+                batch_uuid: 'uuid-9',
+                filename: 'new.xlsx',
+                imported_by_id: 1,
+                imported_by_name: 'admin',
+                status: 'active',
+                vf05n_count: 1,
+                vf05n_sales_total: 100,
+                vf05n_net_sales_total: 90,
+                vf05n_tax_total: 10,
+                zsales_count: 0,
+                zsales_sales_total: 0,
+                zsales_net_sales_total: 0,
+                zsales_tax_total: 0,
+                unlinked_branch_count: 0,
+                unlinked_sector_count: 0,
+                has_category_targets_sheet: false,
+                validation_report: {},
+                created_at: new Date().toISOString(),
+              },
+              error: null,
+            };
+          }
+          if (st.table === 'item_category_targets') {
+            return { data: null, error: { code: '500', message: 'optional table down' } };
+          }
+          if (st.table === 'sales_records') {
+            return { data: null, error: { code: '500', message: 'sales down' } };
+          }
+          return { data: [], error: null };
+        })
+      );
+      await assert.rejects(() =>
+        syncSupabaseToLocalDb(cacheDb, {
+          forceBatch: true,
+          isAdmin: true,
+          authorizedSectors: ['ALL'],
+        })
+      );
+      assert.equal(
+        (cacheDb.prepare(`SELECT COUNT(*) AS c FROM item_category_targets`).get() as { c: number }).c,
+        1,
+        'Failed sync must preserve existing item_category_targets cache'
+      );
+      assert.equal(
+        (cacheDb.prepare(`SELECT batch_uuid FROM import_batches WHERE status = 'active'`).get() as { batch_uuid: string }).batch_uuid,
+        'uuid-5',
+        'Failed sales_records sync must never wipe or overwrite cached active batch'
+      );
+      cacheDb.close();
+    } finally {
+      __setSupabaseClientForTest(null);
+    }
+
+    // 67i. XLSX ESM import check (eliminates IMPORT_IS_UNDEFINED warning)
+    const sheetUtilsSrc = fs.readFileSync(path.join(process.cwd(), 'server', 'excel', 'sheet-utils.ts'), 'utf8');
+    assert.equal(sheetUtilsSrc.includes('XLSXModule'), false, 'sheet-utils.ts must not probe XLSXModule.default');
+    assert.ok(sheetUtilsSrc.includes("import * as XLSX from 'xlsx';"), 'sheet-utils.ts must use clean namespace import');
+    assert.equal(typeof XLSX.utils.book_new, 'function');
+
+    // 67j. RLS consistency across schema.sql, step1_and_step2, step3, and step4
+    const step4Sql = fs.readFileSync(
+      path.join(process.cwd(), 'supabase', 'migrations', 'step4_sync_rls_consistency.sql'),
+      'utf8'
+    );
+    const step12Sql = fs.readFileSync(
+      path.join(process.cwd(), 'supabase', 'migrations', 'step1_and_step2_security.sql'),
+      'utf8'
+    );
+    for (const [label, sql] of [
+      ['schema.sql', SUPABASE_SCHEMA_SQL],
+      ['step4_sync_rls_consistency.sql', step4Sql],
+    ] as const) {
+      assert.equal(
+        sql.includes('USING (auth.uid() IS NOT NULL AND id > 0)'),
+        false,
+        `${label} must not contain broad auth.uid()-only policies`
+      );
+      for (const token of [
+        'public.is_app_admin()',
+        'public.is_active_app_user()',
+        'public.is_target_editor()',
+        'public.has_sector_access(',
+        'public.current_user_allowed_sectors()',
+        'idx_sales_records_batch_id_id',
+        'service_role_only',
+      ]) {
+        assert.ok(sql.includes(token), `${label} must include ${token}`);
+      }
+      for (const hardcoded of ['التوريد المباشر', 'التوريد المركزي', 'التوب ريتيل', 'الجيش']) {
+        assert.equal(sql.includes(hardcoded), false, `${label} must not hardcode sector name: ${hardcoded}`);
+      }
+    }
+    assert.ok(SUPABASE_SCHEMA_SQL.includes('CREATE TABLE IF NOT EXISTS public.user_profiles'));
+    assert.ok(SUPABASE_SCHEMA_SQL.includes('CREATE OR REPLACE FUNCTION public.list_available_sectors()'));
+    assert.ok(
+      step12Sql.includes("IF to_regclass('public.user_profiles') IS NOT NULL THEN"),
+      'step1_and_step2_security.sql must not downgrade step3/step4 policies when re-run'
+    );
+  } finally {
+    console.error = origConsoleError;
+    console.warn = origConsoleWarn;
+  }
+
+  console.log('All Sales BI Engine tests PASSED (67/67 assertion groups verified).');
 }
 
 runTests();
+runAsyncReliabilityTests().catch((err) => {
+  console.error('Async reliability tests FAILED:', err);
+  process.exit(1);
+});
 
 
 

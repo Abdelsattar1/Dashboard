@@ -32,6 +32,7 @@ import {
   handlePutRepTargetMode,
   handleRollbackImport,
   handleValidateImport,
+  normalizeHandlerError,
   parseStrictUserRole,
   sanitizeSectorsInput,
 } from './core/handlers/index.ts';
@@ -52,7 +53,6 @@ import {
 } from './server/competitions-engine.ts';
 import {
   assertProductionSessionSecret,
-  AuthorizationError,
   createAuthMiddleware,
   hashPassword,
   mapDbUserToProfile,
@@ -101,57 +101,14 @@ function timingSafeEnvPasscodeEqual(provided: string, expected: string): boolean
   return crypto.timingSafeEqual(a, b);
 }
 
-const VALIDATION_ERROR_PATTERN =
-  /(غير صالح|غير صالحة|مطلوب|انتهت صلاحية|YYYY-MM|صيغة|ورقة|عمود|فشل قراءة|مفقودة|تعدد الأشهر|لا يمكن|يجب |invalid|required|missing|must be|period_key|expired|format|duplicate|already exists)/i;
-
 function sendRouteError(
   res: express.Response,
   err: unknown,
   fallbackMsg: string,
-  options?: { treatNotFoundAs404?: boolean }
+  options?: { treatNotFoundAs404?: boolean; treatConflictAs409?: boolean }
 ): void {
-  if (err instanceof AuthorizationError) {
-    res.status(403).json({ error: err.message });
-    return;
-  }
-
-  const errObj = err as { statusCode?: unknown; status?: unknown; code?: unknown; name?: unknown; message?: unknown } | null;
-  const explicitStatus =
-    typeof errObj?.statusCode === 'number'
-      ? errObj.statusCode
-      : typeof errObj?.status === 'number'
-        ? errObj.status
-        : null;
-  if (explicitStatus && explicitStatus >= 400 && explicitStatus < 500) {
-    res.status(explicitStatus).json({
-      error: err instanceof Error && err.message ? err.message : fallbackMsg,
-    });
-    return;
-  }
-
-  const errName = typeof errObj?.name === 'string' ? errObj.name : '';
-  const errCode = typeof errObj?.code === 'string' ? errObj.code : '';
-  const isInternalRuntimeError =
-    errName === 'SqliteError' ||
-    errName === 'TypeError' ||
-    errName === 'ReferenceError' ||
-    errName === 'RangeError' ||
-    errCode.startsWith('SQLITE_');
-
-  if (!isInternalRuntimeError && err instanceof Error) {
-    const msg = err.message || '';
-    if (options?.treatNotFoundAs404 && /(غير موجود|not found)/i.test(msg)) {
-      res.status(404).json({ error: msg || fallbackMsg });
-      return;
-    }
-    if (VALIDATION_ERROR_PATTERN.test(msg)) {
-      res.status(400).json({ error: msg || fallbackMsg });
-      return;
-    }
-  }
-
-  console.error('[server-error]', fallbackMsg, err);
-  res.status(500).json({ error: fallbackMsg });
+  const normalized = normalizeHandlerError(err, fallbackMsg, options);
+  res.status(normalized.status).json({ error: normalized.message });
 }
 
 async function startServer() {
@@ -657,8 +614,12 @@ async function startServer() {
 
   // ==================== USER MANAGEMENT ROUTES ====================
   app.get('/api/users', requireAuth, requireAdmin, (_req, res) => {
-    const rows = db.prepare('SELECT * FROM users ORDER BY id ASC').all() as DbUserRow[];
-    res.json({ users: rows.map(mapDbUserToProfile), availableSectors: getDynamicActiveSectors() });
+    try {
+      const rows = db.prepare('SELECT * FROM users ORDER BY id ASC').all() as DbUserRow[];
+      res.json({ users: rows.map(mapDbUserToProfile), availableSectors: getDynamicActiveSectors() });
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر تحميل المستخدمين والقطاعات');
+    }
   });
 
   app.post('/api/users', requireAuth, requireAdmin, (req, res) => {
@@ -701,10 +662,24 @@ async function startServer() {
       return;
     }
 
-    const availableSectors = getDynamicActiveSectors();
-    const sectors = cleanRole === 'admin' ? ['ALL'] : sanitizeSectorsInput(allowedSectors, availableSectors);
+    let availableSectors: string[];
+    try {
+      availableSectors = getDynamicActiveSectors();
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر قراءة قائمة القطاعات من قاعدة البيانات');
+      return;
+    }
+    const sectors =
+      cleanRole === 'admin'
+        ? ['ALL']
+        : sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
     if (cleanRole !== 'admin' && sectors.length === 0) {
-      res.status(400).json({ error: 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم' });
+      res.status(400).json({
+        error:
+          availableSectors.length === 0
+            ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+            : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة',
+      });
       return;
     }
 
@@ -791,28 +766,46 @@ async function startServer() {
       return;
     }
 
-    const availableSectors = getDynamicActiveSectors();
+    let availableSectors: string[];
+    try {
+      availableSectors = getDynamicActiveSectors();
+    } catch (err) {
+      sendRouteError(res, err, 'تعذر قراءة قائمة القطاعات من قاعدة البيانات');
+      return;
+    }
     let nextSectorsJson = existing.allowed_sectors;
     if (nextRole === 'admin') {
       nextSectorsJson = JSON.stringify(['ALL']);
     } else if (allowedSectors !== undefined) {
-      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors);
+      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
       if (cleaned.length === 0) {
-        res.status(400).json({ error: 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم' });
+        res.status(400).json({
+          error:
+            availableSectors.length === 0
+              ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+              : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة',
+        });
         return;
       }
       nextSectorsJson = JSON.stringify(cleaned);
     } else {
-      // Ensure existing sectors are non-empty when demoting from admin without explicit sector list
+      // Ensure existing sectors are non-empty and valid when demoting from admin without explicit sector list
       let existingList: string[] = [];
       try {
         const parsed = JSON.parse(existing.allowed_sectors);
-        if (Array.isArray(parsed)) existingList = sanitizeSectorsInput(parsed, availableSectors);
+        if (Array.isArray(parsed)) {
+          existingList = sanitizeSectorsInput(parsed, availableSectors, { allowAllMarker: false });
+        }
       } catch {
         existingList = [];
       }
       if (existingList.length === 0) {
-        res.status(400).json({ error: 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم' });
+        res.status(400).json({
+          error:
+            availableSectors.length === 0
+              ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+              : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة',
+        });
         return;
       }
       nextSectorsJson = JSON.stringify(existingList);

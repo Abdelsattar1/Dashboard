@@ -58,25 +58,35 @@ export function parseStrictUserRole(raw: unknown): UserRole | null {
   return null;
 }
 
-export function sanitizeSectorsInput(raw: unknown, availableSectors: string[] = []): string[] {
+export function sanitizeSectorsInput(
+  raw: unknown,
+  availableSectors: string[] = [],
+  opts?: { allowAllMarker?: boolean }
+): string[] {
   if (!Array.isArray(raw)) return [];
   const list = raw.map((s) => String(s || '').trim()).filter(Boolean);
+  if (list.length === 0) return [];
   if (hasAllSectorsMarker(list)) {
-    return ['ALL'];
+    return opts?.allowAllMarker ? ['ALL'] : [];
   }
   const canonical = list.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean);
-  if (availableSectors.length === 0) {
-    return Array.from(new Set(canonical));
+  // Fail closed: if no authoritative sectors list is available, never accept arbitrary user-supplied names.
+  if (!Array.isArray(availableSectors) || availableSectors.length === 0) {
+    return [];
   }
   const allowedSet = new Set(
     availableSectors.map((s) => canonicalizeSectorName(s).trim()).filter(Boolean)
   );
+  if (allowedSet.size === 0) {
+    return [];
+  }
   return Array.from(new Set(canonical.filter((s) => allowedSet.has(s))));
 }
 
 /**
  * Reads active sectors dynamically from the `sectors` table of the active batch.
  * Contains zero hardcoded sector names so new or renamed sectors appear automatically.
+ * Throws HandlerHttpError(500) on database failure instead of masking errors as [].
  */
 export function getDynamicActiveSectors(db: Database.Database): string[] {
   try {
@@ -109,44 +119,104 @@ export function getDynamicActiveSectors(db: Database.Database): string[] {
           .filter(Boolean)
       )
     );
-  } catch {
-    return [];
+  } catch (err) {
+    console.error('[sectors-error] Failed to query active sectors from database', err);
+    throw new HandlerHttpError(500, 'تعذر قراءة قائمة القطاعات من قاعدة البيانات');
   }
 }
 
 const VALIDATION_ERROR_PATTERN =
-  /(غير صالح|غير صالحة|مطلوب|انتهت صلاحية|YYYY-MM|صيغة|ورقة|عمود|فشل قراءة|مفقودة|تعدد الأشهر|لا يمكن|يجب |invalid|required|missing|must be|period_key|expired|format|duplicate|already exists)/i;
+  /(غير صالح|غير صالحة|مطلوب|انتهت صلاحية|YYYY-MM|صيغة|ورقة|عمود|فشل قراءة|مفقودة|تعدد الأشهر|لا يمكن|يجب |invalid|required|missing|must be|period_key|expired|format|لم يتم إرفاق|يرجى تحديد|أقل من|على الأقل)/i;
+
+const CONFLICT_ERROR_PATTERN =
+  /(مسجل بالفعل|موجود بالفعل|مكرر|تعارض|already exists|duplicate|conflict)/i;
+
+const NOT_FOUND_ERROR_PATTERN = /(غير موجود|غير موجودة|not found)/i;
+
+const INTERNAL_DB_LEAK_PATTERN =
+  /(SQLITE_|SELECT\s|INSERT\s|UPDATE\s|DELETE\s|FROM\s+public\.|\bat\s+\S+:\d+:\d+|stack\b|constraint failed)/i;
+
+const ALLOWED_CLIENT_STATUSES = new Set([400, 401, 403, 404, 409, 422]);
 
 export function normalizeHandlerError(
   err: unknown,
   fallbackMessage: string,
-  opts?: { treatNotFoundAs404?: boolean }
+  opts?: { treatNotFoundAs404?: boolean; treatConflictAs409?: boolean }
 ): HandlerHttpError {
   if (err instanceof HandlerHttpError) {
+    if (err.status >= 500) {
+      console.error('[handler-error]', fallbackMessage, err);
+      const safeMessage = INTERNAL_DB_LEAK_PATTERN.test(err.message)
+        ? fallbackMessage
+        : err.message || fallbackMessage;
+      return new HandlerHttpError(err.status, safeMessage);
+    }
     return err;
   }
   if (err instanceof AuthorizationError) {
-    return new HandlerHttpError(403, err.message);
+    return new HandlerHttpError(403, err.message || 'غير مصرح بتنفيذ هذه العملية');
   }
-  const errObj = err as { name?: unknown; code?: unknown } | null;
+
+  const errObj = err as {
+    name?: unknown;
+    code?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+  } | null;
+
+  const explicitStatus =
+    typeof errObj?.statusCode === 'number'
+      ? errObj.statusCode
+      : typeof errObj?.status === 'number'
+        ? errObj.status
+        : null;
+
   const errName = typeof errObj?.name === 'string' ? errObj.name : '';
   const errCode = typeof errObj?.code === 'string' ? errObj.code : '';
+  const message = err instanceof Error ? err.message : '';
+
   const isInternalRuntimeError =
     errName === 'SqliteError' ||
     errName === 'TypeError' ||
     errName === 'ReferenceError' ||
     errName === 'RangeError' ||
+    errName === 'SyntaxError' ||
+    errName === 'URIError' ||
+    errName === 'EvalError' ||
     errCode.startsWith('SQLITE_');
 
-  const message = err instanceof Error ? err.message : fallbackMessage;
   if (isInternalRuntimeError) {
+    console.error('[handler-error]', fallbackMessage, err);
     return new HandlerHttpError(500, fallbackMessage);
   }
-  if (opts?.treatNotFoundAs404 && /غير موجود|not found/i.test(message)) {
-    return new HandlerHttpError(404, message);
+
+  if (explicitStatus !== null) {
+    if (ALLOWED_CLIENT_STATUSES.has(explicitStatus)) {
+      const safeMsg =
+        !message || INTERNAL_DB_LEAK_PATTERN.test(message) ? fallbackMessage : message;
+      return new HandlerHttpError(explicitStatus, safeMsg);
+    }
+    if (explicitStatus >= 500 && explicitStatus <= 599) {
+      console.error('[handler-error]', fallbackMessage, err);
+      return new HandlerHttpError(500, fallbackMessage);
+    }
   }
-  if (VALIDATION_ERROR_PATTERN.test(message)) {
-    return new HandlerHttpError(400, message || fallbackMessage);
+
+  if (message && !INTERNAL_DB_LEAK_PATTERN.test(message)) {
+    if (opts?.treatNotFoundAs404 && NOT_FOUND_ERROR_PATTERN.test(message)) {
+      return new HandlerHttpError(404, message);
+    }
+    if (
+      (opts?.treatConflictAs409 !== false && CONFLICT_ERROR_PATTERN.test(message)) &&
+      !/SQLITE_/i.test(errCode)
+    ) {
+      return new HandlerHttpError(409, message);
+    }
+    if (VALIDATION_ERROR_PATTERN.test(message)) {
+      return new HandlerHttpError(400, message);
+    }
   }
-  return new HandlerHttpError(400, message || fallbackMessage);
+
+  console.error('[handler-error]', fallbackMessage, err);
+  return new HandlerHttpError(500, fallbackMessage);
 }

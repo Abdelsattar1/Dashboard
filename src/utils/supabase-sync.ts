@@ -25,7 +25,15 @@ export function isSupabaseConfigured(): boolean {
   return Boolean(url && anonKey && /^https?:\/\//i.test(url));
 }
 
+let testSupabaseOverride: SupabaseClient | null = null;
+
+/** Test-only hook to inject an in-memory mock Supabase client during unit/runtime tests. */
+export function __setSupabaseClientForTest(client: SupabaseClient | null): void {
+  testSupabaseOverride = client;
+}
+
 export function getSupabaseClient(): SupabaseClient {
+  if (testSupabaseOverride) return testSupabaseOverride;
   if (cachedSupabase) return cachedSupabase;
   const { url, anonKey } = getSupabaseConfig();
   if (!url || !anonKey) {
@@ -95,8 +103,23 @@ function isRetryableSupabaseError(err: { code?: string; message?: string } | nul
   );
 }
 
-function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleepMs(ms: number, signal?: AbortSignal, label = 'انتظار إعادة المحاولة'): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(label));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(label));
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
 }
 
 function createAbortError(label: string): Error {
@@ -111,8 +134,48 @@ function isAbortLikeError(err: unknown): boolean {
   return e.name === 'AbortError' || String(e.message || '').includes('تم إلغاء الاتصال');
 }
 
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, signal?: AbortSignal): Promise<T> {
+function createLinkedAbortController(parentSignal?: AbortSignal): {
+  controller: AbortController;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  if (!parentSignal) {
+    return { controller, cleanup: () => {} };
+  }
+  if (parentSignal.aborted) {
+    controller.abort();
+    return { controller, cleanup: () => {} };
+  }
+  const onAbort = () => controller.abort();
+  parentSignal.addEventListener('abort', onAbort, { once: true });
+  return {
+    controller,
+    cleanup: () => parentSignal.removeEventListener('abort', onAbort),
+  };
+}
+
+function attachAbortSignal<T>(query: T, signal?: AbortSignal): T {
+  if (
+    signal &&
+    query &&
+    typeof query === 'object' &&
+    'abortSignal' in query &&
+    typeof (query as { abortSignal?: unknown }).abortSignal === 'function'
+  ) {
+    return (query as unknown as { abortSignal: (sig: AbortSignal) => T }).abortSignal(signal);
+  }
+  return query;
+}
+
+export function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal?: AbortSignal,
+  onTimeoutOrAbort?: () => void
+): Promise<T> {
   if (signal?.aborted) {
+    onTimeoutOrAbort?.();
     return Promise.reject(createAbortError(label));
   }
   return new Promise<T>((resolve, reject) => {
@@ -124,8 +187,12 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, s
       if (signal) signal.removeEventListener('abort', onAbort);
       fn();
     };
-    const onAbort = () => finish(() => reject(createAbortError(label)));
+    const onAbort = () => {
+      onTimeoutOrAbort?.();
+      finish(() => reject(createAbortError(label)));
+    };
     const timer = setTimeout(() => {
+      onTimeoutOrAbort?.();
       const secs = Math.max(1, Math.round(timeoutMs / 1000));
       finish(() =>
         reject(new Error(`انتهت مهلة الاتصال (${secs} ثانية) أثناء: ${label}. تحقق من الاتصال أو سياسات RLS في Supabase.`))
@@ -141,10 +208,11 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string, s
   });
 }
 
-async function executeWithTimeoutRetry<T>(
-  operation: () => Promise<{ data?: T; error: { code?: string; message?: string } | null }>,
+export async function executeWithTimeoutRetry<T>(
+  operation: (attemptSignal: AbortSignal) => Promise<{ data?: T; error: { code?: string; message?: string } | null }>,
   opts: {
     maxRetries?: number;
+    allowRetry?: boolean;
     baseDelayMs?: number;
     timeoutMs?: number;
     label?: string;
@@ -152,7 +220,7 @@ async function executeWithTimeoutRetry<T>(
     onRetry?: (attempt: number, err: { code?: string; message?: string }) => void;
   } = {}
 ): Promise<T> {
-  const maxRetries = opts.maxRetries ?? 2;
+  const maxRetries = opts.allowRetry === false ? 0 : (opts.maxRetries ?? 2);
   const baseDelayMs = opts.baseDelayMs ?? 600;
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const label = opts.label ?? 'استعلام Supabase';
@@ -162,8 +230,15 @@ async function executeWithTimeoutRetry<T>(
     if (signal?.aborted) {
       throw createAbortError(label);
     }
+    const { controller: attemptController, cleanup } = createLinkedAbortController(signal);
     try {
-      const res = await withTimeout(operation(), timeoutMs, label, signal);
+      const res = await withTimeout(
+        operation(attemptController.signal),
+        timeoutMs,
+        label,
+        attemptController.signal,
+        () => attemptController.abort()
+      );
       if (!res.error) {
         return res.data as T;
       }
@@ -173,23 +248,29 @@ async function executeWithTimeoutRetry<T>(
       }
       const nextAttempt = attempt + 1;
       opts.onRetry?.(nextAttempt, res.error);
-      await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
+      await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200), signal, label);
     } catch (err) {
-      if (isAbortLikeError(err) || signal?.aborted) {
+      attemptController.abort();
+      if (isAbortLikeError(err) && signal?.aborted) {
+        throw createAbortError(label);
+      }
+      if (isAbortLikeError(err) && !signal?.aborted && attempt >= maxRetries) {
         throw createAbortError(label);
       }
       const errObj =
         err && typeof err === 'object'
           ? (err as { code?: string; message?: string })
           : { message: String(err) };
-      if (!isRetryableSupabaseError(errObj) || attempt >= maxRetries) {
+      if (!isRetryableSupabaseError(errObj) || attempt >= maxRetries || signal?.aborted) {
         if (err instanceof Error) throw err;
         throw formatSupabaseError(errObj, `تعذر تنفيذ العملية في Supabase (${label})`);
       }
       lastErr = errObj;
       const nextAttempt = attempt + 1;
       opts.onRetry?.(nextAttempt, errObj);
-      await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200));
+      await sleepMs(baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 200), signal, label);
+    } finally {
+      cleanup();
     }
   }
   throw formatSupabaseError(lastErr, `تعذر تنفيذ العملية في Supabase بعد عدة محاولات (${label})`);
@@ -708,15 +789,16 @@ export async function supabaseDeleteUser(_id: number): Promise<void> {
   throw createDisabledUserAccessError();
 }
 
-async function fetchAllPaged<T extends { id: number }>(
+export async function fetchAllPaged<T extends { id: number }>(
   table: string,
   batchId?: number,
-  opts?: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal }
+  opts?: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal; pageSize?: number }
 ): Promise<T[]> {
   const sb = getSupabaseClient();
-  const pageSize = 1000;
-  let lastId = 0;
+  const pageSize = Math.max(1, opts?.pageSize ?? 1000);
+  let lastId: number | null = null;
   const out: T[] = [];
+  const seenIds = new Set<number>();
   const timeoutMs = opts?.timeoutMs ?? 20_000;
   const maxRetries = opts?.maxRetries ?? 1;
   const signal = opts?.signal;
@@ -725,36 +807,53 @@ async function fetchAllPaged<T extends { id: number }>(
     if (signal?.aborted) throw createAbortError(`مزامنة جدول ${table}`);
     setSyncStage(pageNo === 1 ? table : `${table} (صفحة ${pageNo})`);
     const chunk = await executeWithTimeoutRetry(
-      async () => {
+      async (attemptSignal) => {
         let query = sb
           .from(table)
           .select('*')
-          .gt('id', lastId)
           .order('id', { ascending: true })
           .limit(pageSize);
+        if (lastId !== null) {
+          query = query.gt('id', lastId);
+        }
         if (typeof batchId === 'number') {
           query = query.eq('batch_id', batchId);
         }
-        const { data, error } = await query;
+        const { data, error } = await attachAbortSignal(query, attemptSignal);
         return { data: (data || []) as T[], error };
       },
       { timeoutMs, maxRetries, signal, label: `مزامنة جدول ${table} (صفحة ${pageNo})` }
     );
-    out.push(...chunk);
+    for (const row of chunk) {
+      const rowId = Number(row.id);
+      if (!seenIds.has(rowId)) {
+        seenIds.add(rowId);
+        out.push(row);
+      }
+    }
     if (chunk.length < pageSize) break;
-    lastId = Number(chunk[chunk.length - 1].id);
+    const nextLastId = Number(chunk[chunk.length - 1].id);
+    if (!Number.isFinite(nextLastId) || (lastId !== null && nextLastId <= lastId)) {
+      break;
+    }
+    lastId = nextLastId;
     pageNo++;
   }
   return out;
 }
 
-async function fetchBatchScopedOrFallback<T extends { id: number; batch_id: number }>(
+/**
+ * Fetches rows scoped to `batchId`.
+ * Fails closed against accidental batch mixing (`allowUnfilteredFallback` defaults to `false`).
+ * Callers syncing globally-unique master tables under Delta Sync may opt in explicitly with `allowUnfilteredFallback: true`.
+ */
+export async function fetchBatchScopedOrFallback<T extends { id: number; batch_id: number }>(
   table: string,
   batchId: number,
-  opts?: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal; allowUnfilteredFallback?: boolean }
+  opts?: { timeoutMs?: number; maxRetries?: number; signal?: AbortSignal; allowUnfilteredFallback?: boolean; pageSize?: number }
 ): Promise<T[]> {
   const scoped = await fetchAllPaged<T>(table, batchId, opts);
-  if (scoped.length > 0 || opts?.allowUnfilteredFallback === false) {
+  if (scoped.length > 0 || opts?.allowUnfilteredFallback !== true) {
     return scoped;
   }
   return fetchAllPaged<T>(table, undefined, opts);
@@ -808,19 +907,57 @@ function isMissingColumnError(err: { code?: string; message?: string } | null | 
   return code === '42703' || code === 'PGRST204';
 }
 
-async function fetchSalesRecordsFast<T extends { id: number }>(
+export function buildDisjointKeysetRanges(
+  minId: number,
+  maxId: number,
+  workerCount = 3
+): Array<{ startExclusive: number; endInclusive: number | null }> {
+  if (!Number.isFinite(minId) || !Number.isFinite(maxId) || maxId < minId || workerCount <= 1) {
+    return [{ startExclusive: minId - 1, endInclusive: null }];
+  }
+  const span = maxId - minId + 1;
+  const count = Math.min(workerCount, span);
+  const ranges: Array<{ startExclusive: number; endInclusive: number | null }> = [];
+  for (let i = 0; i < count; i++) {
+    const startExclusive =
+      i === 0 ? minId - 1 : minId + Math.floor((i * span) / count) - 1;
+    // Open-ended upper bound on the final worker captures concurrent inserts with id > maxId.
+    const endInclusive =
+      i === count - 1 ? null : minId + Math.floor(((i + 1) * span) / count) - 1;
+    ranges.push({ startExclusive, endInclusive });
+  }
+  return ranges;
+}
+
+export function mergeUniqueRowsById<T extends { id: number }>(parts: T[][]): T[] {
+  const byId = new Map<number, T>();
+  for (const part of parts) {
+    for (const row of part) {
+      byId.set(Number(row.id), row);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+export async function fetchSalesRecordsFast<T extends { id: number }>(
   opts?: {
     timeoutMs?: number;
     maxRetries?: number;
     signal?: AbortSignal;
     expectedCount?: number;
+    pageSizeSteps?: number[];
+    parallelThreshold?: number;
   }
 ): Promise<T[]> {
   const sb = getSupabaseClient();
   const timeoutMs = opts?.timeoutMs ?? 20_000;
   const maxRetries = opts?.maxRetries ?? 2;
   const signal = opts?.signal;
-  const pageSizeSteps = [1000, 500, 250, 125, 50];
+  const pageSizeSteps =
+    opts?.pageSizeSteps && opts.pageSizeSteps.length > 0
+      ? opts.pageSizeSteps
+      : [1000, 500, 250, 125, 50];
+  const parallelThreshold = opts?.parallelThreshold ?? 2000;
   let selectColumns = SALES_RECORDS_SYNC_COLUMNS;
   let loadedCount = 0;
   const expectedTotal =
@@ -838,11 +975,12 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
   };
 
   // Pure keyset worker over a disjoint PK range (startExclusive, endInclusive | null).
-  // Uses zero OFFSET and auto-shrinks chunk size on Postgres 57014 statement timeout.
+  // Uses zero OFFSET, aborts underlying PostgREST requests on timeout/cancel, and auto-shrinks chunk size on 57014.
   const fetchKeysetRange = async (
     rangeIdx: number,
     startExclusive: number,
-    endInclusive: number | null
+    endInclusive: number | null,
+    workerSignal: AbortSignal
   ): Promise<T[]> => {
     let pageSizeIdx = 0;
     let lastId = startExclusive;
@@ -850,12 +988,13 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
     const rangeOut: T[] = [];
 
     while (true) {
-      if (signal?.aborted) throw createAbortError('sales_records');
+      if (workerSignal.aborted) throw createAbortError('sales_records');
       let chunk: T[] = [];
       let attempt = 0;
       while (true) {
-        if (signal?.aborted) throw createAbortError('sales_records');
+        if (workerSignal.aborted) throw createAbortError('sales_records');
         const activeSize = pageSizeSteps[pageSizeIdx];
+        const { controller: attemptController, cleanup } = createLinkedAbortController(workerSignal);
         try {
           let query = sb
             .from('sales_records')
@@ -867,10 +1006,11 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
             query = query.lte('id', endInclusive);
           }
           const res = await withTimeout(
-            Promise.resolve(query),
+            Promise.resolve(attachAbortSignal(query, attemptController.signal)),
             timeoutMs,
             `sales_records (نطاق ${rangeIdx + 1}, صفحة ${pageNo}, حجم ${activeSize})`,
-            signal
+            attemptController.signal,
+            () => attemptController.abort()
           );
 
           if (!res.error) {
@@ -891,19 +1031,20 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
 
           if (isStatementTimeoutError(res.error) && pageSizeIdx < pageSizeSteps.length - 1) {
             pageSizeIdx++;
-            await sleepMs(250);
+            await sleepMs(250, workerSignal, 'sales_records');
             continue;
           }
 
           if (isRetryableSupabaseError(res.error) && attempt < maxRetries) {
             attempt++;
-            await sleepMs(500 * attempt);
+            await sleepMs(500 * attempt, workerSignal, 'sales_records');
             continue;
           }
 
           throw formatSupabaseError(res.error, `تعذر مزامنة جدول sales_records (صفحة ${pageNo})`);
         } catch (err) {
-          if (isAbortLikeError(err) || signal?.aborted) {
+          attemptController.abort();
+          if (isAbortLikeError(err) || workerSignal.aborted) {
             throw createAbortError('sales_records');
           }
           const errObj =
@@ -912,20 +1053,26 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
               : { message: String(err) };
           if (isStatementTimeoutError(errObj) && pageSizeIdx < pageSizeSteps.length - 1) {
             pageSizeIdx++;
-            await sleepMs(250);
+            await sleepMs(250, workerSignal, 'sales_records');
             continue;
           }
           if (isRetryableSupabaseError(errObj) && attempt < maxRetries) {
             attempt++;
-            await sleepMs(500 * attempt);
+            await sleepMs(500 * attempt, workerSignal, 'sales_records');
             continue;
           }
           if (err instanceof Error) throw err;
           throw formatSupabaseError(errObj, `تعذر مزامنة جدول sales_records (صفحة ${pageNo})`);
+        } finally {
+          cleanup();
         }
       }
 
-      lastId = Number(chunk[chunk.length - 1].id);
+      const nextLastId = Number(chunk[chunk.length - 1].id);
+      if (!Number.isFinite(nextLastId) || nextLastId <= lastId) {
+        break;
+      }
+      lastId = nextLastId;
       if (endInclusive !== null && lastId >= endInclusive) {
         break;
       }
@@ -940,50 +1087,74 @@ async function fetchSalesRecordsFast<T extends { id: number }>(
   // Probe PK bounds (2 O(1) index-only lookups) to partition large tables across 3 disjoint keyset workers.
   let minId: number | null = null;
   let maxId: number | null = null;
+  const { controller: probeController, cleanup: cleanupProbe } = createLinkedAbortController(signal);
   try {
     const [minRes, maxRes] = await Promise.all([
       withTimeout(
-        Promise.resolve(sb.from('sales_records').select('id').order('id', { ascending: true }).limit(1)),
+        Promise.resolve(
+          attachAbortSignal(
+            sb.from('sales_records').select('id').order('id', { ascending: true }).limit(1),
+            probeController.signal
+          )
+        ),
         10_000,
         'sales_records (min id)',
-        signal
+        probeController.signal,
+        () => probeController.abort()
       ),
       withTimeout(
-        Promise.resolve(sb.from('sales_records').select('id').order('id', { ascending: false }).limit(1)),
+        Promise.resolve(
+          attachAbortSignal(
+            sb.from('sales_records').select('id').order('id', { ascending: false }).limit(1),
+            probeController.signal
+          )
+        ),
         10_000,
         'sales_records (max id)',
-        signal
+        probeController.signal,
+        () => probeController.abort()
       ),
     ]);
-    if (!minRes.error && !maxRes.error && minRes.data?.[0]?.id && maxRes.data?.[0]?.id) {
-      minId = Number(minRes.data[0].id);
-      maxId = Number(maxRes.data[0].id);
+    const rawMin = minRes.data?.[0]?.id;
+    const rawMax = maxRes.data?.[0]?.id;
+    if (!minRes.error && !maxRes.error && rawMin !== undefined && rawMin !== null && rawMax !== undefined && rawMax !== null) {
+      minId = Number(rawMin);
+      maxId = Number(rawMax);
     }
   } catch (err) {
+    probeController.abort();
     if (isAbortLikeError(err) || signal?.aborted) throw createAbortError('sales_records');
     // Fallback to single sequential keyset worker below
+  } finally {
+    cleanupProbe();
   }
 
-  if (minId !== null && maxId !== null && Number.isFinite(minId) && Number.isFinite(maxId) && maxId - minId >= 2000) {
-    const workerCount = 3;
-    const span = maxId - minId + 1;
-    const ranges: Array<{ startExclusive: number; endInclusive: number | null }> = [];
-    for (let i = 0; i < workerCount; i++) {
-      const startExclusive = i === 0 ? minId - 1 : minId + Math.floor((i * span) / workerCount) - 1;
-      const endInclusive = i === workerCount - 1 ? null : minId + Math.floor(((i + 1) * span) / workerCount) - 1;
-      ranges.push({ startExclusive, endInclusive });
+  const { controller: workersController, cleanup: cleanupWorkers } = createLinkedAbortController(signal);
+  try {
+    if (
+      minId !== null &&
+      maxId !== null &&
+      Number.isFinite(minId) &&
+      Number.isFinite(maxId) &&
+      maxId - minId >= parallelThreshold
+    ) {
+      const ranges = buildDisjointKeysetRanges(minId, maxId, 3);
+      const parts = await Promise.all(
+        ranges.map((r, idx) =>
+          fetchKeysetRange(idx, r.startExclusive, r.endInclusive, workersController.signal).catch((err) => {
+            workersController.abort();
+            throw err;
+          })
+        )
+      );
+      return mergeUniqueRowsById(parts);
     }
-    const parts = await Promise.all(
-      ranges.map((r, idx) => fetchKeysetRange(idx, r.startExclusive, r.endInclusive))
-    );
-    const merged: T[] = [];
-    for (const part of parts) {
-      for (const row of part) merged.push(row);
-    }
-    return merged;
-  }
 
-  return fetchKeysetRange(0, 0, null);
+    const single = await fetchKeysetRange(0, -1, null, workersController.signal);
+    return mergeUniqueRowsById([single]);
+  } finally {
+    cleanupWorkers();
+  }
 }
 
 async function insertInChunks(table: string, rows: Record<string, unknown>[], chunkSize = 200): Promise<void> {
@@ -991,10 +1162,14 @@ async function insertInChunks(table: string, rows: Record<string, unknown>[], ch
   const sb = getSupabaseClient();
   for (let i = 0; i < rows.length; i += chunkSize) {
     const slice = rows.slice(i, i + chunkSize);
-    await executeWithTimeoutRetry(async () => {
-      const { error } = await sb.from(table).insert(slice);
-      return { data: null, error };
-    });
+    // Non-idempotent INSERT: never retry automatically after timeout to prevent duplicate rows.
+    await executeWithTimeoutRetry(
+      async (attemptSignal) => {
+        const { error } = await attachAbortSignal(sb.from(table).insert(slice), attemptSignal);
+        return { data: null, error };
+      },
+      { allowRetry: false, label: `إدراج دفعة في جدول ${table}` }
+    );
   }
 }
 
@@ -1008,8 +1183,11 @@ async function upsertInChunks(
   const sb = getSupabaseClient();
   for (let i = 0; i < rows.length; i += chunkSize) {
     const slice = rows.slice(i, i + chunkSize);
-    await executeWithTimeoutRetry(async () => {
-      const { error } = await sb.from(table).upsert(slice, { onConflict });
+    await executeWithTimeoutRetry(async (attemptSignal) => {
+      const { error } = await attachAbortSignal(
+        sb.from(table).upsert(slice, { onConflict }),
+        attemptSignal
+      );
       return { data: null, error };
     });
   }
@@ -1101,13 +1279,20 @@ export async function syncSupabaseToLocalDb(
 
   const fetchOptionalSingleList = async <T>(
     label: string,
-    queryFn: () => PromiseLike<{ data: T[] | null; error: { code?: string; message?: string } | null }>
+    queryFn: (attemptSignal: AbortSignal) => PromiseLike<{ data: T[] | null; error: { code?: string; message?: string } | null }>
   ): Promise<{ data: T[]; error: { code?: string; message?: string } | null }> => {
+    const { controller: attemptController, cleanup } = createLinkedAbortController(signal);
     try {
-      const res = await withTimeout(Promise.resolve(queryFn()), 12_000, label, signal);
+      const res = await withTimeout(
+        Promise.resolve(queryFn(attemptController.signal)),
+        12_000,
+        label,
+        attemptController.signal,
+        () => attemptController.abort()
+      );
       if (res.error && (isMissingTableError(res.error) || isPermissionDeniedError(res.error))) {
         console.warn(`[Supabase sync] Skipping restricted/unavailable "${label}":`, res.error.message || res.error.code);
-        return { data: [], error: null };
+        return { data: [], error: { code: res.error.code || 'UNAVAILABLE', message: res.error.message || 'unavailable' } };
       }
       if (res.error) {
         console.warn(`[Supabase sync] Non-fatal error on "${label}":`, res.error.message || res.error.code);
@@ -1115,11 +1300,14 @@ export async function syncSupabaseToLocalDb(
       }
       return { data: res.data || [], error: null };
     } catch (err) {
+      attemptController.abort();
       if (isAbortLikeError(err) || signal?.aborted) {
         throw err;
       }
       console.warn(`[Supabase sync] Timeout/network error on "${label}":`, err instanceof Error ? err.message : String(err));
       return { data: [], error: { message: err instanceof Error ? err.message : String(err) } };
+    } finally {
+      cleanup();
     }
   };
 
@@ -1147,8 +1335,8 @@ export async function syncSupabaseToLocalDb(
       target_value: number;
       updated_at: string;
     }>('rep_manual_targets'),
-    fetchOptionalSingleList('app_settings', () => sb.from('app_settings').select('*')),
-    fetchOptionalSingleList('competitions', () => sb.from('competitions').select('*').order('id', { ascending: true })),
+    fetchOptionalSingleList('app_settings', (sig) => attachAbortSignal(sb.from('app_settings').select('*'), sig)),
+    fetchOptionalSingleList('competitions', (sig) => attachAbortSignal(sb.from('competitions').select('*').order('id', { ascending: true }), sig)),
     fetchOptionalPaged<{
       id: number;
       competition_id: number;
@@ -1166,25 +1354,28 @@ export async function syncSupabaseToLocalDb(
       industrial_target_qty: number;
       commercial_target_qty: number;
     }>('competition_targets'),
-    fetchOptionalSingleList('runtime_error_logs', () =>
-      sb.from('runtime_error_logs').select('*').eq('resolved', false).order('id', { ascending: false }).limit(100)
+    fetchOptionalSingleList('runtime_error_logs', (sig) =>
+      attachAbortSignal(sb.from('runtime_error_logs').select('*').eq('resolved', false).order('id', { ascending: false }).limit(100), sig)
     ),
-    fetchOptionalSingleList('audit_fix_backups', () =>
-      sb.from('audit_fix_backups').select('*').order('id', { ascending: false }).limit(30)
+    fetchOptionalSingleList('audit_fix_backups', (sig) =>
+      attachAbortSignal(sb.from('audit_fix_backups').select('*').order('id', { ascending: false }).limit(30), sig)
     ),
   ]);
 
   let activeBatchData: Record<string, unknown> | null = null;
   try {
     activeBatchData = await executeWithTimeoutRetry(
-      async () => {
-        const res = await sb
-          .from('import_batches')
-          .select('*')
-          .eq('status', 'active')
-          .order('id', { ascending: false })
-          .limit(1)
-          .maybeSingle();
+      async (attemptSignal) => {
+        const res = await attachAbortSignal(
+          sb
+            .from('import_batches')
+            .select('*')
+            .eq('status', 'active')
+            .order('id', { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+          attemptSignal
+        );
         return { data: res.data, error: res.error };
       },
       { timeoutMs: 12_000, maxRetries: 1, signal, label: 'قراءة الدفعة النشطة (import_batches)' }
@@ -1325,15 +1516,15 @@ export async function syncSupabaseToLocalDb(
     await wave1Promise;
     setSyncStage('tables', 'جارٍ تحميل الجداول الأساسية...');
     const [rawSectors, rawSecPeriodTargets, rawChains, rawBranches] = await Promise.all([
-      fetchBatchScopedOrFallback<(typeof batchSectors)[number]>('sectors', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchSectors)[number]>('sectors', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal, allowUnfilteredFallback: true }),
       fetchOptionalPaged<(typeof batchSectorPeriodTargets)[number]>('sector_period_targets', { timeoutMs: 15_000, maxRetries: 1, batchId: remoteBatch.id, signal }),
-      fetchBatchScopedOrFallback<(typeof batchChains)[number]>('departments_chains', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
-      fetchBatchScopedOrFallback<(typeof batchBranches)[number]>('branches', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchChains)[number]>('departments_chains', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal, allowUnfilteredFallback: true }),
+      fetchBatchScopedOrFallback<(typeof batchBranches)[number]>('branches', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal, allowUnfilteredFallback: true }),
     ]);
     const [rawReps, rawItems, rawCatTargets, rawEntityPeriods] = await Promise.all([
-      fetchBatchScopedOrFallback<(typeof batchReps)[number]>('sales_reps', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
-      fetchBatchScopedOrFallback<(typeof batchItems)[number]>('items', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
-      fetchBatchScopedOrFallback<(typeof batchCatTargets)[number]>('category_targets', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal }),
+      fetchBatchScopedOrFallback<(typeof batchReps)[number]>('sales_reps', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal, allowUnfilteredFallback: true }),
+      fetchBatchScopedOrFallback<(typeof batchItems)[number]>('items', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal, allowUnfilteredFallback: true }),
+      fetchBatchScopedOrFallback<(typeof batchCatTargets)[number]>('category_targets', remoteBatch.id, { timeoutMs: 15_000, maxRetries: 1, signal, allowUnfilteredFallback: true }),
       fetchOptionalPaged<(typeof batchEntityPeriods)[number]>('entity_period_sectors', { timeoutMs: 15_000, maxRetries: 1, batchId: remoteBatch.id, signal }),
     ]);
     const expectedSalesCount = Number(remoteBatch.vf05n_count || 0) + Number(remoteBatch.zsales_count || 0);
@@ -1455,27 +1646,29 @@ export async function syncSupabaseToLocalDb(
   try {
     const tx = db.transaction(() => {
       // 1. Security: never pull remote users or password hashes into local SQLite.
-      // 2. Sync item_category_targets (scoped to user's authorized sectors)
-      db.prepare(`DELETE FROM item_category_targets`).run();
-      const insCatT = db.prepare(
-        `INSERT INTO item_category_targets (id, target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const ct of scopedCatTargets) {
-        insCatT.run(
-          ct.id,
-          ct.target_key,
-          ct.sector_name,
-          ct.job_title,
-          ct.employee_name,
-          ct.category_name,
-          String(ct.period_key || '').trim(),
-          ct.target_value,
-          ct.updated_at
+      // 2. Sync item_category_targets only when fetch succeeded (never wipe local cache on partial/failed sync)
+      if (catTargetsRes.ok) {
+        db.prepare(`DELETE FROM item_category_targets`).run();
+        const insCatT = db.prepare(
+          `INSERT INTO item_category_targets (id, target_key, sector_name, job_title, employee_name, category_name, period_key, target_value, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
+        for (const ct of scopedCatTargets) {
+          insCatT.run(
+            ct.id,
+            ct.target_key,
+            ct.sector_name,
+            ct.job_title,
+            ct.employee_name,
+            ct.category_name,
+            String(ct.period_key || '').trim(),
+            ct.target_value,
+            ct.updated_at
+          );
+        }
       }
 
-      // 2b. Sync rep_manual_targets & app_settings (if tables exist in Supabase)
+      // 2b. Sync rep_manual_targets & app_settings (if fetches succeeded)
       if (scopedRepManualTargets.ok) {
         db.prepare(`DELETE FROM rep_manual_targets`).run();
         const insRepManual = db.prepare(
@@ -1510,122 +1703,128 @@ export async function syncSupabaseToLocalDb(
         }
       }
 
-      // 3. Sync competitions + items + targets
-      db.prepare(`DELETE FROM competition_targets`).run();
-      db.prepare(`DELETE FROM competition_items`).run();
-      db.prepare(`DELETE FROM competitions`).run();
-      const insComp = db.prepare(
-        `INSERT INTO competitions (id, name, is_active, group1_label, group2_label, sector_group_labels, created_by_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const c of (compsRes.data || []) as Array<{
-        id: number;
-        name: string;
-        is_active: boolean;
-        group1_label?: string | null;
-        group2_label?: string | null;
-        sector_group_labels?: Record<string, unknown> | string | null;
-        created_by_id: number | null;
-        created_at: string;
-        updated_at: string;
-      }>) {
-        const g1 = String(c.group1_label || '').trim();
-        const g2 = String(c.group2_label || '').trim();
-        let sglJson = '{}';
-        if (typeof c.sector_group_labels === 'string') {
-          sglJson = c.sector_group_labels.trim() || '{}';
-        } else if (c.sector_group_labels && typeof c.sector_group_labels === 'object') {
-          sglJson = JSON.stringify(c.sector_group_labels);
+      // 3. Sync competitions + items + targets atomically only when all three fetches succeeded
+      if (!compsRes.error && compItemsRes.ok && compTargetsRes.ok) {
+        db.prepare(`DELETE FROM competition_targets`).run();
+        db.prepare(`DELETE FROM competition_items`).run();
+        db.prepare(`DELETE FROM competitions`).run();
+        const insComp = db.prepare(
+          `INSERT INTO competitions (id, name, is_active, group1_label, group2_label, sector_group_labels, created_by_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const c of (compsRes.data || []) as Array<{
+          id: number;
+          name: string;
+          is_active: boolean;
+          group1_label?: string | null;
+          group2_label?: string | null;
+          sector_group_labels?: Record<string, unknown> | string | null;
+          created_by_id: number | null;
+          created_at: string;
+          updated_at: string;
+        }>) {
+          const g1 = String(c.group1_label || '').trim();
+          const g2 = String(c.group2_label || '').trim();
+          let sglJson = '{}';
+          if (typeof c.sector_group_labels === 'string') {
+            sglJson = c.sector_group_labels.trim() || '{}';
+          } else if (c.sector_group_labels && typeof c.sector_group_labels === 'object') {
+            sglJson = JSON.stringify(c.sector_group_labels);
+          }
+          insComp.run(c.id, c.name, c.is_active ? 1 : 0, g1, g2, sglJson, c.created_by_id ?? null, c.created_at, c.updated_at);
         }
-        insComp.run(c.id, c.name, c.is_active ? 1 : 0, g1, g2, sglJson, c.created_by_id ?? null, c.created_at, c.updated_at);
-      }
-      const insCompItem = db.prepare(
-        `INSERT INTO competition_items (id, competition_id, sector, item_code, item_name, equivalent_factor, item_group)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const ci of compItemsRes.rows) {
-        const g = ci.item_group === 1 || ci.item_group === 2 ? ci.item_group : 0;
-        insCompItem.run(ci.id, ci.competition_id, String(ci.sector || '').trim(), ci.item_code, ci.item_name, ci.equivalent_factor, g);
-      }
-      const insCompTarget = db.prepare(
-        `INSERT INTO competition_targets (id, competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      );
-      for (const ct of compTargetsRes.rows) {
-        insCompTarget.run(ct.id, ct.competition_id, ct.participant_key, ct.target_qty, ct.industrial_target_qty, ct.commercial_target_qty);
+        const insCompItem = db.prepare(
+          `INSERT INTO competition_items (id, competition_id, sector, item_code, item_name, equivalent_factor, item_group)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        );
+        for (const ci of compItemsRes.rows) {
+          const g = ci.item_group === 1 || ci.item_group === 2 ? ci.item_group : 0;
+          insCompItem.run(ci.id, ci.competition_id, String(ci.sector || '').trim(), ci.item_code, ci.item_name, ci.equivalent_factor, g);
+        }
+        const insCompTarget = db.prepare(
+          `INSERT INTO competition_targets (id, competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        );
+        for (const ct of compTargetsRes.rows) {
+          insCompTarget.run(ct.id, ct.competition_id, ct.participant_key, ct.target_qty, ct.industrial_target_qty, ct.commercial_target_qty);
+        }
       }
 
-      // 4. Sync runtime errors & backups
-      db.prepare(`DELETE FROM runtime_error_logs`).run();
-      const insErr = db.prepare(
-        `INSERT INTO runtime_error_logs (id, kind, tab_name, message, stack, source_url, line_no, col_no, user_id, username, resolved, ai_analysis, occurred_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const e of (errorsRes.data || []) as Array<{
-        id: number;
-        kind: string;
-        tab_name: string;
-        message: string;
-        stack: string;
-        source_url: string;
-        line_no: number;
-        col_no: number;
-        user_id: number | null;
-        username: string;
-        resolved: boolean;
-        ai_analysis: string;
-        occurred_at: string;
-      }>) {
-        const lowerErr = `${e.message || ''}\n${e.stack || ''}\n${e.source_url || ''}`.toLowerCase();
-        const isBenignWs =
-          lowerErr.includes('websocket closed without opened') ||
-          (lowerErr.includes('@vite/client') && lowerErr.includes('websocket'));
-        insErr.run(
-          e.id,
-          e.kind,
-          e.tab_name,
-          e.message,
-          e.stack,
-          e.source_url,
-          e.line_no,
-          e.col_no,
-          e.user_id ?? null,
-          e.username,
-          e.resolved || isBenignWs ? 1 : 0,
-          e.ai_analysis,
-          e.occurred_at
+      // 4. Sync runtime errors & backups only when their respective fetch succeeded
+      if (!errorsRes.error) {
+        db.prepare(`DELETE FROM runtime_error_logs`).run();
+        const insErr = db.prepare(
+          `INSERT INTO runtime_error_logs (id, kind, tab_name, message, stack, source_url, line_no, col_no, user_id, username, resolved, ai_analysis, occurred_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
+        for (const e of (errorsRes.data || []) as Array<{
+          id: number;
+          kind: string;
+          tab_name: string;
+          message: string;
+          stack: string;
+          source_url: string;
+          line_no: number;
+          col_no: number;
+          user_id: number | null;
+          username: string;
+          resolved: boolean;
+          ai_analysis: string;
+          occurred_at: string;
+        }>) {
+          const lowerErr = `${e.message || ''}\n${e.stack || ''}\n${e.source_url || ''}`.toLowerCase();
+          const isBenignWs =
+            lowerErr.includes('websocket closed without opened') ||
+            (lowerErr.includes('@vite/client') && lowerErr.includes('websocket'));
+          insErr.run(
+            e.id,
+            e.kind,
+            e.tab_name,
+            e.message,
+            e.stack,
+            e.source_url,
+            e.line_no,
+            e.col_no,
+            e.user_id ?? null,
+            e.username,
+            e.resolved || isBenignWs ? 1 : 0,
+            e.ai_analysis,
+            e.occurred_at
+          );
+        }
       }
 
-      db.prepare(`DELETE FROM audit_fix_backups`).run();
-      const insBackup = db.prepare(
-        `INSERT INTO audit_fix_backups (id, finding_code, action_type, action_label, summary, snapshot_json, created_by_id, created_by_name, created_at, restored_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      );
-      for (const b of (backupsRes.data || []) as Array<{
-        id: number;
-        finding_code: string;
-        action_type: string;
-        action_label: string;
-        summary: string;
-        snapshot_json: unknown;
-        created_by_id: number | null;
-        created_by_name: string;
-        created_at: string;
-        restored_at: string | null;
-      }>) {
-        insBackup.run(
-          b.id,
-          b.finding_code,
-          b.action_type,
-          b.action_label,
-          b.summary,
-          typeof b.snapshot_json === 'string' ? b.snapshot_json : JSON.stringify(b.snapshot_json || {}),
-          b.created_by_id ?? null,
-          b.created_by_name,
-          b.created_at,
-          b.restored_at ?? null
+      if (!backupsRes.error) {
+        db.prepare(`DELETE FROM audit_fix_backups`).run();
+        const insBackup = db.prepare(
+          `INSERT INTO audit_fix_backups (id, finding_code, action_type, action_label, summary, snapshot_json, created_by_id, created_by_name, created_at, restored_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         );
+        for (const b of (backupsRes.data || []) as Array<{
+          id: number;
+          finding_code: string;
+          action_type: string;
+          action_label: string;
+          summary: string;
+          snapshot_json: unknown;
+          created_by_id: number | null;
+          created_by_name: string;
+          created_at: string;
+          restored_at: string | null;
+        }>) {
+          insBackup.run(
+            b.id,
+            b.finding_code,
+            b.action_type,
+            b.action_label,
+            b.summary,
+            typeof b.snapshot_json === 'string' ? b.snapshot_json : JSON.stringify(b.snapshot_json || {}),
+            b.created_by_id ?? null,
+            b.created_by_name,
+            b.created_at,
+            b.restored_at ?? null
+          );
+        }
       }
 
       // 5. Hydrate active import batch if needed
@@ -1967,8 +2166,11 @@ export async function supabasePushCommittedBatch(
     .all(localBatchId) as Array<Record<string, unknown>>;
 
   // Archive existing active batches in Supabase
-  await executeWithTimeoutRetry(async () => {
-    const { error } = await sb.from('import_batches').update({ status: 'archived' }).eq('status', 'active');
+  await executeWithTimeoutRetry(async (attemptSignal) => {
+    const { error } = await attachAbortSignal(
+      sb.from('import_batches').update({ status: 'archived' }).eq('status', 'active'),
+      attemptSignal
+    );
     return { data: null, error };
   });
 
@@ -1979,33 +2181,39 @@ export async function supabasePushCommittedBatch(
     parsedValidation = {};
   }
 
-  const insertedBatch = await executeWithTimeoutRetry<Record<string, unknown>>(async () => {
-    const { data, error } = await sb
-      .from('import_batches')
-      .insert({
-        batch_uuid: batchRow.batch_uuid,
-        filename: batchRow.filename,
-        imported_by_id: batchRow.imported_by_id,
-        imported_by_name: batchRow.imported_by_name,
-        status: 'active',
-        vf05n_count: batchRow.vf05n_count,
-        vf05n_sales_total: batchRow.vf05n_sales_total,
-        vf05n_net_sales_total: batchRow.vf05n_net_sales_total ?? 0,
-        vf05n_tax_total: batchRow.vf05n_tax_total,
-        zsales_count: batchRow.zsales_count,
-        zsales_sales_total: batchRow.zsales_sales_total,
-        zsales_net_sales_total: batchRow.zsales_net_sales_total ?? 0,
-        zsales_tax_total: batchRow.zsales_tax_total,
-        unlinked_branch_count: batchRow.unlinked_branch_count,
-        unlinked_sector_count: batchRow.unlinked_sector_count,
-        has_category_targets_sheet: batchRow.has_category_targets_sheet === 1,
-        validation_report: parsedValidation,
-        created_at: batchRow.created_at,
-      })
-      .select('*')
-      .single();
-    return { data: data as Record<string, unknown>, error };
-  });
+  const insertedBatch = await executeWithTimeoutRetry<Record<string, unknown>>(
+    async (attemptSignal) => {
+      const { data, error } = await attachAbortSignal(
+        sb
+          .from('import_batches')
+          .insert({
+            batch_uuid: batchRow.batch_uuid,
+            filename: batchRow.filename,
+            imported_by_id: batchRow.imported_by_id,
+            imported_by_name: batchRow.imported_by_name,
+            status: 'active',
+            vf05n_count: batchRow.vf05n_count,
+            vf05n_sales_total: batchRow.vf05n_sales_total,
+            vf05n_net_sales_total: batchRow.vf05n_net_sales_total ?? 0,
+            vf05n_tax_total: batchRow.vf05n_tax_total,
+            zsales_count: batchRow.zsales_count,
+            zsales_sales_total: batchRow.zsales_sales_total,
+            zsales_net_sales_total: batchRow.zsales_net_sales_total ?? 0,
+            zsales_tax_total: batchRow.zsales_tax_total,
+            unlinked_branch_count: batchRow.unlinked_branch_count,
+            unlinked_sector_count: batchRow.unlinked_sector_count,
+            has_category_targets_sheet: batchRow.has_category_targets_sheet === 1,
+            validation_report: parsedValidation,
+            created_at: batchRow.created_at,
+          })
+          .select('*')
+          .single(),
+        attemptSignal
+      );
+      return { data: data as Record<string, unknown>, error };
+    },
+    { allowRetry: false, label: 'إنشاء سجل الدفعة (import_batches)' }
+  );
 
   const remoteBatchId = Number((insertedBatch as { id: number }).id);
 

@@ -1,6 +1,8 @@
 -- =========================================================================
 -- Idempotent Migration: Step 1 Completion + Step 2 Security Hardening
 -- Safe to re-run multiple times in Supabase Dashboard -> SQL Editor
+-- Execution order: schema.sql -> step1_and_step2_security.sql -> step3_supabase_auth_rls.sql -> step4_sync_rls_consistency.sql
+-- If step3 (public.user_profiles) is already applied, business-table RLS policies are preserved and NOT downgraded.
 -- =========================================================================
 
 -- -------------------------------------------------------------------------
@@ -185,12 +187,17 @@ BEGIN
   END LOOP;
 END $$;
 
--- Business tables: authenticated JWT (auth.uid() IS NOT NULL) and service_role ONLY.
--- Zero access for unauthenticated anon role.
+-- Business tables: only install legacy intermediate auth.uid() policies if step3 (user_profiles)
+-- has NOT been applied yet. Never downgrade role/sector-scoped policies on re-run.
 DO $$
 DECLARE
   biz_tbl TEXT;
 BEGIN
+  IF to_regclass('public.user_profiles') IS NOT NULL THEN
+    RAISE NOTICE 'SKIPPED legacy business-table RLS policies: public.user_profiles already exists (step3/step4 active).';
+    RETURN;
+  END IF;
+
   FOREACH biz_tbl IN ARRAY ARRAY[
     'import_batches', 'sectors', 'sector_period_targets', 'departments_chains', 'branches',
     'sales_reps', 'items', 'category_targets', 'entity_period_sectors', 'sales_records',
@@ -227,139 +234,146 @@ BEGIN
   END IF;
 END $$;
 
--- Recreate write/delete policies for authenticated (auth.uid() IS NOT NULL) only
-CREATE POLICY "rls_insert" ON public.import_batches FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
-CREATE POLICY "rls_update" ON public.import_batches FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
-CREATE POLICY "rls_delete" ON public.import_batches FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+-- Recreate write/delete policies for authenticated only when step3 (user_profiles) is NOT applied yet
+DO $$
+BEGIN
+  IF to_regclass('public.user_profiles') IS NOT NULL THEN
+    RETURN;
+  END IF;
 
-CREATE POLICY "rls_insert" ON public.sectors FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
-CREATE POLICY "rls_update" ON public.sectors FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
-CREATE POLICY "rls_delete" ON public.sectors FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.import_batches FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
+  CREATE POLICY "rls_update" ON public.import_batches FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(batch_uuid)) > 0 AND status IN ('active', 'archived'));
+  CREATE POLICY "rls_delete" ON public.import_batches FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.sector_period_targets FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
-CREATE POLICY "rls_update" ON public.sector_period_targets FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
-CREATE POLICY "rls_delete" ON public.sector_period_targets FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.sectors FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  CREATE POLICY "rls_update" ON public.sectors FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  CREATE POLICY "rls_delete" ON public.sectors FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.departments_chains FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(chain_code)) > 0);
-CREATE POLICY "rls_update" ON public.departments_chains FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(chain_code)) > 0);
-CREATE POLICY "rls_delete" ON public.departments_chains FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.sector_period_targets FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  CREATE POLICY "rls_update" ON public.sector_period_targets FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(sector_name)) > 0);
+  CREATE POLICY "rls_delete" ON public.sector_period_targets FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.branches FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(branch_code)) > 0);
-CREATE POLICY "rls_update" ON public.branches FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(branch_code)) > 0);
-CREATE POLICY "rls_delete" ON public.branches FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.departments_chains FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(chain_code)) > 0);
+  CREATE POLICY "rls_update" ON public.departments_chains FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(chain_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.departments_chains FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.sales_reps FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(rep_code)) > 0);
-CREATE POLICY "rls_update" ON public.sales_reps FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(rep_code)) > 0);
-CREATE POLICY "rls_delete" ON public.sales_reps FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.branches FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(branch_code)) > 0);
+  CREATE POLICY "rls_update" ON public.branches FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(branch_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.branches FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.items FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(item_code)) > 0);
-CREATE POLICY "rls_update" ON public.items FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(item_code)) > 0);
-CREATE POLICY "rls_delete" ON public.items FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.sales_reps FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(rep_code)) > 0);
+  CREATE POLICY "rls_update" ON public.sales_reps FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(rep_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.sales_reps FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.category_targets FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(category_name)) > 0);
-CREATE POLICY "rls_update" ON public.category_targets FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(category_name)) > 0);
-CREATE POLICY "rls_delete" ON public.category_targets FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.items FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(item_code)) > 0);
+  CREATE POLICY "rls_update" ON public.items FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(item_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.items FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.entity_period_sectors FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
-CREATE POLICY "rls_update" ON public.entity_period_sectors FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
-CREATE POLICY "rls_delete" ON public.entity_period_sectors FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.category_targets FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(category_name)) > 0);
+  CREATE POLICY "rls_update" ON public.category_targets FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND length(trim(category_name)) > 0);
+  CREATE POLICY "rls_delete" ON public.category_targets FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.sales_records FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
-CREATE POLICY "rls_update" ON public.sales_records FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
-CREATE POLICY "rls_delete" ON public.sales_records FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.entity_period_sectors FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
+  CREATE POLICY "rls_update" ON public.entity_period_sectors FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND entity_type IN ('chain', 'branch', 'rep') AND length(trim(entity_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.entity_period_sectors FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.item_category_targets FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(target_key)) > 0 AND target_value >= 0);
-CREATE POLICY "rls_update" ON public.item_category_targets FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(target_key)) > 0 AND target_value >= 0);
-CREATE POLICY "rls_delete" ON public.item_category_targets FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.sales_records FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
+  CREATE POLICY "rls_update" ON public.sales_records FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND batch_id > 0 AND source_type IN ('VF05N', 'ZSALES'));
+  CREATE POLICY "rls_delete" ON public.sales_records FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.rep_manual_targets FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(rep_code)) > 0 AND target_value >= 0);
-CREATE POLICY "rls_update" ON public.rep_manual_targets FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(rep_code)) > 0 AND target_value >= 0);
-CREATE POLICY "rls_delete" ON public.rep_manual_targets FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.item_category_targets FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(target_key)) > 0 AND target_value >= 0);
+  CREATE POLICY "rls_update" ON public.item_category_targets FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(target_key)) > 0 AND target_value >= 0);
+  CREATE POLICY "rls_delete" ON public.item_category_targets FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.app_settings FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(setting_key)) > 0);
-CREATE POLICY "rls_update" ON public.app_settings FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(setting_key)) > 0);
-CREATE POLICY "rls_delete" ON public.app_settings FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.rep_manual_targets FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(rep_code)) > 0 AND target_value >= 0);
+  CREATE POLICY "rls_update" ON public.rep_manual_targets FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(rep_code)) > 0 AND target_value >= 0);
+  CREATE POLICY "rls_delete" ON public.rep_manual_targets FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.competitions FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(name)) > 0);
-CREATE POLICY "rls_update" ON public.competitions FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(name)) > 0);
-CREATE POLICY "rls_delete" ON public.competitions FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.app_settings FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(setting_key)) > 0);
+  CREATE POLICY "rls_update" ON public.app_settings FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(setting_key)) > 0);
+  CREATE POLICY "rls_delete" ON public.app_settings FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.competition_items FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(item_code)) > 0);
-CREATE POLICY "rls_update" ON public.competition_items FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(item_code)) > 0);
-CREATE POLICY "rls_delete" ON public.competition_items FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.competitions FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(name)) > 0);
+  CREATE POLICY "rls_update" ON public.competitions FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(name)) > 0);
+  CREATE POLICY "rls_delete" ON public.competitions FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.competition_targets FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(participant_key)) > 0);
-CREATE POLICY "rls_update" ON public.competition_targets FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(participant_key)) > 0);
-CREATE POLICY "rls_delete" ON public.competition_targets FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.competition_items FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(item_code)) > 0);
+  CREATE POLICY "rls_update" ON public.competition_items FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(item_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.competition_items FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.runtime_error_logs FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(message)) > 0);
-CREATE POLICY "rls_update" ON public.runtime_error_logs FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(message)) > 0);
-CREATE POLICY "rls_delete" ON public.runtime_error_logs FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.competition_targets FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(participant_key)) > 0);
+  CREATE POLICY "rls_update" ON public.competition_targets FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND competition_id > 0 AND length(trim(participant_key)) > 0);
+  CREATE POLICY "rls_delete" ON public.competition_targets FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.audit_runs FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND health_score >= 0);
-CREATE POLICY "rls_update" ON public.audit_runs FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND health_score >= 0);
-CREATE POLICY "rls_delete" ON public.audit_runs FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.runtime_error_logs FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(message)) > 0);
+  CREATE POLICY "rls_update" ON public.runtime_error_logs FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(message)) > 0);
+  CREATE POLICY "rls_delete" ON public.runtime_error_logs FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
 
-CREATE POLICY "rls_insert" ON public.audit_fix_backups FOR INSERT TO authenticated
-  WITH CHECK (auth.uid() IS NOT NULL AND length(trim(finding_code)) > 0);
-CREATE POLICY "rls_update" ON public.audit_fix_backups FOR UPDATE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(finding_code)) > 0);
-CREATE POLICY "rls_delete" ON public.audit_fix_backups FOR DELETE TO authenticated
-  USING (auth.uid() IS NOT NULL AND id > 0);
+  CREATE POLICY "rls_insert" ON public.audit_runs FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND health_score >= 0);
+  CREATE POLICY "rls_update" ON public.audit_runs FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND health_score >= 0);
+  CREATE POLICY "rls_delete" ON public.audit_runs FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
+
+  CREATE POLICY "rls_insert" ON public.audit_fix_backups FOR INSERT TO authenticated
+    WITH CHECK (auth.uid() IS NOT NULL AND length(trim(finding_code)) > 0);
+  CREATE POLICY "rls_update" ON public.audit_fix_backups FOR UPDATE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0) WITH CHECK (auth.uid() IS NOT NULL AND length(trim(finding_code)) > 0);
+  CREATE POLICY "rls_delete" ON public.audit_fix_backups FOR DELETE TO authenticated
+    USING (auth.uid() IS NOT NULL AND id > 0);
+END $$;
 
 -- Reload PostgREST schema cache
 NOTIFY pgrst, 'reload schema';

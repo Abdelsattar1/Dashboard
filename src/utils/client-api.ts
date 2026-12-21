@@ -901,9 +901,17 @@ export async function handleClientApiRequest<T>(
     }
 
     const availableSectors = getDynamicActiveSectors(db);
-    const sectors = cleanRole === 'admin' ? ['ALL'] : sanitizeSectorsInput(allowedSectors, availableSectors);
+    const sectors =
+      cleanRole === 'admin'
+        ? ['ALL']
+        : sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
     if (cleanRole !== 'admin' && sectors.length === 0) {
-      throw new ClientHttpError(400, 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم');
+      throw new ClientHttpError(
+        400,
+        availableSectors.length === 0
+          ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+          : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة'
+      );
     }
 
     const pwHash = await hashPasswordClient(cleanPass);
@@ -999,7 +1007,16 @@ export async function handleClientApiRequest<T>(
         nextSectorsList = ['ALL'];
       } else if (allowedSectors !== undefined) {
         const availableSectors = await supabaseListAvailableSectors();
-        nextSectorsList = sanitizeSectorsInput(allowedSectors, availableSectors);
+        const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
+        if (Array.isArray(allowedSectors) && allowedSectors.length > 0 && cleaned.length === 0) {
+          throw new ClientHttpError(
+            400,
+            availableSectors.length === 0
+              ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+              : 'القطاعات المحددة غير موجودة في قائمة القطاعات المعتمدة'
+          );
+        }
+        nextSectorsList = cleaned;
       }
       const updated = await supabaseAdminUpdateProfile(targetProfile.authUid, {
         fullName: fullName ? String(fullName).trim() : undefined,
@@ -1045,18 +1062,34 @@ export async function handleClientApiRequest<T>(
     if (nextRole === 'admin') {
       nextSectorsList = ['ALL'];
     } else if (allowedSectors !== undefined) {
-      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors);
-      if (cleaned.length === 0) throw new ClientHttpError(400, 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم');
+      const cleaned = sanitizeSectorsInput(allowedSectors, availableSectors, { allowAllMarker: false });
+      if (cleaned.length === 0) {
+        throw new ClientHttpError(
+          400,
+          availableSectors.length === 0
+            ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+            : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة'
+        );
+      }
       nextSectorsList = cleaned;
     } else {
       let existingList: string[] = [];
       try {
         const parsed = JSON.parse(existing.allowed_sectors);
-        if (Array.isArray(parsed)) existingList = sanitizeSectorsInput(parsed, availableSectors);
+        if (Array.isArray(parsed)) {
+          existingList = sanitizeSectorsInput(parsed, availableSectors, { allowAllMarker: false });
+        }
       } catch {
         existingList = [];
       }
-      if (existingList.length === 0) throw new ClientHttpError(400, 'يرجى تحديد قطاع واحد على الأقل لهذا المستخدم');
+      if (existingList.length === 0) {
+        throw new ClientHttpError(
+          400,
+          availableSectors.length === 0
+            ? 'لا توجد قطاعات متاحة حالياً لتعيينها للمستخدم'
+            : 'يرجى تحديد قطاع واحد صالح على الأقل لهذا المستخدم من قائمة القطاعات المعتمدة'
+        );
+      }
       nextSectorsList = existingList;
     }
     const nextSectorsJson = JSON.stringify(nextSectorsList);

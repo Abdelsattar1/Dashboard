@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import * as XLSXModule from 'xlsx';
+import * as XLSX from 'xlsx';
 import {
   canonicalCompareCode,
   normalizeArabic,
@@ -7,14 +7,7 @@ import {
   stripLeadingZeros,
 } from '../../src/utils/normalize.ts';
 
-export { canonicalCompareCode, normalizeArabic, normalizeCode, stripLeadingZeros };
-
-export const XLSX = (
-  (XLSXModule as unknown as { default?: typeof XLSXModule }).default &&
-  typeof (XLSXModule as unknown as { default?: typeof XLSXModule }).default?.read === 'function'
-    ? (XLSXModule as unknown as { default: typeof XLSXModule }).default
-    : XLSXModule
-) as typeof XLSXModule;
+export { XLSX, canonicalCompareCode, normalizeArabic, normalizeCode, stripLeadingZeros };
 
 export const REQUIRED_SHEETS = [
   'VF05N (2)',
@@ -55,7 +48,7 @@ export function normalizeHeader(h: string): string {
   return normalizeArabic(String(h || '').replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ').replace(/[._:-]+/g, ' '));
 }
 
-export function readCellAsText(cell: XLSXModule.CellObject | undefined): string {
+export function readCellAsText(cell: XLSX.CellObject | undefined): string {
   if (!cell || cell.v === undefined || cell.v === null) return '';
   const clean = (val: string) => val.replace(/[\u00A0\u200B-\u200F\uFEFF]/g, ' ').replace(/\s+/g, ' ').trim();
   if (cell.t === 's') return clean(String(cell.v));
@@ -74,7 +67,7 @@ export function readCellAsText(cell: XLSXModule.CellObject | undefined): string 
   return clean(String(cell.w ?? cell.v));
 }
 
-export function readCellAsCode(cell: XLSXModule.CellObject | undefined): string {
+export function readCellAsCode(cell: XLSX.CellObject | undefined): string {
   if (!cell || cell.v === undefined || cell.v === null) return '';
   if (cell.t === 's') return normalizeCode(String(cell.v));
   if (cell.t === 'n') {
@@ -128,7 +121,7 @@ export function parseNumericValue(raw: unknown): number | null {
   return negative ? -Math.abs(num) : num;
 }
 
-export function readCellAsNumber(cell: XLSXModule.CellObject | undefined): number | null {
+export function readCellAsNumber(cell: XLSX.CellObject | undefined): number | null {
   if (!cell) return null;
   if (cell.t === 'n' && cell.v !== undefined && cell.v !== null) {
     return Number.isFinite(Number(cell.v)) ? Number(cell.v) : null;
@@ -149,7 +142,7 @@ export function excelSerialToIsoDate(serial: number): string {
   return dt.toISOString().slice(0, 10);
 }
 
-export function readCellAsDate(cell: XLSXModule.CellObject | undefined): string {
+export function readCellAsDate(cell: XLSX.CellObject | undefined): string {
   if (!cell || cell.v === undefined || cell.v === null) return '';
   if (cell.t === 'n' && typeof cell.v === 'number') {
     const parseDateCode = XLSX?.SSF?.parse_date_code;
@@ -244,7 +237,7 @@ function isValidYearMonth(year: number, month: number): boolean {
   return Number.isInteger(year) && year >= 1990 && year <= 2099 && Number.isInteger(month) && month >= 1 && month <= 12;
 }
 
-export function parseSalesPeriodFromCell(cell: XLSXModule.CellObject | undefined): string {
+export function parseSalesPeriodFromCell(cell: XLSX.CellObject | undefined): string {
   if (!cell || cell.v === undefined || cell.v === null) return '';
 
   if (cell.t === 'n' && typeof cell.v === 'number' && Number.isFinite(cell.v)) {
@@ -342,8 +335,8 @@ export function extractMonthKey(billingDate: string | null | undefined): string 
 
 export function extractBillingMonthAndDate(
   billingDate: string,
-  rawDateCell?: XLSXModule.CellObject,
-  rawPeriodCell?: XLSXModule.CellObject
+  rawDateCell?: XLSX.CellObject,
+  rawPeriodCell?: XLSX.CellObject
 ): { monthKey: string; billingDate: string } {
   let fromDate = '';
   const trimmedDate = String(billingDate || '').trim();
@@ -383,10 +376,10 @@ export function getActiveSalesPeriods(db: Database.Database): string[] {
 export interface ParsedSheetTable {
   headers: string[];
   headerRowIndex: number;
-  rows: Array<Record<string, XLSXModule.CellObject | undefined>>;
+  rows: Array<Record<string, XLSX.CellObject | undefined>>;
 }
 
-export function extractSheetTable(ws: XLSXModule.WorkSheet, hintKeywords: string[]): ParsedSheetTable {
+export function extractSheetTable(ws: XLSX.WorkSheet, hintKeywords: string[]): ParsedSheetTable {
   const ref = ws['!ref'];
   if (!ref) {
     return { headers: [], headerRowIndex: 0, rows: [] };
@@ -402,7 +395,7 @@ export function extractSheetTable(ws: XLSXModule.WorkSheet, hintKeywords: string
     let nonEmpty = 0;
     for (let c = range.s.c; c <= range.e.c; c++) {
       const addr = XLSX.utils.encode_cell({ r, c });
-      const cell = ws[addr] as XLSXModule.CellObject | undefined;
+      const cell = ws[addr] as XLSX.CellObject | undefined;
       const val = readCellAsText(cell);
       if (val) {
         nonEmpty++;
@@ -426,21 +419,21 @@ export function extractSheetTable(ws: XLSXModule.WorkSheet, hintKeywords: string
   const colIndices: number[] = [];
   for (let c = range.s.c; c <= range.e.c; c++) {
     const addr = XLSX.utils.encode_cell({ r: bestHeaderRow, c });
-    const headerText = readCellAsText(ws[addr] as XLSXModule.CellObject | undefined);
+    const headerText = readCellAsText(ws[addr] as XLSX.CellObject | undefined);
     if (headerText) {
       headers.push(headerText);
       colIndices.push(c);
     }
   }
 
-  const rows: Array<Record<string, XLSXModule.CellObject | undefined>> = [];
+  const rows: Array<Record<string, XLSX.CellObject | undefined>> = [];
   for (let r = bestHeaderRow + 1; r <= range.e.r; r++) {
-    const rowObj: Record<string, XLSXModule.CellObject | undefined> = {};
+    const rowObj: Record<string, XLSX.CellObject | undefined> = {};
     let hasAnyValue = false;
     for (let i = 0; i < headers.length; i++) {
       const c = colIndices[i];
       const addr = XLSX.utils.encode_cell({ r, c });
-      const cell = ws[addr] as XLSXModule.CellObject | undefined;
+      const cell = ws[addr] as XLSX.CellObject | undefined;
       rowObj[headers[i]] = cell;
       if (cell && cell.v !== undefined && cell.v !== null && String(cell.v).trim() !== '') {
         hasAnyValue = true;
@@ -509,7 +502,7 @@ export function findPeriodColumnHeader(
   ]);
 }
 
-export function findSheetByName(wb: XLSXModule.WorkBook, targetName: string): { actualName: string; ws: XLSXModule.WorkSheet } | null {
+export function findSheetByName(wb: XLSX.WorkBook, targetName: string): { actualName: string; ws: XLSX.WorkSheet } | null {
   if (wb.Sheets[targetName]) {
     return { actualName: targetName, ws: wb.Sheets[targetName] };
   }
