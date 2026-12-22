@@ -95,7 +95,8 @@ const SCHEMA_SQL = `
     rep_name TEXT NOT NULL,
     sector_name TEXT,
     supervisor_name TEXT,
-    monthly_target REAL NOT NULL DEFAULT 0
+    monthly_target REAL NOT NULL DEFAULT 0,
+    rep_status TEXT
   );
 
   CREATE TABLE IF NOT EXISTS items (
@@ -558,6 +559,10 @@ export async function getClientDb(): Promise<Database.Database> {
     const brCols = clientDbAdapter.prepare(`PRAGMA table_info(branches)`).all() as Array<{ name: string }>;
     if (!brCols.some((c) => c.name === 'period_key')) {
       raw.exec(`ALTER TABLE branches ADD COLUMN period_key TEXT NOT NULL DEFAULT '';`);
+    }
+    const repCols = clientDbAdapter.prepare(`PRAGMA table_info(sales_reps)`).all() as Array<{ name: string }>;
+    if (!repCols.some((c) => c.name === 'rep_status')) {
+      raw.exec(`ALTER TABLE sales_reps ADD COLUMN rep_status TEXT;`);
     }
 
     // Idempotent migration for custom competition group labels on cached IndexedDB snapshots

@@ -4,6 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import * as XLSX from 'xlsx';
+import { formatWholeQty } from '../src/utils/format.ts';
+import {
+  classifyRepStatus,
+  isActiveRepStatus,
+  normalizeRepStatus,
+} from '../src/utils/supervisor-rules.ts';
 import {
   buildItemCategoryTargetKey,
   calculateAchievementPct,
@@ -2539,15 +2545,15 @@ function runTests() {
   assert.equal(repC.industrialSoldQty, 2); // IND-1 (2)
   assert.equal(repC.commercialSoldQty, 5); // COM-2 (5)
 
-  // Sector Managers in التوريد المباشر: scoped strictly to their assigned categories!
+  // Sector Managers in التوريد المباشر: حازم السيد = «صناعي» only, محمد فؤاد = «تجاري» only (item definitions)
   const hazem = caRes1.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'حازم السيد')!;
   const fouad = caRes1.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'محمد فؤاد')!;
-  assert.deepEqual(hazem.assignedCategories, ['بسكويت + حلويات']);
-  assert.equal(hazem.industrialSoldQty, 5); // ONLY IND-1 from بسكويت + حلويات
-  assert.equal(hazem.commercialSoldQty, 12); // ONLY COM-1 from بسكويت + حلويات
-  assert.deepEqual(fouad.assignedCategories, ['كيك + كرواسون']);
-  assert.equal(fouad.industrialSoldQty, 6); // ONLY IND-2 from كيك + كرواسون
-  assert.equal(fouad.commercialSoldQty, 0);
+  assert.deepEqual(hazem.assignedCategories, []);
+  assert.equal(hazem.industrialSoldQty, 11); // IND-1 (5) + IND-2 (6)
+  assert.equal(hazem.commercialSoldQty, 0);
+  assert.deepEqual(fouad.assignedCategories, []);
+  assert.equal(fouad.industrialSoldQty, 0);
+  assert.equal(fouad.commercialSoldQty, 12); // COM-1 (12)
 
   // Sector Managers in التوريد المركزي: scoped strictly to their assigned categories!
   const mostafaManna = caRes1.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'مصطفى مناع')!;
@@ -2579,8 +2585,8 @@ function runTests() {
 
   // Save dual Industrial + Commercial targets directly -> check DB persistence, % calc, & مدير إدارة rollup!
   saveCompetitionTargets(db, classAComp.id, [
-    { participantKey: hazem.participantKey, industrialTargetQty: 10, commercialTargetQty: 24 },
-    { participantKey: fouad.participantKey, industrialTargetQty: 12, commercialTargetQty: 0 },
+    { participantKey: hazem.participantKey, industrialTargetQty: 22, commercialTargetQty: 0 },
+    { participantKey: fouad.participantKey, industrialTargetQty: 0, commercialTargetQty: 24 },
     { participantKey: armySecMgrCA.participantKey, industrialTargetQty: 8, commercialTargetQty: 5 },
     { participantKey: topSecMgrCA.participantKey, industrialTargetQty: 6, commercialTargetQty: 18 },
     { participantKey: repC.participantKey, industrialTargetQty: 4, commercialTargetQty: 10 },
@@ -2588,18 +2594,18 @@ function runTests() {
 
   const caResAfter = getCompetitionAnalytics(db, adminUser, classAComp.id, { sector: 'ALL' });
   const hazemAfter = caResAfter.participants.find((p) => p.participantKey === hazem.participantKey)!;
-  assert.equal(hazemAfter.industrialTargetQty, 10);
-  assert.equal(hazemAfter.commercialTargetQty, 24);
-  assert.equal(hazemAfter.industrialAchievementPct, 50);
-  assert.equal(hazemAfter.commercialAchievementPct, 50);
+  assert.equal(hazemAfter.industrialTargetQty, 22);
+  assert.equal(hazemAfter.commercialTargetQty, 0);
+  assert.equal(hazemAfter.industrialAchievementPct, 50); // 11 / 22
+  assert.equal(hazemAfter.commercialAchievementPct, null); // 0 target -> null (division-by-zero protected)
 
   const fouadAfter = caResAfter.participants.find((p) => p.participantKey === fouad.participantKey)!;
-  assert.equal(fouadAfter.industrialAchievementPct, 50); // 6 / 12
-  assert.equal(fouadAfter.commercialAchievementPct, null); // 0 target -> null (division-by-zero protected)
+  assert.equal(fouadAfter.industrialAchievementPct, null);
+  assert.equal(fouadAfter.commercialAchievementPct, 50); // 12 / 24
 
   const abdelAfter = caResAfter.participants.find((p) => p.participantKey === abdelCA.participantKey)!;
-  assert.equal(abdelAfter.industrialTargetQty, 36); // Direct (10+12) + Army (8) + Top (6)
-  assert.equal(abdelAfter.commercialTargetQty, 47); // Direct (24+0) + Army (5) + Top (18)
+  assert.equal(abdelAfter.industrialTargetQty, 36); // Direct (22+0) + Army (8) + Top (6)
+  assert.equal(abdelAfter.commercialTargetQty, 47); // Direct (0+24) + Army (5) + Top (18)
   assert.equal(abdelAfter.industrialAchievementPct, 50); // 18 / 36
   assert.equal(abdelAfter.commercialAchievementPct, 50); // 23.5 / 47
 
@@ -2626,11 +2632,11 @@ function runTests() {
   const caResReloaded = getCompetitionAnalytics(db, adminUser, classAComp.id, { sector: 'ALL' });
   assert.equal(
     caResReloaded.participants.find((p) => p.participantKey === hazem.participantKey)!.industrialTargetQty,
-    10
+    22
   );
   assert.equal(
     caResReloaded.participants.find((p) => p.participantKey === hazem.participantKey)!.commercialTargetQty,
-    24
+    0
   );
 
   // =========================================================================
@@ -9521,6 +9527,7 @@ async function runAsyncReliabilityTests() {
         ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
         ['D-C1', 'سلسلة مباشر 1', 'إدارة المباشر', 'محمد مجدى', 'التوريد المباشر'],
         ['D-C2', 'سلسلة مباشر 2', 'إدارة المباشر', 'محمد عبدالمحسن', 'التوريد المباشر'],
+        ['D-C3', 'سلسلة بدون مشرف', 'إدارة المباشر', '', 'التوريد المباشر'],
         ['C-C1', 'سلسلة مركزي 1', 'إدارة المركزي', 'كمال رضا', 'التوريد المركزي'],
         ['T-C1', 'سلسلة توب 1', 'إدارة التوب', 'أحمد زينهم', 'التوب ريتيل'],
         ['T-C2', 'سلسلة توب 2', 'إدارة التوب', '', 'التوب ريتيل'],
@@ -9536,7 +9543,7 @@ async function runAsyncReliabilityTests() {
         // Direct Supply: branch D-B1 -> محمد مجدي, branch D-B2 -> محمد عبدالمحسن, branch D-B3 -> empty supervisor (unlinked)
         ['التوريد المباشر', 'D-B1', 'فرع مجدي', 'D-C1', 'سلسلة مباشر 1', 'RD1', 'مندوب مباشر 1', 'محمد مجدي', 50000],
         ['التوريد المباشر', 'D-B2', 'فرع عبدالمحسن', 'D-C2', 'سلسلة مباشر 2', 'RD1', 'مندوب مباشر 1', 'محمد عبدالمحسن', 50000],
-        ['التوريد المباشر', 'D-B3', 'فرع بدون مشرف', 'D-C1', 'سلسلة مباشر 1', 'RD1', 'مندوب مباشر 1', '', 10000],
+        ['التوريد المباشر', 'D-B3', 'فرع بدون مشرف', 'D-C3', 'سلسلة بدون مشرف', 'RD1', 'مندوب مباشر 1', '', 10000],
         // Central Supply
         ['التوريد المركزي', 'C-B1', 'فرع مركزي 1', 'C-C1', 'سلسلة مركزي 1', 'RC1', 'مندوب مركزي 1', 'كمال رضا', 50000],
         // Top Retail
@@ -9595,8 +9602,8 @@ async function runAsyncReliabilityTests() {
         // Direct Supply: D-B2 (عبدالمحسن) gets BOTH G69-IND (30) + G69-COM (70) = 100
         ['2026-12-01', 'D-B2', 'D-C2', 'G69-IND', 'RD1', 30, 3, 300],
         ['2026-12-01', 'D-B2', 'D-C2', 'G69-COM', 'RD1', 70, 7, 700],
-        // Direct Supply: D-B3 (branch with NO supervisor) must NOT leak to مجدي even though chain D-C1 belongs to مجدي!
-        ['2026-12-01', 'D-B3', 'D-C1', 'G69-IND', 'RD1', 999, 99, 9990],
+        // Direct Supply: D-B3 (unlinked chain D-C3 with NO supervisor) must NOT leak to مجدي
+        ['2026-12-01', 'D-B3', 'D-C3', 'G69-IND', 'RD1', 999, 99, 9990],
         // Central Supply: G69-IND (40, industrial) + G69-COM (60, commercial) + G69-MIX (25, chain=صناعي, classA=تجاري)
         ['2026-12-01', 'C-B1', 'C-C1', 'G69-IND', 'RC1', 40, 4, 400],
         ['2026-12-01', 'C-B1', 'C-C1', 'G69-COM', 'RC1', 60, 6, 600],
@@ -9665,12 +9672,12 @@ async function runAsyncReliabilityTests() {
     assert.equal(ma.commercialSoldQty, 70, 'محمد عبدالمحسن commercial qty from branch D-B2 only');
     assert.equal(ma.soldStandardQty, 100);
 
-    // 2. Central Supply: كمال رضا = صناعي (chains_category OR classA => 40 + 25 = 65), أحمد سيد = تجاري (classA => 60 + 25 = 85)
+    // 2. Central Supply (mutually-exclusive pre-aggregation!): كمال رضا = صناعي (40 + 25 = 65), أحمد سيد = تجاري (60 only -> NO overlap on G69-MIX!)
     const kr = findSup('التوريد المركزي', 'كمال رضا');
     const asSup = findSup('التوريد المركزي', 'أحمد سيد');
     assert.ok(kr && asSup, 'Both Central Supply supervisors must be present');
     assert.equal(kr.soldStandardQty, 65, 'كمال رضا gets G69-IND (40) + G69-MIX (25 classified صناعي in chains_category)');
-    assert.equal(asSup.soldStandardQty, 85, 'أحمد سيد gets G69-COM (60) + G69-MIX (25 classified تجاري in items classA)');
+    assert.equal(asSup.soldStandardQty, 60, 'أحمد سيد gets G69-COM (60) ONLY — G69-MIX must NOT be double-counted');
 
     // 3. Top Retail: أحمد زينهم gets FULL sector across BOTH groups (including T-B2 blank supervisor)
     const az = findSup('التوب ريتيل', 'احمد زينهم');
@@ -9686,7 +9693,7 @@ async function runAsyncReliabilityTests() {
     assert.equal(kh.commercialSoldQty, 55);
     assert.equal(kh.soldStandardQty, 175);
 
-    // 5. Commissions parity with ZSALES
+    // 5. Commissions parity with ZSALES (mutually exclusive & zero overlap)
     const g69Comm = getCommissionsAnalytics(g69Db, adminUser, { source: 'ZSALES', sector: 'ALL' });
     const findCommSup = (sec: string, name: string) =>
       g69Comm.participants.find(
@@ -9698,7 +9705,7 @@ async function runAsyncReliabilityTests() {
     assert.equal(findCommSup('التوريد المباشر', 'محمد مجدي').sales, 1500, 'Commissions: محمد مجدي strictly branch D-B1 (1000+500)');
     assert.equal(findCommSup('التوريد المباشر', 'محمد عبدالمحسن').sales, 1000, 'Commissions: محمد عبدالمحسن strictly branch D-B2 (300+700)');
     assert.equal(findCommSup('التوريد المركزي', 'كمال رضا').sales, 650, 'Commissions: كمال رضا صناعي (400+250)');
-    assert.equal(findCommSup('التوريد المركزي', 'أحمد سيد').sales, 850, 'Commissions: أحمد سيد تجاري (600+250)');
+    assert.equal(findCommSup('التوريد المركزي', 'أحمد سيد').sales, 600, 'Commissions: أحمد سيد تجاري (600 only — zero overlap)');
     assert.equal(findCommSup('التوب ريتيل', 'أحمد زينهم').sales, 1250, 'Commissions: أحمد زينهم full sector (800+450)');
     assert.equal(findCommSup('الجيش', 'كامل حسن').sales, 1750, 'Commissions: كامل حسن full sector (1200+550)');
 
@@ -9726,10 +9733,893 @@ async function runAsyncReliabilityTests() {
       normalizeArabicName('محمد مجدي'),
       'Supervisor with higher total sales (D-C1 incl. D-B3 = 11490) must sort first using normalized key'
     );
+
+    // 8. Group 70 — Single Source of Truth Invariant Checks (NO duplication across supervisors, shared/unlinked flagged, cross-tab parity)
+    const g69Diag = g69All.attributionDiagnostics!;
+    assert.ok(g69Diag, 'attributionDiagnostics must be returned');
+    assert.equal(g69Diag.invariantOk, true, 'Raw rows sum must equal unique sector total');
+    assert.equal(g69Diag.rawTotalStandardQty, g69All.summary.totalStandardSoldQty);
+    assert.equal(g69Diag.uniqueSectorTotalStandardQty, g69All.summary.totalStandardSoldQty);
+    assert.equal(g69Diag.unlinkedBranchCodes.includes('D-B3'), true, 'Unlinked branch/chain D-B3 must be flagged');
+    assert.equal(g69Diag.unlinkedStandardQty, 999);
+
+    // Exact unique sum from raw sales_records (NO duplication)
+    const rawUniqueRow = g69Db
+      .prepare(`SELECT COALESCE(SUM(quantity), 0) AS qty FROM sales_records WHERE source_type = 'ZSALES'`)
+      .get() as { qty: number };
+    assert.equal(
+      g69All.summary.totalStandardSoldQty,
+      rawUniqueRow.qty,
+      'Invariant: competition card total MUST equal unique raw sales_records sum (no duplication)'
+    );
+
+    // Per-sector invariants
+    const g69Direct = getCompetitionAnalytics(g69Db, adminUser, g69Comp.id, { sector: 'التوريد المباشر' });
+    const directDiag = g69Direct.attributionDiagnostics!;
+    assert.equal(
+      Number((mm.soldStandardQty + ma.soldStandardQty + directDiag.sharedStandardQty + directDiag.unlinkedStandardQty).toFixed(3)),
+      g69Direct.summary.totalStandardSoldQty,
+      'Invariant (Direct Supply): مجدي + عبدالمحسن + shared + unlinked === sectorTotal'
+    );
+    assert.ok(mm.soldStandardQty + ma.soldStandardQty <= g69Direct.summary.totalStandardSoldQty);
+
+    const g69Central = getCompetitionAnalytics(g69Db, adminUser, g69Comp.id, { sector: 'التوريد المركزي' });
+    const centralDiag = g69Central.attributionDiagnostics!;
+    assert.equal(
+      Number((kr.soldStandardQty + asSup.soldStandardQty + centralDiag.centralSupplyUnclassifiedQty).toFixed(3)),
+      g69Central.summary.totalStandardSoldQty,
+      'Invariant (Central Supply): كمال رضا + أحمد سيد + unclassified === sectorTotal (mutually exclusive)'
+    );
+    assert.ok(kr.soldStandardQty + asSup.soldStandardQty <= g69Central.summary.totalStandardSoldQty);
+
+    // Cross-tab invariant: competition total in sales EGP never exceeds dashboard / chains / branches / reps sector totals
+    const dashZs = getDashboardSummary(g69Db, adminUser, { source: 'ZSALES', sector: 'ALL' });
+    const chainsAllZs = getDepartmentsChainsBreakdown(g69Db, adminUser, { source: 'ZSALES', sector: 'ALL' });
+    const branchesAllZs = getBranchesAnalytics(g69Db, adminUser, { source: 'ZSALES', sector: 'ALL' });
+    const repsAllZs = getRepsAnalytics(g69Db, adminUser, { source: 'ZSALES', sector: 'ALL' });
+    const sumChainsSales = Number(chainsAllZs.reduce((a, r) => a + r.sales, 0).toFixed(2));
+    const sumBranchesSales = Number(branchesAllZs.branches.reduce((a, r) => a + r.sales, 0).toFixed(2));
+    const sumRepsSales = Number(repsAllZs.reduce((a, r) => a + r.sales, 0).toFixed(2));
+    assert.equal(sumChainsSales, dashZs.kpis.totalSourceSales, 'Chains total must match Dashboard ZSALES total');
+    assert.equal(sumBranchesSales, dashZs.kpis.totalSourceSales, 'Branches total must match Dashboard ZSALES total');
+    assert.equal(sumRepsSales, dashZs.kpis.totalSourceSales, 'Reps total must match Dashboard ZSALES total');
+
+    // Inject a REAL conflicting/shared branch assignment in `branches` (same D-B1 assigned to BOTH مجدي & عبدالمحسن)
+    g69Db
+      .prepare(
+        `INSERT INTO branches (batch_id, branch_code, branch_name, sector_name, chain_code, chain_name, rep_code, rep_name, supervisor_name, branch_target)
+         SELECT id, 'D-B1', 'فرع مجدي مشترك', 'التوريد المباشر', 'D-C1', 'سلسلة مباشر 1', 'RD1', 'مندوب مباشر 1', 'محمد عبدالمحسن', 0
+         FROM import_batches WHERE status = 'active' LIMIT 1`
+      )
+      .run();
+    const g69Shared = getCompetitionAnalytics(g69Db, adminUser, g69Comp.id, { sector: 'التوريد المباشر' });
+    const sharedDiag = g69Shared.attributionDiagnostics!;
+    const mmShared = g69Shared.participants.find(
+      (p) => p.roleKind === 'supervisor' && normalizeArabicName(p.employeeName) === normalizeArabicName('محمد مجدي')
+    )!;
+    const maShared = g69Shared.participants.find(
+      (p) => p.roleKind === 'supervisor' && normalizeArabicName(p.employeeName) === normalizeArabicName('محمد عبدالمحسن')
+    )!;
+    assert.equal(sharedDiag.sharedBranchCodes.includes('D-C1'), true, 'Conflicting chain D-C1 must be flagged as shared');
+    assert.equal(sharedDiag.sharedStandardQty, 150, 'Shared chain D-C1 qty (100+50=150) counted once in shared bucket');
+    assert.equal(mmShared.soldStandardQty, 0, 'Shared branch D-B1 must NOT be attributed to محمد مجدي');
+    assert.equal(maShared.soldStandardQty, 100, 'محمد عبدالمحسن keeps ONLY uncontested branch D-B2 (100)');
+    assert.equal(
+      mmShared.soldStandardQty + maShared.soldStandardQty + sharedDiag.sharedStandardQty + sharedDiag.unlinkedStandardQty,
+      g69Shared.summary.totalStandardSoldQty,
+      'Invariant holds even with conflicting/shared branch: total === 1249'
+    );
+    assert.equal(g69Shared.summary.totalStandardSoldQty, 1249, 'Grand Direct Supply total must remain 1249 (counted ONCE)');
     g69Db.close();
   }
 
-  console.log('All Sales BI Engine tests PASSED (69/69 assertion groups verified).');
+  // Group 71: Direct Supply Sector Managers (حازم السيد = صناعي فقط, محمد فؤاد = تجاري فقط)
+  //           with zero fallback to sector/group total, Arabic normalization row counts before/after,
+  //           and branch-based Direct Supply supervisors preserved.
+  {
+    assert.deepEqual(resolveSupervisorAttributionRule('التوريد المباشر', 'حازم السيد'), {
+      mode: 'sector_class_filter',
+      itemClass: 'industrial',
+      ruleLabel: 'أصناف صناعي فقط (تعريفات الأصناف)',
+    });
+    assert.deepEqual(resolveSupervisorAttributionRule('التوريد المباشر', 'محمد فؤاد'), {
+      mode: 'sector_class_filter',
+      itemClass: 'commercial',
+      ruleLabel: 'أصناف تجاري فقط (تعريفات الأصناف)',
+    });
+    assert.equal(
+      resolveSupervisorAttributionRule('التوريد المباشر', 'محمد فواد').itemClass,
+      'commercial',
+      'Arabic normalization must match محمد فواد without hamza'
+    );
+    assert.equal(
+      resolveSupervisorAttributionRule('التوب ريتيل', 'حازم السيد').mode,
+      'default',
+      'Rule must stay strictly scoped to التوريد المباشر'
+    );
+
+    const g71Db = initDatabase(':memory:');
+    g71Db
+      .prepare(
+        `INSERT INTO users (id, username, full_name, email, password_hash, role, allowed_sectors, is_active, created_at)
+         VALUES (1, 'admin', 'مدير النظام', 'admin@test.local', 'hash', 'admin', '["ALL"]', 1, '2026-11-15T00:00:00.000Z')`
+      )
+      .run();
+    const adminUser: UserProfile = {
+      id: 1,
+      username: 'admin',
+      fullName: 'مدير النظام',
+      email: 'admin@test.local',
+      role: 'admin',
+      allowedSectors: ['ALL'],
+      isActive: true,
+      createdAt: '',
+    };
+
+    const g71Wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'اسم القطاع'],
+        ['DS', 'التوريد المباشر'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 50000],
+      ]),
+      'أهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الإدارة', 'القطاع', 'اسم المشرف'],
+        ['DS-C1', 'سلسلة مباشر 1', 'إدارة مباشر', 'التوريد المباشر', 'محمد مجدي'],
+        ['DS-C2', 'سلسلة مباشر 2', 'إدارة مباشر', 'التوريد المباشر', 'محمد عبدالمحسن'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'كود السلسلة', 'اسم السلسلة', 'القطاع', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+        ['DS-B1', 'فرع مجدي 1', 'DS-C1', 'سلسلة مباشر 1', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد مجدي', 0],
+        ['DS-B2', 'فرع عبدالمحسن 1', 'DS-C2', 'سلسلة مباشر 2', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد عبدالمحسن', 0],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف'],
+        ['RD1', 'مندوب 1', 'التوريد المباشر', 'محمد مجدي'],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل'],
+        ['I-RAW', 'صنف صناعي صريح', 'صناعي', 'بسكويت'],
+        ['I-MAQ', 'صنف صناعى ألف مقصورة', 'صناعى', 'كيك'],
+        ['C-RAW', 'صنف تجاري صريح', 'تجاري', 'مشروبات'],
+        ['C-MAQ', 'صنف تجارى ألف مقصورة', 'تجارى', 'متنوع'],
+        ['U-NONE', 'صنف غير مصنف', 'اخرى', 'عام'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم المستخدم', 'الصلاحيات'],
+        ['admin', 'الكل'],
+      ]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['DS-B1', 'DS-C1', '2026-11-15', 'RD1', 0, 1000],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Sold-to Party', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['2026-11-15', 'DS-C1', 'DS-B1', 'I-RAW', 'RD1', 100, 0, 1000],
+        ['2026-11-15', 'DS-C2', 'DS-B2', 'I-MAQ', 'RD1', 200, 0, 2000],
+        ['2026-11-15', 'DS-C1', 'DS-B1', 'C-RAW', 'RD1', 40, 0, 400],
+        ['2026-11-15', 'DS-C2', 'DS-B2', 'C-MAQ', 'RD1', 60, 0, 600],
+        ['2026-11-15', 'DS-C1', 'DS-B1', 'U-NONE', 'RD1', 50, 0, 500],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      g71Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مدير قطاع', 'حازم السيد', 'بسكويت', 0],
+        ['التوريد المباشر', 'مدير قطاع', 'محمد فؤاد', 'كيك', 0],
+        ['التوريد المباشر', 'مدير قطاع', 'مدير غير مربوط', '', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'محمد مجدي', 'بسكويت', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'محمد عبدالمحسن', 'كيك', 0],
+      ]),
+      'اهداف الفئات'
+    );
+
+    const g71Report = validateExcelBuffer(
+      XLSX.write(g71Wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Group71_DirectSupply_Managers.xlsx'
+    );
+    assert.equal(g71Report.canCommit, true, `Group 71 errors: ${JSON.stringify(g71Report.errors)}`);
+    commitValidatedImport(g71Db, g71Report.validationToken, { id: 1, fullName: 'مدير النظام' });
+    g71Db
+      .prepare(
+        `INSERT INTO category_targets (batch_id, sector_name, job_title, employee_code, employee_name, category_name, target_value)
+         SELECT id, 'التوريد المباشر', 'مدير قطاع', 'U-MGR', 'مدير غير مربوط', '', 0
+         FROM import_batches WHERE status = 'active' LIMIT 1`
+      )
+      .run();
+
+    const g71Comp = createCompetition(
+      g71Db,
+      { id: 1 },
+      {
+        name: 'مسابقة مديري المباشر 71',
+        items: [
+          { itemCode: 'I-RAW', itemName: 'صنف صناعي صريح', equivalentFactor: 1, itemGroup: 1 },
+          { itemCode: 'I-MAQ', itemName: 'صنف صناعى ألف مقصورة', equivalentFactor: 1, itemGroup: 1 },
+          { itemCode: 'C-RAW', itemName: 'صنف تجاري صريح', equivalentFactor: 1, itemGroup: 2 },
+          { itemCode: 'C-MAQ', itemName: 'صنف تجارى ألف مقصورة', equivalentFactor: 1, itemGroup: 2 },
+          { itemCode: 'U-NONE', itemName: 'صنف غير مصنف', equivalentFactor: 1, itemGroup: 1 },
+        ],
+      }
+    );
+
+    const g71Res = getCompetitionAnalytics(g71Db, adminUser, g71Comp.id, { sector: 'التوريد المباشر' });
+    const g71Hazem = g71Res.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'حازم السيد')!;
+    const g71Fouad = g71Res.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'محمد فؤاد')!;
+    const g71Unknown = g71Res.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'مدير غير مربوط')!;
+    const g71Magdy = g71Res.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'محمد مجدي')!;
+    const g71Mohsen = g71Res.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'محمد عبدالمحسن')!;
+
+    // Sector total = 100 + 200 + 40 + 60 + 50 = 450
+    assert.equal(g71Res.summary.totalStandardSoldQty, 450);
+    // حازم السيد = industrial ONLY (I-RAW 100 + I-MAQ 200 = 300)
+    assert.equal(g71Hazem.soldStandardQty, 300);
+    assert.equal(g71Hazem.industrialSoldQty, 300);
+    assert.equal(g71Hazem.commercialSoldQty, 0);
+    // محمد فؤاد = commercial ONLY (C-RAW 40 + C-MAQ 60 = 100)
+    assert.equal(g71Fouad.soldStandardQty, 100);
+    assert.equal(g71Fouad.industrialSoldQty, 0);
+    assert.equal(g71Fouad.commercialSoldQty, 100);
+    // Unattributed Direct Supply sector manager MUST get 0 (NEVER fallback to 450 sector total!)
+    assert.equal(g71Unknown.soldStandardQty, 0, 'Must NEVER fall back to full sector total for unattributed Direct Supply manager');
+    // Supervisors remain branch-assigned across BOTH groups!
+    assert.equal(g71Magdy.soldStandardQty, 190, 'محمد مجدي = DS-B1 (100 + 40 + 50 = 190)');
+    assert.equal(g71Mohsen.soldStandardQty, 260, 'محمد عبدالمحسن = DS-B2 (200 + 60 = 260)');
+    assert.equal(g71Magdy.soldStandardQty + g71Mohsen.soldStandardQty, 450);
+
+    // Exact Direct Supply invariant & normalization row-count verification
+    const d71 = g71Res.attributionDiagnostics!;
+    assert.equal(d71.invariantOk, true);
+    assert.equal(d71.directSupplyUnclassifiedCount, 1);
+    assert.equal(d71.directSupplyUnclassifiedQty, 50);
+    assert.equal(g71Hazem.soldStandardQty + g71Fouad.soldStandardQty + (d71.directSupplyUnclassifiedQty ?? 0), 450);
+
+    const hazemDiag = d71.directSupplyManagers!.find((m) => m.employeeName === 'حازم السيد')!;
+    const fouadDiag = d71.directSupplyManagers!.find((m) => m.employeeName === 'محمد فؤاد')!;
+    assert.equal(hazemDiag.rawMatchedRowCount, 1, 'Before normalization: only I-RAW matches literal صناعي');
+    assert.equal(hazemDiag.normalizedMatchedRowCount, 2, 'After normalizeArabicName: both I-RAW and I-MAQ (صناعى) match');
+    assert.equal(fouadDiag.rawMatchedRowCount, 1, 'Before normalization: only C-RAW matches literal تجاري');
+    assert.equal(fouadDiag.normalizedMatchedRowCount, 2, 'After normalizeArabicName: both C-RAW and C-MAQ (تجارى) match');
+    console.log('[Group 71 Direct Supply Manager Normalization Check]', JSON.stringify(d71.directSupplyManagers));
+
+    // Zero-fallback test: when competition contains ONLY unclassified items, حازم & محمد فؤاد MUST be 0 (NOT sector/group total!)
+    const g71EmptyClassComp = createCompetition(
+      g71Db,
+      { id: 1 },
+      {
+        name: 'مسابقة غير مصنفة فقط 71',
+        items: [{ itemCode: 'U-NONE', itemName: 'صنف غير مصنف', equivalentFactor: 1, itemGroup: 1 }],
+      }
+    );
+    const g71UnclassRes = getCompetitionAnalytics(g71Db, adminUser, g71EmptyClassComp.id, { sector: 'التوريد المباشر' });
+    assert.equal(g71UnclassRes.summary.totalStandardSoldQty, 50);
+    assert.equal(
+      g71UnclassRes.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'حازم السيد')!.soldStandardQty,
+      0,
+      'حازم السيد MUST be 0 when no industrial items match (never fallback to 50)'
+    );
+    assert.equal(
+      g71UnclassRes.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'محمد فؤاد')!.soldStandardQty,
+      0,
+      'محمد فؤاد MUST be 0 when no commercial items match (never fallback to 50)'
+    );
+
+    g71Db.close();
+  }
+
+  // Group 72: Zsales_Price WITHOUT `Sold-to Party` (real SAP shape) linked to `branches` (`تعريف الفروع و الاهداف`)
+  //           via كود الادارة (priority #1, leading-zero safe) and normalized اسم الادارة (fallback #2),
+  //           with multi-branch deduplication and shared-chain conflict alert!
+  {
+    const g72Db = initDatabase(':memory:');
+    g72Db
+      .prepare(
+        `INSERT INTO users (id, username, full_name, email, password_hash, role, allowed_sectors, is_active, created_at)
+         VALUES (1, 'admin', 'مدير النظام', 'admin@test.local', 'hash', 'admin', '["ALL"]', 1, '2026-11-15T00:00:00.000Z')`
+      )
+      .run();
+    const adminUser: UserProfile = {
+      id: 1,
+      username: 'admin',
+      fullName: 'مدير النظام',
+      email: 'admin@test.local',
+      role: 'admin',
+      allowedSectors: ['ALL'],
+      isActive: true,
+      createdAt: '',
+    };
+
+    const g72Wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'اسم القطاع'],
+        ['DS', 'التوريد المباشر'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 50000],
+      ]),
+      'أهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الإدارة', 'القطاع', 'اسم المشرف'],
+        ['701', 'سلسلة الفتح', 'إدارة مباشر', 'التوريد المباشر', ''],
+        ['702', 'سلسلة النور', 'إدارة مباشر', 'التوريد المباشر', ''],
+        ['703', 'سلسلة مشتركة', 'إدارة مباشر', 'التوريد المباشر', ''],
+        ['704', 'سلسلة الأمل', 'إدارة مباشر', 'التوريد المباشر', ''],
+        ['999999', 'سلسله الامل', 'إدارة مباشر', 'التوريد المباشر', ''],
+        ['888888', 'سلسلة غير معروفة', 'إدارة مباشر', 'التوريد المباشر', ''],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'القطاع', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+        // 3 branches under chain 701 -> محمد مجدي (MUST NOT multiply by 3!)
+        ['BR-1', 'فرع الفتح 1', '701', 'سلسلة الفتح', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد مجدي', 0],
+        ['BR-2', 'فرع الفتح 2', '701', 'سلسلة الفتح', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد مجدى', 0],
+        ['BR-3', 'فرع الفتح 3', '701', 'سلسلة الفتح', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد مجدي', 0],
+        // 2 branches under chain 702 -> محمد عبدالمحسن (leading zero safe against 000702!)
+        ['BR-4', 'فرع النور 1', '702', 'سلسلة النور', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد عبدالمحسن', 0],
+        ['BR-5', 'فرع النور 2', '702', 'سلسلة النور', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد عبدالمحسن', 0],
+        // Chain 703 genuinely shared between BOTH supervisors!
+        ['BR-6', 'فرع مشترك أ', '703', 'سلسلة مشتركة', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد مجدي', 0],
+        ['BR-7', 'فرع مشترك ب', '703', 'سلسلة مشتركة', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد عبدالمحسن', 0],
+        // Chain matched by normalized name (سلسله الامل vs سلسلة الأمل) when payer_code differs
+        ['BR-8', 'فرع الأمل', '704', 'سلسلة الأمل', 'التوريد المباشر', 'RD1', 'مندوب 1', 'محمد مجدي', 0],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف'],
+        ['RD1', 'مندوب 1', 'التوريد المباشر', ''],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل'],
+        ['P-IND', 'صنف صناعى', 'صناعى', 'بسكويت'],
+        ['P-COM', 'صنف تجارى', 'تجارى', 'مشروبات'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم المستخدم', 'الصلاحيات'],
+        ['admin', 'الكل'],
+      ]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['BR-1', '701', '2026-12-10', 'RD1', 0, 1000],
+      ]),
+      'VF05N (2)'
+    );
+    // NO `Sold-to Party` column in Zsales_Price (2) — only `Customer` (كود الادارة) & `Name 1` (اسم الادارة)!
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Name 1', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['2026-12-10', '000701', 'سلسلة الفتح', 'P-IND', 'RD1', 120, 0, 1200],
+        ['2026-12-10', '000701', 'سلسلة الفتح', 'P-COM', 'RD1', 80, 0, 800],
+        ['2026-12-10', '000702', 'سلسلة النور', 'P-IND', 'RD1', 60, 0, 600],
+        ['2026-12-10', '000702', 'سلسلة النور', 'P-COM', 'RD1', 90, 0, 900],
+        ['2026-12-10', '000703', 'سلسلة مشتركة', 'P-IND', 'RD1', 50, 0, 500],
+        ['2026-12-10', '999999', 'سلسله الامل', 'P-COM', 'RD1', 40, 0, 400],
+        ['2026-12-10', '888888', 'سلسلة غير معروفة', 'P-IND', 'RD1', 10, 0, 100],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      g72Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مدير قطاع', 'حازم السيد', 'بسكويت', 0],
+        ['التوريد المباشر', 'مدير قطاع', 'محمد فؤاد', 'مشروبات', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'محمد مجدي', 'بسكويت', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'محمد عبدالمحسن', 'مشروبات', 0],
+      ]),
+      'اهداف الفئات'
+    );
+
+    const g72Report = validateExcelBuffer(
+      XLSX.write(g72Wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Group72_ChainCode_Zsales.xlsx'
+    );
+    assert.equal(g72Report.canCommit, true, `Group 72 errors: ${JSON.stringify(g72Report.errors)}`);
+    commitValidatedImport(g72Db, g72Report.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+    const g72Comp = createCompetition(
+      g72Db,
+      { id: 1 },
+      {
+        name: 'مسابقة ربط الإدارات 72',
+        items: [
+          { itemCode: 'P-IND', itemName: 'صنف صناعى', equivalentFactor: 1, itemGroup: 1 },
+          { itemCode: 'P-COM', itemName: 'صنف تجارى', equivalentFactor: 1, itemGroup: 2 },
+        ],
+      }
+    );
+
+    const g72Res = getCompetitionAnalytics(g72Db, adminUser, g72Comp.id, { sector: 'التوريد المباشر' });
+    const g72Magdy = g72Res.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'محمد مجدي')!;
+    const g72Mohsen = g72Res.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName === 'محمد عبدالمحسن')!;
+    const g72Hazem = g72Res.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'حازم السيد')!;
+    const g72Fouad = g72Res.participants.find((p) => p.roleKind === 'sector_manager' && p.employeeName === 'محمد فؤاد')!;
+    const d72 = g72Res.attributionDiagnostics!;
+
+    // Total = (120 + 80) + (60 + 90) + 50 + 40 + 10 = 450
+    assert.equal(g72Res.summary.totalStandardSoldQty, 450, 'Grand sector total must be exactly 450 (zero double counting)');
+    // محمد مجدي = chain 701 (120 + 80 = 200, NOT 600!) + normalized chain name (سلسله الامل = 40) = 240
+    assert.equal(g72Magdy.soldStandardQty, 240, 'محمد مجدي linked by كود الادارة 000701 + normalized اسم الادارة سلسله الامل (deduped across 3 branches)');
+    assert.equal(g72Magdy.industrialSoldQty, 120);
+    assert.equal(g72Magdy.commercialSoldQty, 120);
+    // محمد عبدالمحسن = chain 702 (60 + 90 = 150, NOT 300!)
+    assert.equal(g72Mohsen.soldStandardQty, 150, 'محمد عبدالمحسن linked by كود الادارة 000702 (deduped across 2 branches)');
+    assert.equal(g72Mohsen.industrialSoldQty, 60);
+    assert.equal(g72Mohsen.commercialSoldQty, 90);
+    // Shared chain 703 flagged once (50), unlinked chain 888888 flagged once (10)
+    assert.equal(d72.sharedBranchCodes.includes('000703'), true, 'Shared chain 703 must appear in shared alert');
+    assert.equal(d72.sharedStandardQty, 50);
+    assert.equal(d72.unlinkedStandardQty, 10);
+    // Exact invariant: مجدي + عبدالمحسن + shared + unlinked === 450
+    assert.equal(
+      g72Magdy.soldStandardQty + g72Mohsen.soldStandardQty + d72.sharedStandardQty + d72.unlinkedStandardQty,
+      450,
+      'Invariant holds: 240 + 150 + 50 + 10 === 450'
+    );
+    // Sector managers stay strictly industrial/commercial: حازم (120+60+50+10 = 240), فؤاد (80+90+40 = 210)
+    assert.equal(g72Hazem.soldStandardQty, 240);
+    assert.equal(g72Fouad.soldStandardQty, 210);
+    assert.equal(g72Hazem.soldStandardQty + g72Fouad.soldStandardQty, 450);
+
+    // Commissions parity on the exact same chain-level attribution
+    const g72Comm = getCommissionsAnalytics(g72Db, adminUser, { source: 'ZSALES', sector: 'التوريد المباشر' });
+    const commMagdy = g72Comm.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName.includes('مجد'))!;
+    const commMohsen = g72Comm.participants.find((p) => p.roleKind === 'supervisor' && p.employeeName.includes('عبدالمحسن'))!;
+    assert.equal(commMagdy.sales, 2400, 'Commissions: محمد مجدي = 1200 + 800 + 400 = 2400');
+    assert.equal(commMohsen.sales, 1500, 'Commissions: محمد عبدالمحسن = 600 + 900 = 1500');
+
+    g72Db.close();
+  }
+
+  // Group 73: Whole-integer quantity display (no decimals, rounded after sum)
+  //           & filtering out inactive / departed / transferred / out-of-sector sales reps
+  {
+    assert.equal(formatWholeQty(1234.49), '1,234');
+    assert.equal(formatWholeQty(1234.5), '1,235');
+    assert.equal(formatWholeQty(9784.134), '9,784');
+    assert.equal(formatWholeQty(0), '0');
+    assert.equal(formatWholeQty(null), '—');
+    assert.equal(formatWholeQty(10.4 + 10.4), '21', 'Rounding happens after sum, not before');
+
+    const g73Db = initDatabase(':memory:');
+    g73Db
+      .prepare(
+        `INSERT INTO users (id, username, full_name, email, password_hash, role, allowed_sectors, is_active, created_at)
+         VALUES (1, 'admin', 'مدير النظام', 'admin@test.local', 'hash', 'admin', '["ALL"]', 1, '2026-11-15T00:00:00.000Z')`
+      )
+      .run();
+    const adminUser: UserProfile = {
+      id: 1,
+      username: 'admin',
+      fullName: 'مدير النظام',
+      email: 'admin@test.local',
+      role: 'admin',
+      allowedSectors: ['ALL'],
+      isActive: true,
+      createdAt: '',
+    };
+
+    const g73Wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'اسم القطاع'],
+        ['DS', 'التوريد المباشر'],
+        ['CS', 'التوريد المركزي'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 10000],
+        ['التوريد المركزي', 10000],
+      ]),
+      'أهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الإدارة', 'القطاع', 'اسم المشرف'],
+        ['C-1', 'سلسلة مباشر', 'إدارة مباشر', 'التوريد المباشر', 'محمد مجدي'],
+        ['C-2', 'سلسلة مركزي', 'إدارة مركزي', 'التوريد المركزي', 'كمال رضا'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'القطاع', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+        ['B-1', 'فرع مباشر', 'C-1', 'سلسلة مباشر', 'التوريد المباشر', 'R-ACTIVE', 'مندوب نشط', 'محمد مجدي', 0],
+        ['B-2', 'فرع مركزي', 'C-2', 'سلسلة مركزي', 'التوريد المركزي', 'R-MOVED', 'مندوب منقول', 'كمال رضا', 0],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    // Active roster: R-ACTIVE in التوريد المباشر, R-MOVED now in التوريد المركزي, R-OLD NOT in roster at all!
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف'],
+        ['R-ACTIVE', 'مندوب نشط', 'التوريد المباشر', 'محمد مجدي'],
+        ['R-MOVED', 'مندوب منقول', 'التوريد المركزي', 'كمال رضا'],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل'],
+        ['ITM-D', 'صنف عشري', 'صناعى', 'بسكويت'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم المستخدم', 'الصلاحيات'],
+        ['admin', 'الكل'],
+      ]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['B-1', 'C-1', '2026-12-01', 'R-ACTIVE', 0, 100],
+      ]),
+      'VF05N (2)'
+    );
+    // Historical Zsales_Price has decimal quantities AND sales from R-ACTIVE, R-OLD (departed), and R-MOVED (now in Central Supply)
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['2026-12-01', 'C-1', 'ITM-D', 'R-ACTIVE', 10.4, 0, 104],
+        ['2026-12-01', 'C-1', 'ITM-D', 'R-OLD', 10.4, 0, 104],
+        ['2026-12-01', 'C-1', 'ITM-D', 'R-MOVED', 5.4, 0, 54],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      g73Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مندوب مبيعات', 'R-OLD', 'مندوب مغادر', 'بسكويت', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'SUP-1', 'محمد مجدي', 'بسكويت', 0],
+      ]),
+      'اهداف الفئات'
+    );
+
+    const g73Report = validateExcelBuffer(
+      XLSX.write(g73Wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Group73_WholeQty_ActiveReps.xlsx'
+    );
+    assert.equal(g73Report.canCommit, true, `Group 73 errors: ${JSON.stringify(g73Report.errors)}`);
+    commitValidatedImport(g73Db, g73Report.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+    const g73Comp = createCompetition(
+      g73Db,
+      { id: 1 },
+      {
+        name: 'مسابقة الكميات الصحيحة والمناديب النشطين 73',
+        items: [{ itemCode: 'ITM-D', itemName: 'صنف عشري', equivalentFactor: 1, itemGroup: 1 }],
+      }
+    );
+
+    // Filter to Direct Supply
+    const g73Direct = getCompetitionAnalytics(g73Db, adminUser, g73Comp.id, { sector: 'التوريد المباشر' });
+    const directRepCodes = g73Direct.participants
+      .filter((p) => p.roleKind === 'sales_rep')
+      .map((p) => p.employeeCode);
+    assert.deepEqual(directRepCodes, ['R-ACTIVE'], 'Only active rep R-ACTIVE must appear in Direct Supply table (exclude R-OLD & transferred R-MOVED)');
+    // Historical sales of R-OLD (10.4) & R-MOVED (5.4) remain intact inside sector total with decimal precision!
+    assert.equal(g73Direct.summary.totalStandardSoldQty, 26.2, 'Exact decimal sum preserved internally: 10.4 + 10.4 + 5.4 = 26.2');
+    assert.equal(formatWholeQty(g73Direct.summary.totalStandardSoldQty), '26', 'Displayed as whole integer without decimals');
+
+    // Across ALL sectors: R-OLD never appears; R-MOVED appears ONLY in its current sector (التوريد المركزي)
+    const g73All = getCompetitionAnalytics(g73Db, adminUser, g73Comp.id, { sector: 'ALL' });
+    const allRepEntries = g73All.participants
+      .filter((p) => p.roleKind === 'sales_rep')
+      .map((p) => `${p.sectorName}::${p.employeeCode}`);
+    assert.equal(allRepEntries.includes('التوريد المباشر::R-ACTIVE'), true);
+    assert.equal(allRepEntries.includes('التوريد المركزي::R-MOVED'), true);
+    assert.equal(allRepEntries.includes('التوريد المباشر::R-MOVED'), false, 'Transferred rep must NOT appear in old sector');
+    assert.equal(allRepEntries.some((e) => e.endsWith('::R-OLD')), false, 'Departed rep must NOT appear anywhere in competitions table');
+
+    g73Db.close();
+  }
+
+  // Group 74: Sales rep definition table `حالة المندوب` Fail-Closed filtering in competitions
+  // Verifies:
+  // 1. Only reps with normalized status === `نشط` appear in competitions participants.
+  // 2. `غير نشط` (including names like `- عقود`), empty status, unknown status, and missing rep codes are excluded (Fail-Closed).
+  // 3. Primary matching key normalizes `كود المندوب` (e.g. '00105' matches '105').
+  // 4. Historical sector totals remain intact from deduplicated `Zsales_Price` records.
+  // 5. Review counters (`inactiveRepCount`, `unknownRepStatusCount`, `unlistedRepCount`, `excludedRepCount`) respect RLS.
+  {
+    assert.equal(normalizeRepStatus('  نَشِط  '), 'نشط');
+    assert.equal(classifyRepStatus('نشط'), 'active');
+    assert.equal(classifyRepStatus('  نَشِط  '), 'active');
+    assert.equal(isActiveRepStatus('نشط'), true);
+    assert.equal(classifyRepStatus('غير نشط'), 'inactive');
+    assert.equal(classifyRepStatus('غير نشط - عقود'), 'inactive');
+    assert.equal(isActiveRepStatus('غير نشط'), false);
+    assert.equal(classifyRepStatus(''), 'unknown');
+    assert.equal(classifyRepStatus('   '), 'unknown');
+    assert.equal(classifyRepStatus('موقوف'), 'unknown');
+    assert.equal(isActiveRepStatus(''), false);
+    assert.equal(isActiveRepStatus('موقوف'), false);
+    assert.equal(classifyRepStatus(null), 'legacy_unset');
+    assert.equal(classifyRepStatus(undefined), 'legacy_unset');
+
+    const g74Db = initDatabase(':memory:');
+    g74Db
+      .prepare(
+        `INSERT INTO users (id, username, full_name, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
+         VALUES (1, 'admin', 'مدير النظام', 'admin', '[]', 'x', 0, 1, '2026-12-01T00:00:00.000Z')`
+      )
+      .run();
+    const adminUser = {
+      id: 1,
+      username: 'admin',
+      fullName: 'مدير النظام',
+      email: null,
+      role: 'admin' as const,
+      allowedSectors: [] as string[],
+      mustChangePassword: false,
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    const centralMgr = {
+      id: 2,
+      username: 'central',
+      fullName: 'مدير المركزي',
+      email: null,
+      role: 'sector_manager' as const,
+      allowedSectors: ['التوريد المركزي'],
+      mustChangePassword: false,
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const g74Wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'اسم القطاع'],
+        ['DS', 'التوريد المباشر'],
+        ['CS', 'التوريد المركزي'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 10000],
+        ['التوريد المركزي', 10000],
+      ]),
+      'أهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الإدارة', 'القطاع', 'اسم المشرف'],
+        ['C-1', 'سلسلة مباشر', 'إدارة مباشر', 'التوريد المباشر', 'محمد مجدي'],
+        ['C-2', 'سلسلة مركزي', 'إدارة مركزي', 'التوريد المركزي', 'كمال رضا'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'القطاع', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+        ['B-1', 'فرع مباشر', 'C-1', 'سلسلة مباشر', 'التوريد المباشر', '00105', 'علي محمود', 'محمد مجدي', 0],
+        ['B-2', 'فرع مركزي', 'C-2', 'سلسلة مركزي', 'التوريد المركزي', '201', 'مندوب مركزي', 'كمال رضا', 0],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    // Uses exact requested columns: كود المندوب، اسم المندوب، اسم القطاع، حالة المندوب
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'اسم القطاع', 'حالة المندوب'],
+        ['00105', 'علي محمود', 'التوريد المباشر', 'نشط'],
+        ['106', 'سالم أحمد', 'التوريد المباشر', '  نَشِط  '],
+        ['107', 'خالد إبراهيم', 'التوريد المباشر', 'غير نشط'],
+        ['108', 'أحمد حسن - عقود', 'التوريد المباشر', 'غير نشط'],
+        ['109', 'يوسف فارغ', 'التوريد المباشر', ''],
+        ['110', 'طارق موقوف', 'التوريد المباشر', 'موقوف'],
+        ['201', 'مندوب مركزي', 'التوريد المركزي', 'نشط'],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل'],
+        ['ITM-S', 'صنف حالة', 'صناعى', 'بسكويت'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم المستخدم', 'الصلاحيات'],
+        ['admin', 'الكل'],
+      ]),
+      'تعريف المستخدمين'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['B-1', 'C-1', '2026-12-01', '105', 0, 100],
+      ]),
+      'VF05N (2)'
+    );
+    // Zsales_Price uses '105' (no leading zeros) to verify code normalization against '00105'
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        ['2026-12-01', 'C-1', 'ITM-S', '105', 10, 0, 100],
+        ['2026-12-01', 'C-1', 'ITM-S', '106', 12, 0, 120],
+        ['2026-12-01', 'C-1', 'ITM-S', '107', 20, 0, 200],
+        ['2026-12-01', 'C-1', 'ITM-S', '108', 30, 0, 300],
+        ['2026-12-01', 'C-1', 'ITM-S', '109', 15, 0, 150],
+        ['2026-12-01', 'C-1', 'ITM-S', '110', 18, 0, 180],
+        ['2026-12-01', 'C-1', 'ITM-S', '999', 25, 0, 250],
+        ['2026-12-01', 'C-2', 'ITM-S', '201', 7, 0, 70],
+      ]),
+      'Zsales_Price (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      g74Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مندوب مبيعات', '107', 'خالد إبراهيم', 'بسكويت', 0],
+        ['التوريد المباشر', 'مندوب مبيعات', '108', 'أحمد حسن - عقود', 'بسكويت', 0],
+        ['التوريد المباشر', 'مندوب مبيعات', '109', 'يوسف فارغ', 'بسكويت', 0],
+        ['التوريد المباشر', 'مندوب مبيعات', '999', 'غير مدرج', 'بسكويت', 0],
+      ]),
+      'اهداف الفئات'
+    );
+
+    const g74Report = validateExcelBuffer(
+      XLSX.write(g74Wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Group74_RepStatus_FailClosed.xlsx'
+    );
+    assert.equal(g74Report.canCommit, true, `Group 74 errors: ${JSON.stringify(g74Report.errors)}`);
+    commitValidatedImport(g74Db, g74Report.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+    // Verify stored rep_status values in DB
+    const storedStatuses = g74Db
+      .prepare(`SELECT rep_code, rep_status FROM sales_reps ORDER BY rep_code`)
+      .all() as Array<{ rep_code: string; rep_status: string | null }>;
+    const statusByCode = new Map(storedStatuses.map((r) => [r.rep_code, r.rep_status]));
+    assert.equal(statusByCode.get('00105'), 'نشط');
+    assert.equal(statusByCode.get('106'), 'نشط');
+    assert.equal(statusByCode.get('107'), 'غير نشط');
+    assert.equal(statusByCode.get('108'), 'غير نشط');
+    assert.equal(statusByCode.get('109'), '');
+    assert.equal(statusByCode.get('110'), 'موقوف');
+
+    const g74Comp = createCompetition(
+      g74Db,
+      { id: 1 },
+      {
+        name: 'مسابقة تصفية حالة المندوب 74',
+        items: [{ itemCode: 'ITM-S', itemName: 'صنف حالة', equivalentFactor: 1, itemGroup: 1 }],
+      }
+    );
+
+    const g74Direct = getCompetitionAnalytics(g74Db, adminUser, g74Comp.id, { sector: 'التوريد المباشر' });
+    const g74DirectReps = g74Direct.participants
+      .filter((p) => p.roleKind === 'sales_rep')
+      .sort((a, b) => a.employeeCode.localeCompare(b.employeeCode));
+    assert.deepEqual(
+      g74DirectReps.map((p) => p.employeeCode),
+      ['00105', '106'],
+      'Only active reps (نشط) may appear; inactive, - عقود, blank, unknown, and unlisted reps must be excluded'
+    );
+    assert.equal(
+      g74DirectReps.find((p) => p.employeeCode === '00105')?.soldStandardQty,
+      10,
+      'Leading-zero code 00105 must match Zsales_Price rep 105'
+    );
+    assert.equal(
+      g74DirectReps.find((p) => p.employeeCode === '106')?.soldStandardQty,
+      12
+    );
+    // Historical sector total preserved intact: 10+12+20+30+15+18+25 = 130
+    assert.equal(g74Direct.summary.totalStandardSoldQty, 130, 'Historical Direct Supply sector total must remain intact');
+    assert.equal(g74Direct.attributionDiagnostics?.invariantOk, true);
+    assert.equal(g74Direct.attributionDiagnostics?.inactiveRepCount, 2, '107 and 108 counted as inactive');
+    assert.equal(g74Direct.attributionDiagnostics?.unknownRepStatusCount, 2, '109 (blank) and 110 (موقوف) counted as unknown status');
+    assert.equal(g74Direct.attributionDiagnostics?.unlistedRepCount, 1, '999 counted as unlisted');
+    assert.equal(g74Direct.attributionDiagnostics?.excludedRepCount, 5);
+
+    // RLS check: Central Supply manager sees only rep 201 and zero Direct Supply excluded counters
+    const g74Central = getCompetitionAnalytics(g74Db, centralMgr, g74Comp.id, { sector: 'ALL' });
+    assert.deepEqual(
+      g74Central.participants.filter((p) => p.roleKind === 'sales_rep').map((p) => p.employeeCode),
+      ['201']
+    );
+    assert.equal(g74Central.summary.totalStandardSoldQty, 7);
+    assert.equal(g74Central.attributionDiagnostics?.excludedRepCount, 0);
+
+    g74Db.close();
+  }
+
+  console.log('All Sales BI Engine tests PASSED (74/74 assertion groups verified).');
 }
 
 runTests();

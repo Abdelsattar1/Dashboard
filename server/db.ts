@@ -119,7 +119,8 @@ export function initDatabase(customPath?: string): Database.Database {
       rep_name TEXT NOT NULL,
       sector_name TEXT,
       supervisor_name TEXT,
-      monthly_target REAL NOT NULL DEFAULT 0
+      monthly_target REAL NOT NULL DEFAULT 0,
+      rep_status TEXT
     );
 
     CREATE TABLE IF NOT EXISTS items (
@@ -355,10 +356,13 @@ export function initDatabase(customPath?: string): Database.Database {
     db.exec(`ALTER TABLE branches ADD COLUMN period_key TEXT NOT NULL DEFAULT ''`);
   }
 
-  // Idempotent migration for existing SQLite databases missing monthly_target on sales_reps
+  // Idempotent migration for existing SQLite databases missing monthly_target / rep_status on sales_reps
   const repCols = db.prepare(`PRAGMA table_info(sales_reps)`).all() as Array<{ name: string }>;
   if (!repCols.some((c) => c.name === 'monthly_target')) {
     db.exec(`ALTER TABLE sales_reps ADD COLUMN monthly_target REAL NOT NULL DEFAULT 0`);
+  }
+  if (!repCols.some((c) => c.name === 'rep_status')) {
+    db.exec(`ALTER TABLE sales_reps ADD COLUMN rep_status TEXT`);
   }
 
   // Idempotent migration for existing SQLite databases missing sector classification columns on items

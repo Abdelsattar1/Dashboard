@@ -667,12 +667,56 @@ export interface CompetitionParticipantRow {
   achievedItems?: CompetitionParticipantItemBreakdown[];
 }
 
+export interface CompetitionSupervisorDiagnosticRow {
+  sectorName: string;
+  supervisorName: string;
+  branchCount: number;
+  mode: string;
+  soldStandardQty: number;
+}
+
+export interface CompetitionDirectSupplyManagerDiagnosticRow {
+  employeeName: string;
+  roleKind: 'sector_manager' | 'supervisor';
+  requiredClass: 'industrial' | 'commercial';
+  rawMatchedRowCount: number;
+  normalizedMatchedRowCount: number;
+  soldStandardQty: number;
+}
+
+export interface CompetitionAttributionDiagnostics {
+  rawTotalStandardQty: number;
+  uniqueSectorTotalStandardQty: number;
+  invariantOk: boolean;
+  sharedBranchCodes: string[];
+  unlinkedBranchCodes: string[];
+  sharedRecordCount: number;
+  unlinkedRecordCount: number;
+  sharedStandardQty: number;
+  unlinkedStandardQty: number;
+  sharedIndustrialQty: number;
+  sharedCommercialQty: number;
+  unlinkedIndustrialQty: number;
+  unlinkedCommercialQty: number;
+  centralSupplyUnclassifiedQty: number;
+  centralSupplyUnclassifiedCount: number;
+  directSupplyUnclassifiedQty?: number;
+  directSupplyUnclassifiedCount?: number;
+  excludedRepCount?: number;
+  inactiveRepCount?: number;
+  unknownRepStatusCount?: number;
+  unlistedRepCount?: number;
+  directSupplyManagers?: CompetitionDirectSupplyManagerDiagnosticRow[];
+  supervisors: CompetitionSupervisorDiagnosticRow[];
+}
+
 export interface CompetitionAnalyticsResponse {
   competition: CompetitionSummary | null;
   competitions: CompetitionSummary[];
   catalogItems: CompetitionCatalogItem[];
   participants: CompetitionParticipantRow[];
   availableSectors?: string[];
+  attributionDiagnostics?: CompetitionAttributionDiagnostics;
   groupDefinitions?: {
     group1Label: string;
     group2Label: string;

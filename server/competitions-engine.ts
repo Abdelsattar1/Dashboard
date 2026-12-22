@@ -2,7 +2,9 @@ import type Database from 'better-sqlite3';
 import type {
   ClassAType,
   CompetitionAnalyticsResponse,
+  CompetitionAttributionDiagnostics,
   CompetitionCatalogItem,
+  CompetitionDirectSupplyManagerDiagnosticRow,
   CompetitionExtraGroupDefinition,
   CompetitionExtraGroupMetric,
   CompetitionExtraGroupSummary,
@@ -30,8 +32,9 @@ import {
   resolveDepartmentManagerSectorsWithRules,
 } from '../src/utils/dept-manager-rules.ts';
 import {
+  classifyRepStatus,
+  classifySupervisorItemClassExclusive,
   isMeaningfulSupervisorName,
-  matchesSupervisorItemClass,
   resolveSupervisorAttributionRule,
 } from '../src/utils/supervisor-rules.ts';
 
@@ -712,6 +715,7 @@ export function getCompetitionAnalytics(
   const batchId = getActiveBatchId(db);
 
   const sectorSet = new Set<string>(user.role === 'admin' ? ORIGINAL_SECTORS : authorizedSectors);
+  const activeDbSectorsSet = new Set<string>();
   if (batchId) {
     const batchSectors = db
       .prepare(`SELECT DISTINCT sector_name FROM sectors WHERE batch_id = ?`)
@@ -719,6 +723,7 @@ export function getCompetitionAnalytics(
     for (const bs of batchSectors) {
       const canon = canonicalizeSectorName(bs.sector_name);
       if (!canon) continue;
+      activeDbSectorsSet.add(canon);
       if (user.role === 'admin' || authorizedSectors.includes(canon)) {
         sectorSet.add(canon);
       }
@@ -899,11 +904,17 @@ export function getCompetitionAnalytics(
   // Load hierarchy metadata from active batch (strictly sector-aware)
   const repRows = db
     .prepare(
-      `SELECT rep_code, rep_name, COALESCE(sector_name, '') AS sector_name, COALESCE(supervisor_name, '') AS supervisor_name
+      `SELECT rep_code, rep_name, COALESCE(sector_name, '') AS sector_name, COALESCE(supervisor_name, '') AS supervisor_name, rep_status
        FROM sales_reps
        WHERE batch_id = ?`
     )
-    .all(batchId) as Array<{ rep_code: string; rep_name: string; sector_name: string; supervisor_name: string }>;
+    .all(batchId) as Array<{
+    rep_code: string;
+    rep_name: string;
+    sector_name: string;
+    supervisor_name: string;
+    rep_status: string | null;
+  }>;
 
   const repBySecExact = new Map<string, (typeof repRows)[number]>();
   const repBySecTrimmed = new Map<string, (typeof repRows)[number]>();
@@ -1029,13 +1040,22 @@ export function getCompetitionAnalytics(
 
   const rawBranchRows = db
     .prepare(
-      `SELECT COALESCE(branch_code, '') AS branch_code, sector_name, COALESCE(rep_code, '') AS rep_code, COALESCE(supervisor_name, '') AS supervisor_name, COALESCE(period_key, '') AS period_key
+      `SELECT
+        COALESCE(branch_code, '') AS branch_code,
+        sector_name,
+        COALESCE(chain_code, '') AS chain_code,
+        COALESCE(chain_name, '') AS chain_name,
+        COALESCE(rep_code, '') AS rep_code,
+        COALESCE(supervisor_name, '') AS supervisor_name,
+        COALESCE(period_key, '') AS period_key
        FROM branches
        WHERE batch_id = ?`
     )
     .all(batchId) as Array<{
     branch_code: string;
     sector_name: string;
+    chain_code: string;
+    chain_name: string;
     rep_code: string;
     supervisor_name: string;
     period_key: string;
@@ -1077,9 +1097,47 @@ export function getCompetitionAnalytics(
   const compBranchByTrimmed = new Map<string, (typeof rawBranchRows)[number]>();
   const branchSupRepsMap = new Map<string, Set<string>>();
   const branchSupByRepMap = new Map<string, string>();
+  // Detect distinct (chain_code / normalized chain_name / branch_code) -> Set<normalizedSupervisorName>
+  // from `branches` (`تعريف الفروع و الاهداف`).
+  // Multiple branches under the same chain & supervisor collapse to size === 1 (zero double counting).
+  // Chains/branches assigned to >1 distinct supervisor have size > 1 and are flagged as shared/conflicting.
+  const branchSupsBySecCode = new Map<string, Set<string>>();
+  const chainCodeSupsBySec = new Map<string, Set<string>>();
+  const chainNameSupsBySec = new Map<string, Set<string>>();
+  for (const b of rawBranchRows) {
+    const sec = canonicalizeSectorName(b.sector_name);
+    if (!sec || !isMeaningfulSupervisorName(b.supervisor_name)) continue;
+    const supNorm = normalizeArabicName(b.supervisor_name);
+
+    const canonB = canonicalCompareCode(normalizeCode(b.branch_code) || String(b.branch_code || '').trim());
+    if (canonB) {
+      const k = `${sec}::${canonB}`;
+      const set = branchSupsBySecCode.get(k) ?? new Set<string>();
+      set.add(supNorm);
+      branchSupsBySecCode.set(k, set);
+    }
+
+    const canonChainCode = canonicalCompareCode(normalizeCode(b.chain_code) || String(b.chain_code || '').trim());
+    if (canonChainCode) {
+      const ck = `${sec}::${canonChainCode}`;
+      const cSet = chainCodeSupsBySec.get(ck) ?? new Set<string>();
+      cSet.add(supNorm);
+      chainCodeSupsBySec.set(ck, cSet);
+    }
+
+    const normChainName = normalizeArabicName(b.chain_name);
+    if (normChainName) {
+      const nk = `${sec}::${normChainName}`;
+      const nSet = chainNameSupsBySec.get(nk) ?? new Set<string>();
+      nSet.add(supNorm);
+      chainNameSupsBySec.set(nk, nSet);
+    }
+  }
+  const supDefinedBranchSets = new Map<string, Set<string>>(); // `${sec}::${supNorm}` -> unique assigned branch codes
   for (const b of branchRows) {
     const sec = canonicalizeSectorName(b.sector_name);
     const exactB = normalizeCode(b.branch_code) || String(b.branch_code || '').trim();
+    const canonB = canonicalCompareCode(exactB);
     if (exactB) {
       const trimB = stripLeadingZeros(exactB);
       if (!compBranchByExact.has(exactB)) compBranchByExact.set(exactB, b);
@@ -1092,11 +1150,16 @@ export function getCompetitionAnalytics(
       }
     }
     const supClean = b.supervisor_name.trim();
-    const supNorm = normalizeArabic(supClean);
+    const supNorm = normalizeArabicName(supClean);
     const repDef = resolveRep(b.rep_code, sec);
     const repKey = normalizeCode(repDef?.rep_code || b.rep_code);
     if (sec && supNorm && supClean !== 'غير محدد') {
       const k = `${sec}::${supNorm}`;
+      if (canonB && (branchSupsBySecCode.get(`${sec}::${canonB}`)?.size ?? 0) === 1) {
+        const bSet = supDefinedBranchSets.get(k) ?? new Set<string>();
+        bSet.add(canonB);
+        supDefinedBranchSets.set(k, bSet);
+      }
       const set = branchSupRepsMap.get(k) ?? new Set<string>();
       if (repKey) {
         set.add(repKey);
@@ -1290,6 +1353,27 @@ export function getCompetitionAnalytics(
   const sectorClassItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
 
   const activeRepsBySector = new Map<string, Map<string, { repCode: string; repName: string }>>();
+  const DIRECT_SUPPLY_CANON = 'التوريد المباشر';
+  const CENTRAL_SUPPLY_CANON = 'التوريد المركزي';
+  const rawTotalBySector = new Map<string, number>();
+  const sharedBranchCodesSet = new Set<string>();
+  const unlinkedBranchCodesSet = new Set<string>();
+  let sharedRecordCount = 0;
+  let unlinkedRecordCount = 0;
+  let sharedStandardQty = 0;
+  let sharedIndustrialQty = 0;
+  let sharedCommercialQty = 0;
+  let unlinkedStandardQty = 0;
+  let unlinkedIndustrialQty = 0;
+  let unlinkedCommercialQty = 0;
+  let centralSupplyUnclassifiedQty = 0;
+  let centralSupplyUnclassifiedCount = 0;
+  let directSupplyUnclassifiedQty = 0;
+  let directSupplyUnclassifiedCount = 0;
+  let directIndRawMatchCount = 0;
+  let directIndNormMatchCount = 0;
+  let directComRawMatchCount = 0;
+  let directComNormMatchCount = 0;
 
   for (const r of zsalesRows) {
     const sec = canonicalizeSectorName(r.sector_name);
@@ -1364,22 +1448,45 @@ export function getCompetitionAnalytics(
 
     addSplitBucket(sectorSplitMap, sec, indAdd, comAdd, stdQty);
     addSplitBucket(sectorCatSplitMap, `${sec}::${normSectorCat}`, indAdd, comAdd, stdQty);
+    rawTotalBySector.set(sec, (rawTotalBySector.get(sec) ?? 0) + stdQty);
 
     addItemBreakdownBucket(sectorItemsMap, sec, sec, breakdownRule, rawQty, stdQty);
     addItemBreakdownBucket(sectorCatItemsMap, `${sec}::${normSectorCat}`, sec, breakdownRule, rawQty, stdQty);
 
+    // Mutually-exclusive pre-aggregation classification (zero overlap, zero silent drop)
     const itemClsInput = {
       chainsCategory: itemMeta?.chainsCategory,
       categoryName: itemMeta?.categoryName,
       classAType,
     };
-    if (matchesSupervisorItemClass(itemClsInput, 'industrial')) {
+    const exclusiveClass = classifySupervisorItemClassExclusive(itemClsInput);
+    if (sec === DIRECT_SUPPLY_CANON) {
+      const rawChainsText = itemMeta?.chainsCategory || '';
+      const rawCatText = itemMeta?.categoryName || '';
+      if (rawChainsText.includes('صناعي') || rawCatText.includes('صناعي')) {
+        directIndRawMatchCount += 1;
+      }
+      if (rawChainsText.includes('تجاري') || rawCatText.includes('تجاري')) {
+        directComRawMatchCount += 1;
+      }
+      if (exclusiveClass === 'industrial') {
+        directIndNormMatchCount += 1;
+      } else if (exclusiveClass === 'commercial') {
+        directComNormMatchCount += 1;
+      }
+    }
+    if (exclusiveClass === 'industrial') {
       addSplitBucket(sectorClassSplitMap, `${sec}::industrial`, indAdd, comAdd, stdQty);
       addItemBreakdownBucket(sectorClassItemsMap, `${sec}::industrial`, sec, breakdownRule, rawQty, stdQty);
-    }
-    if (matchesSupervisorItemClass(itemClsInput, 'commercial')) {
+    } else if (exclusiveClass === 'commercial') {
       addSplitBucket(sectorClassSplitMap, `${sec}::commercial`, indAdd, comAdd, stdQty);
       addItemBreakdownBucket(sectorClassItemsMap, `${sec}::commercial`, sec, breakdownRule, rawQty, stdQty);
+    } else if (sec === CENTRAL_SUPPLY_CANON) {
+      centralSupplyUnclassifiedQty += stdQty;
+      centralSupplyUnclassifiedCount += 1;
+    } else if (sec === DIRECT_SUPPLY_CANON) {
+      directSupplyUnclassifiedQty += stdQty;
+      directSupplyUnclassifiedCount += 1;
     }
 
     if (repKey) {
@@ -1437,8 +1544,50 @@ export function getCompetitionAnalytics(
       rawRepSup ||
       (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '') ||
       (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '');
-    const branchSupNorm = isMeaningfulSupervisorName(rawBranchSup) ? normalizeArabicName(rawBranchSup) : '';
-    if (branchSupNorm) {
+    const canonBranchCode = canonicalCompareCode(normBranchCode);
+    const branchAssignedSups = canonBranchCode ? branchSupsBySecCode.get(`${sec}::${canonBranchCode}`) : undefined;
+    const isSharedBranch = Boolean(branchAssignedSups && branchAssignedSups.size > 1);
+    const branchSupNorm =
+      !isSharedBranch && isMeaningfulSupervisorName(rawBranchSup) ? normalizeArabicName(rawBranchSup) : '';
+
+    if (sec === DIRECT_SUPPLY_CANON) {
+      // Priority for Zsales_Price (which lacks VF05N branch codes):
+      // 1. كود الادارة (`payer_code` -> `branches.chain_code`, canonicalized)
+      // 2. اسم الادارة المطبّع (`chain_name` -> `branches.chain_name`, normalized via `normalizeArabicName`)
+      // 3. كود الفرع (`branch_code`, only if present and chain didn't match)
+      const canonChainCode = canonicalCompareCode(normPayer);
+      const normChainNameKey = normalizeArabicName(r.chain_name || effPeriodChain?.chainName || chainDef?.chain_name || '');
+      const chainCodeMatch = canonChainCode ? chainCodeSupsBySec.get(`${sec}::${canonChainCode}`) : undefined;
+      const chainNameMatch =
+        !chainCodeMatch && normChainNameKey ? chainNameSupsBySec.get(`${sec}::${normChainNameKey}`) : undefined;
+      const fallbackBranchMatch = !chainCodeMatch && !chainNameMatch ? branchAssignedSups : undefined;
+      const directMatchedSups = chainCodeMatch ?? chainNameMatch ?? fallbackBranchMatch;
+      const entityLabel =
+        (chainCodeMatch ? normPayer || canonChainCode : '') ||
+        (chainNameMatch ? (r.chain_name || effPeriodChain?.chainName || '').trim() : '') ||
+        normBranchCode ||
+        normPayer ||
+        normChainNameKey ||
+        '(بدون كود إدارة)';
+
+      if (directMatchedSups && directMatchedSups.size > 1) {
+        sharedBranchCodesSet.add(entityLabel);
+        sharedRecordCount += 1;
+        sharedStandardQty += stdQty;
+        sharedIndustrialQty += indAdd;
+        sharedCommercialQty += comAdd;
+      } else if (directMatchedSups && directMatchedSups.size === 1) {
+        const [directSupNorm] = directMatchedSups;
+        addSplitBucket(branchSupSplitMap, `${sec}::${directSupNorm}`, indAdd, comAdd, stdQty);
+        addItemBreakdownBucket(branchSupItemsMap, `${sec}::${directSupNorm}`, sec, breakdownRule, rawQty, stdQty);
+      } else {
+        unlinkedBranchCodesSet.add(entityLabel);
+        unlinkedRecordCount += 1;
+        unlinkedStandardQty += stdQty;
+        unlinkedIndustrialQty += indAdd;
+        unlinkedCommercialQty += comAdd;
+      }
+    } else if (branchSupNorm) {
       addSplitBucket(branchSupSplitMap, `${sec}::${branchSupNorm}`, indAdd, comAdd, stdQty);
       addItemBreakdownBucket(branchSupItemsMap, `${sec}::${branchSupNorm}`, sec, breakdownRule, rawQty, stdQty);
     }
@@ -1497,11 +1646,65 @@ export function getCompetitionAnalytics(
     }
   };
 
+  const hasActiveRepRoster = repRows.length > 0;
+  const isSectorActiveInBatch = (sec: string): boolean =>
+    activeDbSectorsSet.size === 0 || activeDbSectorsSet.has(sec);
+  const findRosterRepInSector = (sec: string, rk: string): (typeof repRows)[number] | undefined => {
+    const exact = normalizeCode(rk);
+    if (!exact) return undefined;
+    const trimmed = stripLeadingZeros(exact);
+    return (
+      repBySecExact.get(`${sec}::${exact}`) ??
+      (trimmed ? repBySecTrimmed.get(`${sec}::${trimmed}`) : undefined)
+    );
+  };
+  const excludedInactiveRepKeysBySec = new Map<string, Set<string>>();
+  const excludedUnknownStatusRepKeysBySec = new Map<string, Set<string>>();
+  const excludedUnlistedRepKeysBySec = new Map<string, Set<string>>();
+  const recordExcludedRep = (
+    bucket: Map<string, Set<string>>,
+    sec: string,
+    rk: string
+  ) => {
+    if (!sec || !rk) return;
+    const key = canonicalCompareCode(rk) || rk;
+    const set = bucket.get(sec) ?? new Set<string>();
+    set.add(key);
+    bucket.set(sec, set);
+  };
+  const isRepAllowedInSector = (sec: string, rk: string): boolean => {
+    if (!isSectorActiveInBatch(sec)) return false;
+    if (!hasActiveRepRoster) return true;
+    const rosterRep = findRosterRepInSector(sec, rk);
+    if (!rosterRep) {
+      recordExcludedRep(excludedUnlistedRepKeysBySec, sec, rk);
+      return false;
+    }
+    const statusCls = classifyRepStatus(rosterRep.rep_status);
+    if (statusCls === 'active' || statusCls === 'legacy_unset') return true;
+    if (statusCls === 'inactive') {
+      recordExcludedRep(excludedInactiveRepKeysBySec, sec, rosterRep.rep_code || rk);
+    } else {
+      recordExcludedRep(excludedUnknownStatusRepKeysBySec, sec, rosterRep.rep_code || rk);
+    }
+    return false;
+  };
+
   for (const r of repRows) {
     const sec = canonicalizeSectorName(r.sector_name);
-    if (!sec || !authSet.has(sec)) continue;
+    if (!sec || !authSet.has(sec) || !isSectorActiveInBatch(sec)) continue;
     const rk = normalizeCode(r.rep_code);
     if (!rk) continue;
+    // Fail-Closed: exclude reps whose explicit `rep_status` is not «نشط» (keeps historical sales totals intact)
+    const statusCls = classifyRepStatus(r.rep_status);
+    if (statusCls !== 'active' && statusCls !== 'legacy_unset') {
+      if (statusCls === 'inactive') {
+        recordExcludedRep(excludedInactiveRepKeysBySec, sec, rk);
+      } else {
+        recordExcludedRep(excludedUnknownStatusRepKeysBySec, sec, rk);
+      }
+      continue;
+    }
     const dedupKey = `${sec}::${rk}`;
     if (repSeenBySec.has(dedupKey)) continue;
     const repName = r.rep_name.trim() || rk;
@@ -1519,8 +1722,11 @@ export function getCompetitionAnalytics(
     });
   }
   for (const [sec, map] of activeRepsBySector.entries()) {
-    if (!authSet.has(sec)) continue;
+    if (!authSet.has(sec) || !isSectorActiveInBatch(sec)) continue;
     for (const [rk, info] of map.entries()) {
+      // Exclude inactive/unknown-status/unlisted reps when an active `sales_reps` roster exists.
+      // Their historical sales remain intact inside `sales_records` and `sectorSplitMap` totals!
+      if (!isRepAllowedInSector(sec, rk)) continue;
       const dedupKey = `${sec}::${rk}`;
       if (repSeenBySec.has(dedupKey)) continue;
       markRepSeen(sec, rk, info.repName);
@@ -1550,10 +1756,12 @@ export function getCompetitionAnalytics(
     if (!sec && matchedRep?.sector_name) {
       sec = canonicalizeSectorName(matchedRep.sector_name);
     }
-    if (!sec || !authSet.has(sec)) continue;
+    if (!sec || !authSet.has(sec) || !isSectorActiveInBatch(sec)) continue;
     if (matchedRep && matchedRep.sector_name && canonicalizeSectorName(matchedRep.sector_name) !== sec) continue;
     const rk = matchedRep ? normalizeCode(matchedRep.rep_code) : rawCode || normName;
     if (!rk) continue;
+    // Skip inactive/unknown-status/unlisted reps from `category_targets` when an active `sales_reps` roster exists
+    if (!isRepAllowedInSector(sec, rk)) continue;
     const dedupKey = `${sec}::${rk}`;
     if (repSeenBySec.has(dedupKey)) continue;
     if (normName && repNormNamesBySec.get(sec)?.has(normName)) continue;
@@ -1930,6 +2138,21 @@ export function getCompetitionAnalytics(
   const assignedSecMgrFallbackKeys = new Set<string>();
   for (const mgr of secMgrMap.values()) {
     const mgrItems = new Map<string, CompetitionParticipantItemBreakdown>();
+    const attrRule = resolveSupervisorAttributionRule(mgr.sectorName, mgr.employeeName);
+
+    if (attrRule.mode === 'sector_class_filter' && attrRule.itemClass) {
+      // Strictly filter by mutually-exclusive item definition class (e.g. Direct Supply: حازم السيد=صناعي, محمد فؤاد=تجاري).
+      // Zero fallback to full sector/group total when no items match!
+      const clsKey = `${mgr.sectorName}::${attrRule.itemClass}`;
+      const c = sectorClassSplitMap.get(clsKey);
+      mgr.sold = c ? { ind: c.ind, com: c.com, total: c.total } : { ind: 0, com: 0, total: 0 };
+      mergeItemBreakdownMaps(mgrItems, sectorClassItemsMap.get(clsKey));
+      mgr.achievedItems = finalizeItemBreakdownList(mgrItems);
+      mgr.hasExplicitCategories = false;
+      mgr.assignedCats.clear();
+      continue;
+    }
+
     if (mgr.hasExplicitCategories) {
       const roleNorm = normalizeArabic(mgr.roleLabel);
       const sum: SplitBucket = { ind: 0, com: 0, total: 0 };
@@ -1947,7 +2170,8 @@ export function getCompetitionAnalytics(
         } else if (chainsBySector.get(mgr.sectorName)?.has(mgr.normName)) {
           bucket = chainCatSplitMap.get(`${mgr.sectorName}::${mgr.normName}::${normCat}`);
           itemBucket = chainCatItemsMap.get(`${mgr.sectorName}::${mgr.normName}::${normCat}`);
-        } else if (secMgrCatHasDeptChainAttr.get(groupCatKey)) {
+        } else if (secMgrCatHasDeptChainAttr.get(groupCatKey) || mgr.sectorName === DIRECT_SUPPLY_CANON) {
+          // Never fall back to full category/sector total for unattributed Direct Supply sector managers
           bucket = undefined;
           itemBucket = undefined;
         } else if (!assignedSecMgrFallbackKeys.has(groupCatKey)) {
@@ -1964,6 +2188,10 @@ export function getCompetitionAnalytics(
       }
       mgr.sold = sum;
       mgr.achievedItems = finalizeItemBreakdownList(mgrItems);
+    } else if (mgr.sectorName === DIRECT_SUPPLY_CANON) {
+      // Zero silent fallback to full Direct Supply sector total when no rule/categories match
+      mgr.sold = { ind: 0, com: 0, total: 0 };
+      mgr.achievedItems = [];
     } else {
       mgr.sold = sectorSplitMap.get(mgr.sectorName) ?? ZERO_SPLIT;
       mgr.achievedItems = finalizeItemBreakdownList(sectorItemsMap.get(mgr.sectorName) ?? new Map());
@@ -2883,12 +3111,100 @@ export function getCompetitionAnalytics(
     };
   });
 
+  let visibleRawTotalStandardQty = 0;
+  for (const sec of visibleSectors) {
+    visibleRawTotalStandardQty += rawTotalBySector.get(sec) ?? 0;
+  }
+  const roundedVisibleRawTotal = roundQty(visibleRawTotalStandardQty);
+  const directVisible = visibleSectorsSet.has(DIRECT_SUPPLY_CANON);
+  const centralVisible = visibleSectorsSet.has(CENTRAL_SUPPLY_CANON);
+  const supervisorDiagRows = Array.from(supMap.values())
+    .filter((sp) => isSectorVisible(sp.sectorName))
+    .map((sp) => {
+      const rule = resolveSupervisorAttributionRule(sp.sectorName, sp.employeeName);
+      const bCount = supDefinedBranchSets.get(`${sp.sectorName}::${sp.normName}`)?.size ?? 0;
+      return {
+        sectorName: sp.sectorName,
+        supervisorName: sp.employeeName,
+        branchCount: bCount,
+        mode: rule.mode,
+        soldStandardQty: roundQty(sp.sold.total),
+      };
+    });
+
+  const directSupplyManagerDiagRows: CompetitionDirectSupplyManagerDiagnosticRow[] = [];
+  if (directVisible) {
+    for (const sm of secMgrMap.values()) {
+      if (sm.sectorName !== DIRECT_SUPPLY_CANON) continue;
+      const rule = resolveSupervisorAttributionRule(sm.sectorName, sm.employeeName);
+      if (rule.mode !== 'sector_class_filter' || !rule.itemClass) continue;
+      directSupplyManagerDiagRows.push({
+        employeeName: sm.employeeName,
+        roleKind: 'sector_manager',
+        requiredClass: rule.itemClass,
+        rawMatchedRowCount: rule.itemClass === 'industrial' ? directIndRawMatchCount : directComRawMatchCount,
+        normalizedMatchedRowCount: rule.itemClass === 'industrial' ? directIndNormMatchCount : directComNormMatchCount,
+        soldStandardQty: roundQty(sm.sold.total),
+      });
+    }
+    for (const sp of supMap.values()) {
+      if (sp.sectorName !== DIRECT_SUPPLY_CANON) continue;
+      const rule = resolveSupervisorAttributionRule(sp.sectorName, sp.employeeName);
+      if (rule.mode !== 'sector_class_filter' || !rule.itemClass) continue;
+      directSupplyManagerDiagRows.push({
+        employeeName: sp.employeeName,
+        roleKind: 'supervisor',
+        requiredClass: rule.itemClass,
+        rawMatchedRowCount: rule.itemClass === 'industrial' ? directIndRawMatchCount : directComRawMatchCount,
+        normalizedMatchedRowCount: rule.itemClass === 'industrial' ? directIndNormMatchCount : directComNormMatchCount,
+        soldStandardQty: roundQty(sp.sold.total),
+      });
+    }
+  }
+
+  let inactiveRepCount = 0;
+  let unknownRepStatusCount = 0;
+  let unlistedRepCount = 0;
+  for (const sec of visibleSectors) {
+    inactiveRepCount += excludedInactiveRepKeysBySec.get(sec)?.size ?? 0;
+    unknownRepStatusCount += excludedUnknownStatusRepKeysBySec.get(sec)?.size ?? 0;
+    unlistedRepCount += excludedUnlistedRepKeysBySec.get(sec)?.size ?? 0;
+  }
+  const excludedRepCount = inactiveRepCount + unknownRepStatusCount + unlistedRepCount;
+
+  const attributionDiagnostics: CompetitionAttributionDiagnostics = {
+    rawTotalStandardQty: roundedVisibleRawTotal,
+    uniqueSectorTotalStandardQty: roundedSoldTotal,
+    invariantOk: Math.abs(roundedVisibleRawTotal - roundedSoldTotal) <= 0.01,
+    sharedBranchCodes: directVisible ? Array.from(sharedBranchCodesSet).sort() : [],
+    unlinkedBranchCodes: directVisible ? Array.from(unlinkedBranchCodesSet).sort() : [],
+    sharedRecordCount: directVisible ? sharedRecordCount : 0,
+    unlinkedRecordCount: directVisible ? unlinkedRecordCount : 0,
+    sharedStandardQty: directVisible ? roundQty(sharedStandardQty) : 0,
+    unlinkedStandardQty: directVisible ? roundQty(unlinkedStandardQty) : 0,
+    sharedIndustrialQty: directVisible ? roundQty(sharedIndustrialQty) : 0,
+    sharedCommercialQty: directVisible ? roundQty(sharedCommercialQty) : 0,
+    unlinkedIndustrialQty: directVisible ? roundQty(unlinkedIndustrialQty) : 0,
+    unlinkedCommercialQty: directVisible ? roundQty(unlinkedCommercialQty) : 0,
+    centralSupplyUnclassifiedQty: centralVisible ? roundQty(centralSupplyUnclassifiedQty) : 0,
+    centralSupplyUnclassifiedCount: centralVisible ? centralSupplyUnclassifiedCount : 0,
+    directSupplyUnclassifiedQty: directVisible ? roundQty(directSupplyUnclassifiedQty) : 0,
+    directSupplyUnclassifiedCount: directVisible ? directSupplyUnclassifiedCount : 0,
+    excludedRepCount,
+    inactiveRepCount,
+    unknownRepStatusCount,
+    unlistedRepCount,
+    directSupplyManagers: directSupplyManagerDiagRows,
+    supervisors: supervisorDiagRows,
+  };
+
   return {
     competition: selectedComp,
     competitions,
     catalogItems,
     participants,
     availableSectors,
+    attributionDiagnostics,
     groupDefinitions: {
       group1Label: primaryGroup1Label,
       group2Label: primaryGroup2Label,

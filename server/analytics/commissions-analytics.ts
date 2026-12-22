@@ -28,8 +28,8 @@ import {
   resolveDepartmentManagerSectorsWithRules,
 } from '../../src/utils/dept-manager-rules.ts';
 import {
+  classifySupervisorItemClassExclusive,
   isMeaningfulSupervisorName,
-  matchesSupervisorItemClass,
   resolveSupervisorAttributionRule,
 } from '../../src/utils/supervisor-rules.ts';
 import { parseSectorFilter } from '../../src/utils/sector-filter.ts';
@@ -412,6 +412,38 @@ export function getCommissionsAnalytics(
     const trimmed = stripLeadingZeros(exact);
     if (trimmed && !itemClassByTrimmed.has(trimmed)) itemClassByTrimmed.set(trimmed, entry);
   }
+  const branchSupsBySecCode = new Map<string, Set<string>>();
+  const chainCodeSupsBySec = new Map<string, Set<string>>();
+  const chainNameSupsBySec = new Map<string, Set<string>>();
+  for (const b of branchRows) {
+    const sec = canonicalizeSectorName(b.sector_name);
+    if (!sec || !isMeaningfulSupervisorName(b.supervisor_name)) continue;
+    const supNorm = normalizeArabicName(b.supervisor_name);
+
+    const canonB = canonicalCompareCode(normalizeCode(b.branch_code) || String(b.branch_code || '').trim());
+    if (canonB) {
+      const k = `${sec}::${canonB}`;
+      const set = branchSupsBySecCode.get(k) ?? new Set<string>();
+      set.add(supNorm);
+      branchSupsBySecCode.set(k, set);
+    }
+
+    const canonChainCode = canonicalCompareCode(normalizeCode(b.chain_code) || String(b.chain_code || '').trim());
+    if (canonChainCode) {
+      const ck = `${sec}::${canonChainCode}`;
+      const cSet = chainCodeSupsBySec.get(ck) ?? new Set<string>();
+      cSet.add(supNorm);
+      chainCodeSupsBySec.set(ck, cSet);
+    }
+
+    const normChainName = normalizeArabicName(b.chain_name);
+    if (normChainName) {
+      const nk = `${sec}::${normChainName}`;
+      const nSet = chainNameSupsBySec.get(nk) ?? new Set<string>();
+      nSet.add(supNorm);
+      chainNameSupsBySec.set(nk, nSet);
+    }
+  }
 
   // Query all scoped sales records (across all authorized sectors in date/source scope)
   const fullAuthScope = buildScopeFilter(user, { ...params, sector: 'ALL' }, activeBatch.id, 'sr', db);
@@ -499,14 +531,15 @@ export function getCommissionsAnalytics(
     const itemCls = normItemCode
       ? itemClassByExact.get(normItemCode) ?? itemClassByTrimmed.get(stripLeadingZeros(normItemCode))
       : undefined;
-    if (matchesSupervisorItemClass(itemCls, 'industrial')) {
+    // Mutually-exclusive pre-aggregation classification (zero overlap)
+    const exclusiveClass = classifySupervisorItemClassExclusive(itemCls);
+    if (exclusiveClass === 'industrial') {
       const k = `${sec}::industrial`;
       const b = sectorClassSalesMap.get(k) ?? { sales: 0, tax: 0 };
       b.sales += r.sales;
       b.tax += r.tax;
       sectorClassSalesMap.set(k, b);
-    }
-    if (matchesSupervisorItemClass(itemCls, 'commercial')) {
+    } else if (exclusiveClass === 'commercial') {
       const k = `${sec}::commercial`;
       const b = sectorClassSalesMap.get(k) ?? { sales: 0, tax: 0 };
       b.sales += r.sales;
@@ -552,15 +585,33 @@ export function getCommissionsAnalytics(
         : '') ||
       (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '') ||
       (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد' ? repDef.supervisor_name : '');
-    const strictBranchSup =
-      (effPeriodBranch?.supervisorName && isMeaningfulSupervisorName(effPeriodBranch.supervisorName)
-        ? effPeriodBranch.supervisorName
-        : '') ||
-      (branchDef && matchSec(branchDef.sector_name) && isMeaningfulSupervisorName(branchDef.supervisor_name)
-        ? branchDef.supervisor_name
-        : '') ||
-      (branchDef?.supervisor_name && isMeaningfulSupervisorName(branchDef.supervisor_name) ? branchDef.supervisor_name : '');
-    const branchSupNorm = normalizeArabicName(strictBranchSup);
+    const canonB = canonicalCompareCode(normalizeCode(r.branch_code) || String(r.branch_code || '').trim());
+    const canonChainCode = canonicalCompareCode(payerKey);
+    const normChainNameKey = normalizeArabicName(r.chain_name || effPeriodChain?.chainName || chainDef?.chain_name || '');
+    const chainCodeMatch = canonChainCode ? chainCodeSupsBySec.get(`${sec}::${canonChainCode}`) : undefined;
+    const chainNameMatch =
+      !chainCodeMatch && normChainNameKey ? chainNameSupsBySec.get(`${sec}::${normChainNameKey}`) : undefined;
+    const branchMatch = canonB ? branchSupsBySecCode.get(`${sec}::${canonB}`) : undefined;
+    const isDirectSupply = sec === canonicalizeSectorName('التوريد المباشر');
+    const directMatchedSups = isDirectSupply ? chainCodeMatch ?? chainNameMatch ?? branchMatch : undefined;
+    const branchSupNorm = isDirectSupply
+      ? directMatchedSups && directMatchedSups.size === 1
+        ? Array.from(directMatchedSups)[0]
+        : ''
+      : (() => {
+          const isSharedBranch = Boolean(branchMatch && branchMatch.size > 1);
+          const strictBranchSup =
+            (effPeriodBranch?.supervisorName && isMeaningfulSupervisorName(effPeriodBranch.supervisorName)
+              ? effPeriodBranch.supervisorName
+              : '') ||
+            (branchDef && matchSec(branchDef.sector_name) && isMeaningfulSupervisorName(branchDef.supervisor_name)
+              ? branchDef.supervisor_name
+              : '') ||
+            (branchDef?.supervisor_name && isMeaningfulSupervisorName(branchDef.supervisor_name)
+              ? branchDef.supervisor_name
+              : '');
+          return !isSharedBranch ? normalizeArabicName(strictBranchSup) : '';
+        })();
     if (branchSupNorm) {
       const bKey = `${sec}::${branchSupNorm}`;
       const bb = branchSupSalesMap.get(bKey) ?? { sales: 0, tax: 0 };
@@ -915,7 +966,11 @@ export function getCommissionsAnalytics(
     let totalTax = 0;
     const chainsSet = new Set<string>();
     for (const sec of effectiveSectors) {
-      const sb = sectorSalesMap.get(sec);
+      const attrRule = resolveSupervisorAttributionRule(sec, dm.employeeName);
+      const sb =
+        attrRule.mode === 'sector_class_filter' && attrRule.itemClass
+          ? sectorClassSalesMap.get(`${sec}::${attrRule.itemClass}`)
+          : sectorSalesMap.get(sec);
       if (sb) {
         totalSales += sb.sales;
         totalTax += sb.tax;

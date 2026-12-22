@@ -53,7 +53,14 @@ export interface StagedImportPayload {
     supervisorName: string;
     periodKey?: string;
   }>;
-  reps: Array<{ repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }>;
+  reps: Array<{
+    repCode: string;
+    repName: string;
+    sectorName: string;
+    supervisorName: string;
+    monthlyTarget: number;
+    repStatus?: string | null;
+  }>;
   items: Array<{
     itemCode: string;
     itemName: string;

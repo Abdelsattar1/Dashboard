@@ -134,13 +134,14 @@ export function commitValidatedImport(
       }
 
       const prevReps = db
-        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ?`)
         .all(prevBatch.id) as Array<{
         rep_code: string;
         rep_name: string;
         sector_name: string | null;
         supervisor_name: string | null;
         monthly_target: number;
+        rep_status: string | null;
       }>;
       for (const r of prevReps) {
         const key = normalizeCode(r.rep_code);
@@ -151,6 +152,7 @@ export function commitValidatedImport(
           sectorName: r.sector_name ? canonicalizeSectorName(r.sector_name) : '',
           supervisorName: r.supervisor_name || '',
           monthlyTarget: r.monthly_target,
+          repStatus: r.rep_status ?? null,
         });
       }
 
@@ -389,13 +391,14 @@ export function commitValidatedImport(
         supervisor_name: string;
       }>;
       const prevRepsRows = db
-        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ?`)
         .all(prevBatch.id) as Array<{
         rep_code: string;
         rep_name: string;
         sector_name: string | null;
         supervisor_name: string | null;
         monthly_target: number;
+        rep_status: string | null;
       }>;
       for (const c of prevChainsRows) {
         const cc = canonicalCompareCode(c.chain_code);
@@ -1004,10 +1007,18 @@ export function commitValidatedImport(
     }
 
     const insertRep = db.prepare(
-      `INSERT INTO sales_reps (batch_id, rep_code, rep_name, sector_name, supervisor_name, monthly_target) VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO sales_reps (batch_id, rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status) VALUES (?, ?, ?, ?, ?, ?, ?)`
     );
     for (const r of mergedReps) {
-      insertRep.run(batchId, r.repCode, r.repName, r.sectorName, r.supervisorName, r.monthlyTarget);
+      insertRep.run(
+        batchId,
+        r.repCode,
+        r.repName,
+        r.sectorName,
+        r.supervisorName,
+        r.monthlyTarget,
+        r.repStatus === undefined ? null : r.repStatus
+      );
     }
 
     const insertItem = db.prepare(

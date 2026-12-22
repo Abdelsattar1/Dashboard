@@ -34,7 +34,7 @@ import {
   type ExportColumn,
   type ExportRowData,
 } from '../utils/exporters';
-import { formatNum } from '../utils/format';
+import { formatNum, formatWholeQty } from '../utils/format';
 import { parseSectorFilter } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 
@@ -99,11 +99,20 @@ function prefixMetricLabel(prefix: string, groupLabel: string): string {
 }
 
 function formatQty(value: number | null | undefined): string {
+  return formatWholeQty(value);
+}
+
+function formatFactor(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return value.toLocaleString('en-US', {
     minimumFractionDigits: 0,
     maximumFractionDigits: 3,
   });
+}
+
+function roundWholeQty(val: number | null | undefined): number | null {
+  if (val === null || val === undefined || !Number.isFinite(val)) return null;
+  return Math.round(val);
 }
 
 function formatAchievement(pct: number | null | undefined): string {
@@ -1274,6 +1283,29 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       });
 
     const distinctRoles = new Set(filteredRows.map((r) => r.roleKind));
+    // Single Source of Truth: Supervisor rows are strictly for display/analysis and MUST NOT be summed as the sector total.
+    if (
+      !searchText.trim() &&
+      (roleFilter === 'supervisor' ||
+        roleFilter === 'department_manager' ||
+        roleFilter === 'sector_manager' ||
+        (distinctRoles.size === 1 && !distinctRoles.has('sales_rep')))
+    ) {
+      return {
+        industrialSoldQty: baseSectorSummary.totalIndustrialSoldQty,
+        commercialSoldQty: baseSectorSummary.totalCommercialSoldQty,
+        totalStandardSoldQty: baseSectorSummary.totalStandardSoldQty,
+        industrialTargetQty: baseSectorSummary.totalIndustrialTargetQty,
+        commercialTargetQty: baseSectorSummary.totalCommercialTargetQty,
+        totalTargetQty: baseSectorSummary.totalTargetQty,
+        industrialAchievementPct: baseSectorSummary.industrialAchievementPct,
+        commercialAchievementPct: baseSectorSummary.commercialAchievementPct,
+        overallAchievementPct: baseSectorSummary.overallAchievementPct,
+        extraGroups: baseSectorSummary.extraGroups,
+        isDeduplicated: true,
+      };
+    }
+
     if (roleFilter !== 'ALL' || distinctRoles.size <= 1) {
       let industrialSoldQty = 0;
       let commercialSoldQty = 0;
@@ -1477,13 +1509,13 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
     const extraSalesCols: ExportColumn[] = extraGroupDefs.map((def, idx) => ({
       header: prefixMetricLabel('مبيعات ', def.label),
       key: `extraSold_${idx}`,
-      type: 'qty',
+      type: 'integer',
       minWidth: 18,
     }));
     const extraTargetCols: ExportColumn[] = extraGroupDefs.map((def, idx) => ({
       header: prefixMetricLabel('هدف ', def.label),
       key: `extraTarget_${idx}`,
-      type: 'qty',
+      type: 'integer',
       minWidth: 16,
     }));
     const extraAchCols: ExportColumn[] = extraGroupDefs.map((def, idx) => ({
@@ -1498,11 +1530,11 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       { header: 'المسمى الوظيفي / الدور', key: 'roleLabel', type: 'string', minWidth: 16 },
       { header: 'القطاع', key: 'sectorName', type: 'string', minWidth: 18 },
       { header: 'الكود', key: 'employeeCode', type: 'string', minWidth: 12 },
-      { header: colGroup1Sales, key: 'industrialSoldQty', type: 'qty', minWidth: 18 },
-      { header: colGroup2Sales, key: 'commercialSoldQty', type: 'qty', minWidth: 18 },
+      { header: colGroup1Sales, key: 'industrialSoldQty', type: 'integer', minWidth: 18 },
+      { header: colGroup2Sales, key: 'commercialSoldQty', type: 'integer', minWidth: 18 },
       ...extraSalesCols,
-      { header: colGroup1Target, key: 'industrialTargetQty', type: 'qty', minWidth: 16 },
-      { header: colGroup2Target, key: 'commercialTargetQty', type: 'qty', minWidth: 16 },
+      { header: colGroup1Target, key: 'industrialTargetQty', type: 'integer', minWidth: 16 },
+      { header: colGroup2Target, key: 'commercialTargetQty', type: 'integer', minWidth: 16 },
       ...extraTargetCols,
       { header: colGroup1Ach, key: 'industrialAchievementPct', type: 'percent', minWidth: 16 },
       { header: colGroup2Ach, key: 'commercialAchievementPct', type: 'percent', minWidth: 16 },
@@ -1519,10 +1551,10 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         roleLabel: r.roleLabel,
         sectorName: r.sectorName,
         employeeCode: r.employeeCode || '—',
-        industrialSoldQty: r.industrialApplicable === false ? null : r.industrialSoldQty,
-        commercialSoldQty: r.commercialApplicable === false ? null : r.commercialSoldQty,
-        industrialTargetQty: r.industrialApplicable === false ? null : r.industrialTargetQty,
-        commercialTargetQty: r.commercialApplicable === false ? null : r.commercialTargetQty,
+        industrialSoldQty: r.industrialApplicable === false ? null : roundWholeQty(r.industrialSoldQty),
+        commercialSoldQty: r.commercialApplicable === false ? null : roundWholeQty(r.commercialSoldQty),
+        industrialTargetQty: r.industrialApplicable === false ? null : roundWholeQty(r.industrialTargetQty),
+        commercialTargetQty: r.commercialApplicable === false ? null : roundWholeQty(r.commercialTargetQty),
         industrialAchievementPct: r.industrialApplicable === false ? null : r.industrialAchievementPct,
         commercialAchievementPct: r.commercialApplicable === false ? null : r.commercialAchievementPct,
         achievedItemsSummary:
@@ -1537,8 +1569,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       };
       extraGroupDefs.forEach((def, idx) => {
         const m = r.extraGroups?.find((eg) => eg.key === def.key);
-        rowObj[`extraSold_${idx}`] = m?.applicable ? m.soldQty : null;
-        rowObj[`extraTarget_${idx}`] = m?.applicable ? m.targetQty : null;
+        rowObj[`extraSold_${idx}`] = m?.applicable ? roundWholeQty(m.soldQty) : null;
+        rowObj[`extraTarget_${idx}`] = m?.applicable ? roundWholeQty(m.targetQty) : null;
         rowObj[`extraAch_${idx}`] = m?.applicable ? m.achievementPct : null;
       });
       return rowObj;
@@ -1554,18 +1586,18 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
               roleLabel: '',
               sectorName: '',
               employeeCode: '',
-              industrialSoldQty: exportTotals.industrialSoldQty,
-              commercialSoldQty: exportTotals.commercialSoldQty,
-              industrialTargetQty: exportTotals.industrialTargetQty,
-              commercialTargetQty: exportTotals.commercialTargetQty,
+              industrialSoldQty: roundWholeQty(exportTotals.industrialSoldQty),
+              commercialSoldQty: roundWholeQty(exportTotals.commercialSoldQty),
+              industrialTargetQty: roundWholeQty(exportTotals.industrialTargetQty),
+              commercialTargetQty: roundWholeQty(exportTotals.commercialTargetQty),
               industrialAchievementPct: exportTotals.industrialAchievementPct,
               commercialAchievementPct: exportTotals.commercialAchievementPct,
               achievedItemsSummary: '',
             };
             extraGroupDefs.forEach((def, idx) => {
               const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
-              tr[`extraSold_${idx}`] = m?.soldQty ?? 0;
-              tr[`extraTarget_${idx}`] = m?.targetQty ?? 0;
+              tr[`extraSold_${idx}`] = roundWholeQty(m?.soldQty ?? 0);
+              tr[`extraTarget_${idx}`] = roundWholeQty(m?.targetQty ?? 0);
               tr[`extraAch_${idx}`] = m?.achievementPct ?? null;
             });
             return tr;
@@ -1643,8 +1675,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         : 'لا توجد أصناف مختارة';
 
     const extraSummaryPairs = liveSummary.extraGroups.flatMap((eg) => [
-      { label: prefixMetricLabel('مبيعات ', eg.label), value: eg.soldQty, type: 'qty' as const },
-      { label: prefixMetricLabel('هدف ', eg.label), value: eg.targetQty, type: 'qty' as const },
+      { label: prefixMetricLabel('مبيعات ', eg.label), value: roundWholeQty(eg.soldQty), type: 'integer' as const },
+      { label: prefixMetricLabel('هدف ', eg.label), value: roundWholeQty(eg.targetQty), type: 'integer' as const },
       { label: prefixMetricLabel('نسبة تحقيق ', eg.label), value: eg.achievementPct, type: 'percent' as const },
     ]);
 
@@ -1658,11 +1690,11 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           summaryPairs: [
             { label: 'اسم المسابقة', value: competition.name, type: 'string' },
             { label: 'الأصناف المختارة بالمسابقة', value: liveSummary.totalSelectedItems, type: 'integer' },
-            { label: colGroup1Sales, value: liveSummary.totalIndustrialSoldQty, type: 'qty' },
-            { label: colGroup1Target, value: liveSummary.totalIndustrialTargetQty, type: 'qty' },
+            { label: colGroup1Sales, value: roundWholeQty(liveSummary.totalIndustrialSoldQty), type: 'integer' },
+            { label: colGroup1Target, value: roundWholeQty(liveSummary.totalIndustrialTargetQty), type: 'integer' },
             { label: colGroup1Ach, value: liveSummary.industrialAchievementPct, type: 'percent' },
-            { label: colGroup2Sales, value: liveSummary.totalCommercialSoldQty, type: 'qty' },
-            { label: colGroup2Target, value: liveSummary.totalCommercialTargetQty, type: 'qty' },
+            { label: colGroup2Sales, value: roundWholeQty(liveSummary.totalCommercialSoldQty), type: 'integer' },
+            { label: colGroup2Target, value: roundWholeQty(liveSummary.totalCommercialTargetQty), type: 'integer' },
             { label: colGroup2Ach, value: liveSummary.commercialAchievementPct, type: 'percent' },
             ...extraSummaryPairs,
           ],
@@ -2781,6 +2813,88 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
               </div>
             </div>
 
+            {data?.attributionDiagnostics &&
+              (data.attributionDiagnostics.sharedRecordCount > 0 ||
+                data.attributionDiagnostics.unlinkedRecordCount > 0 ||
+                data.attributionDiagnostics.centralSupplyUnclassifiedCount > 0 ||
+                (data.attributionDiagnostics.directSupplyUnclassifiedCount ?? 0) > 0 ||
+                (data.attributionDiagnostics.excludedRepCount ?? 0) > 0) && (
+                <div className="mx-5 my-3 px-3.5 py-2.5 rounded-lg border border-amber-200 bg-amber-50/90 text-amber-900 text-xs flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span className="font-semibold inline-flex items-center gap-1">
+                    <Info className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    تنبيه «غير مربوط / مشترك» (محسوب مرة واحدة في إجمالي القطاع بدون تكرار):
+                  </span>
+                  {data.attributionDiagnostics.sharedRecordCount > 0 && (
+                    <span>
+                      إدارات / فروع مشتركة:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.sharedBranchCodes.length)}
+                      </span>{' '}
+                      كيان /{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.sharedRecordCount)}
+                      </span>{' '}
+                      سجل ({formatQty(data.attributionDiagnostics.sharedStandardQty)})
+                    </span>
+                  )}
+                  {data.attributionDiagnostics.unlinkedRecordCount > 0 && (
+                    <span>
+                      إدارات / فروع غير مربوطة بمشرف:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.unlinkedBranchCodes.length)}
+                      </span>{' '}
+                      كيان /{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.unlinkedRecordCount)}
+                      </span>{' '}
+                      سجل ({formatQty(data.attributionDiagnostics.unlinkedStandardQty)})
+                    </span>
+                  )}
+                  {data.attributionDiagnostics.centralSupplyUnclassifiedCount > 0 && (
+                    <span>
+                      أصناف مركزي غير مصنّفة:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.centralSupplyUnclassifiedCount)}
+                      </span>{' '}
+                      سجل ({formatQty(data.attributionDiagnostics.centralSupplyUnclassifiedQty)})
+                    </span>
+                  )}
+                  {(data.attributionDiagnostics.directSupplyUnclassifiedCount ?? 0) > 0 && (
+                    <span>
+                      أصناف مباشر غير مصنّفة:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.directSupplyUnclassifiedCount ?? 0)}
+                      </span>{' '}
+                      سجل ({formatQty(data.attributionDiagnostics.directSupplyUnclassifiedQty ?? 0)})
+                    </span>
+                  )}
+                  {(data.attributionDiagnostics.inactiveRepCount ?? 0) > 0 && (
+                    <span>
+                      مناديب غير نشطين مستبعدون:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.inactiveRepCount ?? 0)}
+                      </span>
+                    </span>
+                  )}
+                  {(data.attributionDiagnostics.unknownRepStatusCount ?? 0) > 0 && (
+                    <span>
+                      مناديب بحالة فارغة/غير معروفة:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.unknownRepStatusCount ?? 0)}
+                      </span>
+                    </span>
+                  )}
+                  {(data.attributionDiagnostics.unlistedRepCount ?? 0) > 0 && (
+                    <span>
+                      مناديب غير مدرجين في جدول التعريف:{' '}
+                      <span className="font-num font-semibold">
+                        {formatNum(data.attributionDiagnostics.unlistedRepCount ?? 0)}
+                      </span>
+                    </span>
+                  )}
+                </div>
+              )}
+
             <div className="overflow-x-auto">
               <table className="w-full text-sm text-right">
                 <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
@@ -3221,7 +3335,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                             {formatQty(it.rawQty)}
                                           </td>
                                           <td className="py-1.5 px-3 font-num tabular-nums text-slate-600" dir="ltr">
-                                            ×{formatQty(it.equivalentFactor)}
+                                            ×{formatFactor(it.equivalentFactor)}
                                           </td>
                                             <td className="py-1.5 px-3 font-num tabular-nums font-semibold text-teal-800" dir="ltr">
                                               {formatQty(it.standardQty)}

@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS public.sales_reps (
   rep_name TEXT NOT NULL,
   sector_name TEXT,
   supervisor_name TEXT,
-  monthly_target DOUBLE PRECISION NOT NULL DEFAULT 0
+  monthly_target DOUBLE PRECISION NOT NULL DEFAULT 0,
+  rep_status TEXT
 );
 
 CREATE TABLE IF NOT EXISTS public.items (

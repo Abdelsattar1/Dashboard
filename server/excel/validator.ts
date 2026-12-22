@@ -56,6 +56,7 @@ import {
   saveStagedImport,
   type ParsedSalesRow,
 } from './staging-store.ts';
+import { normalizeRepStatus } from '../../src/utils/supervisor-rules.ts';
 
 export function validateExcelBuffer(
   buffer: Uint8Array | ArrayBuffer,
@@ -601,16 +602,33 @@ export function validateExcelBuffer(
   }
 
   // Parse Sales Reps (`تعريف مندوبى البيع`)
-  const repMap = new Map<string, { repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }>();
-  const repTrimmedMap = new Map<string, { repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }>();
-  const repsList: Array<{ repCode: string; repName: string; sectorName: string; supervisorName: string; monthlyTarget: number }> = [];
+  type ParsedRepEntry = {
+    repCode: string;
+    repName: string;
+    sectorName: string;
+    supervisorName: string;
+    monthlyTarget: number;
+    repStatus: string | null;
+  };
+  const repMap = new Map<string, ParsedRepEntry>();
+  const repTrimmedMap = new Map<string, ParsedRepEntry>();
+  const repsList: ParsedRepEntry[] = [];
   const repsTable = sheetTables.get('تعريف مندوبى البيع');
   if (repsTable) {
     const colCode = findColumnHeader(repsTable.headers, ['كود المندوب', 'Rep Code', 'Sales Employee', 'Sales Rep']);
     const colName = findColumnHeader(repsTable.headers, ['اسم المندوب', 'المندوب', 'Rep Name']);
-    const colSector = findColumnHeader(repsTable.headers, ['القطاع', 'Sector']);
+    const colSector = findColumnHeader(repsTable.headers, ['اسم القطاع', 'القطاع', 'Sector']);
     const colSup = findColumnHeader(repsTable.headers, ['اسم المشرف', 'المشرف', 'مدير المنطقة', 'Supervisor', 'مشرف']);
     const colTarget = findColumnHeader(repsTable.headers, ['إجمالى الهدف', 'اجمالي الهدف', 'هدف المندوب', 'الهدف', 'المستهدف', 'Target']);
+    const colStatus = findColumnHeader(repsTable.headers, [
+      'حالة المندوب',
+      'حاله المندوب',
+      'وضع المندوب',
+      'الحالة',
+      'الحاله',
+      'Rep Status',
+      'Status',
+    ]);
     const periodCols = findPeriodEffectiveColumns(repsTable.headers);
     const hasPeriodCols = Boolean(periodCols.colPeriod || periodCols.colEffectiveFrom);
 
@@ -630,8 +648,8 @@ export function validateExcelBuffer(
       const seenRepRowKeys = new Set<string>();
       const latestOrderByRep = new Map<string, string>();
       for (const row of repsTable.rows) {
-        const code = readCellAsCode(row[colCode]);
-        const name = readCellAsText(row[colName]);
+        const code = normalizeCode(readCellAsCode(row[colCode]));
+        const name = readCellAsText(row[colName]).replace(/\s+/g, ' ').trim();
         if (!code) continue;
         const { periodKey, effectiveFrom, effectiveTo } = extractPeriodEffectiveRange(row, periodCols);
         const rowUniqKey = `${canonicalCompareCode(code)}::${periodKey}::${effectiveFrom}::${effectiveTo}`;
@@ -641,12 +659,14 @@ export function validateExcelBuffer(
         }
         seenRepRowKeys.add(rowUniqKey);
 
-        const entry = {
+        const rawSector = colSector ? readCellAsText(row[colSector]).replace(/\s+/g, ' ').trim() : '';
+        const entry: ParsedRepEntry = {
           repCode: code,
           repName: name || code,
-          sectorName: colSector ? canonicalizeSectorName(readCellAsText(row[colSector])) : '',
-          supervisorName: colSup ? readCellAsText(row[colSup]) : '',
+          sectorName: rawSector ? canonicalizeSectorName(rawSector) : '',
+          supervisorName: colSup ? readCellAsText(row[colSup]).replace(/\s+/g, ' ').trim() : '',
           monthlyTarget: colTarget ? (readCellAsNumber(row[colTarget]) ?? 0) : 0,
+          repStatus: colStatus ? normalizeRepStatus(readCellAsText(row[colStatus])) : null,
         };
 
         periodHistoryEntries.push({
@@ -2428,13 +2448,14 @@ export function validateExcelBuffer(
           }
 
           const prevReps = db
-            .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+            .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ?`)
             .all(prevBatch.id) as Array<{
             rep_code: string;
             rep_name: string;
             sector_name: string | null;
             supervisor_name: string | null;
             monthly_target: number;
+            rep_status: string | null;
           }>;
           for (const r of prevReps) {
             addEffRep({
@@ -2443,6 +2464,7 @@ export function validateExcelBuffer(
               sectorName: r.sector_name ? canonicalizeSectorName(r.sector_name) : '',
               supervisorName: r.supervisor_name || '',
               monthlyTarget: Number(r.monthly_target || 0),
+              repStatus: r.rep_status ?? null,
             });
           }
 

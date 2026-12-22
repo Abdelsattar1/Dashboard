@@ -25,6 +25,15 @@ const DIRECT_SUPPLY_BRANCH_SUPERVISORS = new Set<string>([
   normalizeArabicName('محمد عبدالمحسن'),
 ]);
 
+const DIRECT_SUPPLY_INDUSTRIAL_MANAGERS = new Set<string>([
+  normalizeArabicName('حازم السيد'),
+]);
+
+const DIRECT_SUPPLY_COMMERCIAL_MANAGERS = new Set<string>([
+  normalizeArabicName('محمد فؤاد'),
+  normalizeArabicName('محمد فواد'),
+]);
+
 const ARMY_FULL_SECTOR_SUPERVISORS = new Set<string>([
   normalizeArabicName('كامل حسن'),
 ]);
@@ -48,8 +57,9 @@ const DEFAULT_RULE: SupervisorAttributionRule = { mode: 'default' };
  * `(sectorName, supervisorName)` using unified Arabic name normalization.
  *
  * Rules:
- * - Direct Supply (`التوريد المباشر`) — `محمد مجدي`, `محمد عبدالمحسن`:
- *   strictly bound to each supervisor's assigned branches, summing BOTH competition groups.
+ * - Direct Supply (`التوريد المباشر`):
+ *   - Supervisors `محمد مجدي`, `محمد عبدالمحسن`: strictly bound to assigned branches, summing BOTH groups.
+ *   - Sector managers: `حازم السيد` = «صناعي» only, `محمد فؤاد` = «تجاري» only (item definitions).
  * - Army (`الجيش`) — `كامل حسن` & Top Retail (`التوب ريتيل`) — `أحمد زينهم`:
  *   sector-level assignment covering BOTH competition groups across the entire sector.
  * - Central Supply (`التوريد المركزي`):
@@ -68,6 +78,22 @@ export function resolveSupervisorAttributionRule(
     return {
       mode: 'branch_assigned_both_groups',
       ruleLabel: 'مبيعات الفروع المعيّنة للمشرف (المجموعتان)',
+    };
+  }
+
+  if (secNorm === DIRECT_SUPPLY_NORM && DIRECT_SUPPLY_INDUSTRIAL_MANAGERS.has(supNorm)) {
+    return {
+      mode: 'sector_class_filter',
+      itemClass: 'industrial',
+      ruleLabel: 'أصناف صناعي فقط (تعريفات الأصناف)',
+    };
+  }
+
+  if (secNorm === DIRECT_SUPPLY_NORM && DIRECT_SUPPLY_COMMERCIAL_MANAGERS.has(supNorm)) {
+    return {
+      mode: 'sector_class_filter',
+      itemClass: 'commercial',
+      ruleLabel: 'أصناف تجاري فقط (تعريفات الأصناف)',
     };
   }
 
@@ -118,32 +144,84 @@ export interface ItemClassificationInput {
   classAType?: 'industrial' | 'commercial' | 'other' | null;
 }
 
+export type ExclusiveSupervisorItemClass = 'industrial' | 'commercial' | 'unclassified';
+
 /**
- * Determines whether an item matches Central Supply's «صناعي» or «تجاري» supervisor rules:
- * - For `industrial` (`كمال رضا`): prioritizes explicit `chains_category` classification («صناعي»/«تجاري»),
- *   falling back to `category_name` / `classAType`.
- * - For `commercial` (`أحمد سيد`): uses `تعريف الأصناف` (`category_name` / `classAType`).
+ * Mutually-exclusive pre-aggregation classifier for Central Supply items:
+ * 1. Explicit `chains_category` text containing «صناعي» or «تجاري» (normalized via `normalizeArabicName`).
+ * 2. Fallback to item definition `category_name` / `classAType` («صناعي» or «تجاري»).
+ * 3. Otherwise `'unclassified'` (counted in sector total, never duplicated or silently dropped).
+ *
+ * Guarantees: industrial + commercial + unclassified === 100% of Central Supply rows (zero overlap).
  */
-export function matchesSupervisorItemClass(
-  item: ItemClassificationInput | undefined,
-  requiredClass: SupervisorItemClassFilter
-): boolean {
-  if (!item) return false;
+export function classifySupervisorItemClassExclusive(
+  item: ItemClassificationInput | undefined
+): ExclusiveSupervisorItemClass {
+  if (!item) return 'unclassified';
+
+  const chainCls = classifyItemClassText(item.chainsCategory);
+  if (chainCls === 'industrial') return 'industrial';
+  if (chainCls === 'commercial') return 'commercial';
+
   const classA: 'industrial' | 'commercial' | 'other' =
     item.classAType === 'industrial' || item.classAType === 'commercial'
       ? item.classAType
       : classifyItemClassText(item.categoryName);
 
-  if (requiredClass === 'industrial') {
-    const chainCls = classifyItemClassText(item.chainsCategory);
-    if (chainCls !== 'other') return chainCls === 'industrial';
-    return classA === 'industrial';
-  }
+  if (classA === 'industrial') return 'industrial';
+  if (classA === 'commercial') return 'commercial';
+  return 'unclassified';
+}
 
-  return classA === 'commercial';
+/**
+ * Determines whether an item matches Central Supply's mutually-exclusive «صناعي» or «تجاري» bucket.
+ */
+export function matchesSupervisorItemClass(
+  item: ItemClassificationInput | undefined,
+  requiredClass: SupervisorItemClassFilter
+): boolean {
+  return classifySupervisorItemClassExclusive(item) === requiredClass;
 }
 
 export function isMeaningfulSupervisorName(name: string | null | undefined): boolean {
   const norm = normalizeArabicName(name);
   return Boolean(norm && norm !== normalizeArabicName('غير محدد') && norm !== '-');
 }
+
+const ACTIVE_REP_STATUS_NORM = normalizeArabicName('نشط');
+const INACTIVE_REP_STATUS_NORM = normalizeArabicName('غير نشط');
+
+export type RepStatusClassification = 'active' | 'inactive' | 'unknown' | 'legacy_unset';
+
+/**
+ * Normalizes a sales rep status string via `normalizeArabicName`.
+ */
+export function normalizeRepStatus(raw: string | null | undefined): string {
+  return normalizeArabicName(raw);
+}
+
+/**
+ * Classifies a `sales_reps.rep_status` value under strict Fail-Closed semantics:
+ * - `'active'`: normalized value strictly equals `نشط`
+ * - `'inactive'`: normalized value equals `غير نشط` (or starts with `غير نشط `)
+ * - `'unknown'`: empty string (column present, blank cell) or any unrecognized status text (excluded!)
+ * - `'legacy_unset'`: SQL `NULL` / `undefined` (legacy workbook imported without a `حالة المندوب` column)
+ */
+export function classifyRepStatus(raw: string | null | undefined): RepStatusClassification {
+  if (raw === null || raw === undefined) return 'legacy_unset';
+  const norm = normalizeRepStatus(raw);
+  if (!norm) return 'unknown';
+  if (norm === ACTIVE_REP_STATUS_NORM) return 'active';
+  if (norm === INACTIVE_REP_STATUS_NORM || norm.startsWith(`${INACTIVE_REP_STATUS_NORM} `)) {
+    return 'inactive';
+  }
+  return 'unknown';
+}
+
+/**
+ * Returns true ONLY when the normalized status explicitly equals `نشط`.
+ */
+export function isActiveRepStatus(raw: string | null | undefined): boolean {
+  return classifyRepStatus(raw) === 'active';
+}
+

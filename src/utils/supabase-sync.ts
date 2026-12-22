@@ -1437,7 +1437,7 @@ export async function syncSupabaseToLocalDb(
     supervisor_name: string;
     period_key?: string;
   }> = [];
-  let batchReps: Array<{ id: number; batch_id: number; rep_code: string; rep_name: string; sector_name: string | null; supervisor_name: string | null; monthly_target: number }> = [];
+  let batchReps: Array<{ id: number; batch_id: number; rep_code: string; rep_name: string; sector_name: string | null; supervisor_name: string | null; monthly_target: number; rep_status?: string | null }> = [];
   let batchItems: Array<{
     id: number;
     batch_id: number;
@@ -1915,10 +1915,19 @@ export async function syncSupabaseToLocalDb(
         }
 
         const insRep = db.prepare(
-          `INSERT INTO sales_reps (id, batch_id, rep_code, rep_name, sector_name, supervisor_name, monthly_target) VALUES (?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO sales_reps (id, batch_id, rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         );
         for (const r of batchReps) {
-          insRep.run(r.id, remoteBatch.id, r.rep_code, r.rep_name, r.sector_name, r.supervisor_name, r.monthly_target);
+          insRep.run(
+            r.id,
+            remoteBatch.id,
+            r.rep_code,
+            r.rep_name,
+            r.sector_name,
+            r.supervisor_name,
+            r.monthly_target,
+            r.rep_status ?? null
+          );
         }
 
         const insIt = db.prepare(
@@ -2144,7 +2153,7 @@ export async function supabasePushCommittedBatch(
     .prepare(`SELECT branch_code, branch_name, sector_name, branch_target, chain_code, chain_name, rep_code, rep_name, supervisor_name, period_key FROM branches WHERE batch_id = ?`)
     .all(localBatchId) as Array<Record<string, unknown>>;
   const reps = db
-    .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+    .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ?`)
     .all(localBatchId) as Array<Record<string, unknown>>;
   const items = db
     .prepare(`SELECT item_code, item_name, category_name, brand_name, unit_name, chains_category, army_category, top_retail_category FROM items WHERE batch_id = ?`)
@@ -2289,7 +2298,15 @@ export async function supabasePushCommittedBatch(
     reps.map((r): Record<string, unknown> => ({ ...r, batch_id: remoteBatchId })),
     (r) => String(r.rep_code || '')
   );
-  await upsertInChunks('sales_reps', upsertReps, 'rep_code');
+  try {
+    await upsertInChunks('sales_reps', upsertReps, 'rep_code');
+  } catch {
+    const legacyReps = dedupeByKey(
+      reps.map(({ rep_status: _rs, ...rest }): Record<string, unknown> => ({ ...rest, batch_id: remoteBatchId })),
+      (r) => String(r.rep_code || '')
+    );
+    await upsertInChunks('sales_reps', legacyReps, 'rep_code');
+  }
 
   const upsertItems = dedupeByKey(
     items.map((it): Record<string, unknown> => ({ ...it, batch_id: remoteBatchId })),

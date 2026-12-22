@@ -46,6 +46,7 @@ export interface AuditEffRep {
   sectorName: string;
   supervisorName: string;
   monthlyTarget: number;
+  repStatus?: string | null;
 }
 
 export interface AuditItemDef {
@@ -1363,13 +1364,14 @@ export function buildActiveBatchComprehensiveAudit(
   const effRepsMap = new Map<string, AuditEffRep>();
   const effRepsTrimmed = new Map<string, AuditEffRep>();
   const repRows = db
-    .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target FROM sales_reps WHERE batch_id = ?`)
+    .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ?`)
     .all(activeBatch.id) as Array<{
     rep_code: string;
     rep_name: string;
     sector_name: string | null;
     supervisor_name: string | null;
     monthly_target: number;
+    rep_status: string | null;
   }>;
   for (const r of repRows) {
     const code = normalizeCode(r.rep_code);
@@ -1380,6 +1382,7 @@ export function buildActiveBatchComprehensiveAudit(
       sectorName: r.sector_name ? canonicalizeSectorName(r.sector_name) : '',
       supervisorName: r.supervisor_name || '',
       monthlyTarget: Number(r.monthly_target || 0),
+      repStatus: r.rep_status ?? null,
     };
     effRepsMap.set(code, entry);
     const trimmed = canonicalCompareCode(code);
