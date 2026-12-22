@@ -21,6 +21,7 @@ import {
   extractMonthKey,
   loadEntityPeriodIndex,
   normalizeArabic,
+  normalizeArabicName,
   normalizeCode,
   stripLeadingZeros,
   type EntityPeriodHistoryEntry,
@@ -847,13 +848,13 @@ export function getDepartmentsChainsBreakdown(
   const supervisorTotals = new Map<string, number>();
   for (const c of chainMap.values()) {
     sectorTotals.set(c.sectorName, (sectorTotals.get(c.sectorName) ?? 0) + c.sales);
-    const normSup = normalizeArabic(c.supervisorName) || c.supervisorName;
+    const normSup = normalizeArabicName(c.supervisorName) || c.supervisorName;
     supervisorTotals.set(normSup, (supervisorTotals.get(normSup) ?? 0) + c.sales);
   }
 
   const result: DepartmentChainRow[] = Array.from(chainMap.values()).map((c) => {
     const secTotal = sectorTotals.get(c.sectorName) ?? 0;
-    const normSup = normalizeArabic(c.supervisorName) || c.supervisorName;
+    const normSup = normalizeArabicName(c.supervisorName) || c.supervisorName;
     const supTotal = supervisorTotals.get(normSup) ?? 0;
     return {
       chainCode: c.chainCode,
@@ -874,10 +875,12 @@ export function getDepartmentsChainsBreakdown(
 
   // Sort supervisors by total sales descending ('غير محدد' last), and chains within each supervisor by sales descending
   result.sort((a, b) => {
-    if (a.supervisorName !== b.supervisorName) {
+    const normA = normalizeArabicName(a.supervisorName) || a.supervisorName;
+    const normB = normalizeArabicName(b.supervisorName) || b.supervisorName;
+    if (normA !== normB) {
       if (a.supervisorName === 'غير محدد') return 1;
       if (b.supervisorName === 'غير محدد') return -1;
-      const supDiff = (supervisorTotals.get(b.supervisorName) ?? 0) - (supervisorTotals.get(a.supervisorName) ?? 0);
+      const supDiff = (supervisorTotals.get(normB) ?? 0) - (supervisorTotals.get(normA) ?? 0);
       if (supDiff !== 0) return supDiff;
       return a.supervisorName.localeCompare(b.supervisorName, 'ar');
     }

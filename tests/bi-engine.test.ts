@@ -20,6 +20,9 @@ import {
   getSavedCommissionRules,
   getSavedRepTargetMode,
   getTimelineSeries,
+  matchesSupervisorItemClass,
+  normalizeArabicName,
+  resolveSupervisorAttributionRule,
   resolveTargetPeriodKeyForWrite,
   saveCommissionRules,
   saveItemCategoryTargets,
@@ -4342,7 +4345,7 @@ function runTests() {
   );
   const topOutRes = getCompetitionAnalytics(topCompDb, adminUser, topCompWithOutCat.id, { sector: 'التوب ريتيل' });
   const zeinhomOut = topOutRes.participants.find((p) => p.roleKind === 'supervisor')!;
-  assert.equal(zeinhomOut.industrialSoldQty, 135, 'Out-of-category item TR-OUT-IND (ويفر) must NOT count toward أحمد زينهم');
+  assert.equal(zeinhomOut.industrialSoldQty, 235, 'أحمد زينهم in التوب ريتيل now gets full sector sales (both groups), including TR-OUT-IND');
   assert.equal(topOutRes.summary.totalIndustrialSoldQty, 235, 'Sector summary includes all selected competition items sold in التوب ريتيل');
 
   // =========================================================================
@@ -9430,7 +9433,303 @@ async function runAsyncReliabilityTests() {
     console.warn = origConsoleWarn;
   }
 
-  console.log('All Sales BI Engine tests PASSED (68/68 assertion groups verified).');
+  // =========================================================================
+  // 69. Unified Arabic Name Normalization (`normalizeArabicName`) &
+  //     Supervisor Attribution Rules Across All 4 Sectors / 6 Named Supervisors
+  //     (Direct Supply branch-assigned both groups, Army/Top Retail full sector
+  //      both groups, Central Supply industrial/commercial, unlinked/empty branch
+  //      Fail-Closed, commissions parity, RLS isolation, normalized sort parity)
+  // =========================================================================
+  {
+    // 69A. normalizeArabicName unit tests
+    assert.equal(normalizeArabicName('  أَحْمَدُ   سَيِّد  '), 'احمد سيد');
+    assert.equal(normalizeArabicName('إبراهيم\u200Bآدم'), 'ابراهيم ادم');
+    assert.equal(normalizeArabicName('محمد مجدى'), normalizeArabicName('محمد مجدي'));
+    assert.equal(normalizeArabicName('محمد\u00A0عبدالمحسن'), normalizeArabicName('  محمد   عبدالمحسن '));
+    assert.equal(normalizeArabicName('إدارة القاهرة الكبرى'), normalizeArabicName('اداره القاهره الكبري'));
+    assert.equal(normalizeArabicName('کمال رضا'), normalizeArabicName('كمال رضا'));
+    assert.equal(normalizeArabicName('مـحمد  سعيـد'), 'محمد سعيد');
+    assert.equal(normalizeArabicName(null), '');
+    assert.equal(normalizeArabicName(undefined), '');
+    assert.equal(normalizeArabicName('   '), '');
+
+    // 69B. Rule resolution scoping (never misfires in unrelated sectors)
+    assert.equal(resolveSupervisorAttributionRule('التوريد المباشر', 'محمد مجدى').mode, 'branch_assigned_both_groups');
+    assert.equal(resolveSupervisorAttributionRule('التوريد المباشر', '  محمد   عبدالمحسن ').mode, 'branch_assigned_both_groups');
+    assert.equal(resolveSupervisorAttributionRule('الجيش', 'كامل حسن').mode, 'full_sector_both_groups');
+    assert.equal(resolveSupervisorAttributionRule('التوب ريتيل', 'احمد زينهم').mode, 'full_sector_both_groups');
+    assert.equal(resolveSupervisorAttributionRule('التوريد المركزي', 'كمال رضا').mode, 'sector_class_filter');
+    assert.equal(resolveSupervisorAttributionRule('التوريد المركزي', 'كمال رضا').itemClass, 'industrial');
+    assert.equal(resolveSupervisorAttributionRule('التوريد المركزي', 'احمد سيد').mode, 'sector_class_filter');
+    assert.equal(resolveSupervisorAttributionRule('التوريد المركزي', 'احمد سيد').itemClass, 'commercial');
+    // Unrelated sector -> default
+    assert.equal(resolveSupervisorAttributionRule('التوب ريتيل', 'محمد مجدي').mode, 'default');
+    assert.equal(resolveSupervisorAttributionRule('الجيش', 'كمال رضا').mode, 'default');
+
+    // 69C. Item class matching helper
+    assert.equal(matchesSupervisorItemClass({ chainsCategory: 'صناعي - كيك', classAType: 'commercial' }, 'industrial'), true);
+    assert.equal(matchesSupervisorItemClass({ chainsCategory: 'تجاري - مشروبات', classAType: 'industrial' }, 'industrial'), false);
+    assert.equal(matchesSupervisorItemClass({ chainsCategory: 'بسكويت + حلويات', classAType: 'industrial' }, 'industrial'), true);
+    assert.equal(matchesSupervisorItemClass({ categoryName: 'تجارى', classAType: 'commercial' }, 'commercial'), true);
+    assert.equal(matchesSupervisorItemClass({ categoryName: 'صناعى', classAType: 'industrial' }, 'commercial'), false);
+    assert.equal(matchesSupervisorItemClass(undefined, 'industrial'), false);
+
+    // 69D. End-to-end runtime workbook across ALL 4 sectors & ALL 6 supervisors
+    const g69Db = initDatabase(':memory:');
+    g69Db
+      .prepare(
+        `INSERT INTO users (username, full_name, email, role, allowed_sectors, password_hash, created_at)
+         VALUES ('admin', 'مدير النظام', 'admin@test.com', 'admin', '[]', 'salt:hash', '2026-12-01T00:00:00Z')`
+      )
+      .run();
+    const adminUser: UserProfile = {
+      id: 1,
+      username: 'admin.g69',
+      fullName: 'مدير النظام',
+      email: null,
+      role: 'admin',
+      allowedSectors: ['الكل'],
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00Z',
+    };
+    const g69Wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود القطاع', 'القطاع'],
+        ['S1', 'التوريد المباشر'],
+        ['S2', 'التوريد المركزي'],
+        ['S3', 'التوب ريتيل'],
+        ['S4', 'الجيش'],
+      ]),
+      'القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'الهدف'],
+        ['التوريد المباشر', 200000],
+        ['التوريد المركزي', 200000],
+        ['التوب ريتيل', 200000],
+        ['الجيش', 200000],
+      ]),
+      'اهداف القطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود السلسلة', 'اسم السلسلة', 'الادارة', 'اسم المشرف', 'القطاع'],
+        ['D-C1', 'سلسلة مباشر 1', 'إدارة المباشر', 'محمد مجدى', 'التوريد المباشر'],
+        ['D-C2', 'سلسلة مباشر 2', 'إدارة المباشر', 'محمد عبدالمحسن', 'التوريد المباشر'],
+        ['C-C1', 'سلسلة مركزي 1', 'إدارة المركزي', 'كمال رضا', 'التوريد المركزي'],
+        ['T-C1', 'سلسلة توب 1', 'إدارة التوب', 'أحمد زينهم', 'التوب ريتيل'],
+        ['T-C2', 'سلسلة توب 2', 'إدارة التوب', '', 'التوب ريتيل'],
+        ['A-C1', 'سلسلة جيش 1', 'إدارة الجيش', 'كامل حسن', 'الجيش'],
+        ['A-C2', 'سلسلة جيش 2', 'إدارة الجيش', '', 'الجيش'],
+      ]),
+      'تعريف الادارات والقطاعات'
+    );
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['القطاع', 'كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'إجمالى الهدف'],
+        // Direct Supply: branch D-B1 -> محمد مجدي, branch D-B2 -> محمد عبدالمحسن, branch D-B3 -> empty supervisor (unlinked)
+        ['التوريد المباشر', 'D-B1', 'فرع مجدي', 'D-C1', 'سلسلة مباشر 1', 'RD1', 'مندوب مباشر 1', 'محمد مجدي', 50000],
+        ['التوريد المباشر', 'D-B2', 'فرع عبدالمحسن', 'D-C2', 'سلسلة مباشر 2', 'RD1', 'مندوب مباشر 1', 'محمد عبدالمحسن', 50000],
+        ['التوريد المباشر', 'D-B3', 'فرع بدون مشرف', 'D-C1', 'سلسلة مباشر 1', 'RD1', 'مندوب مباشر 1', '', 10000],
+        // Central Supply
+        ['التوريد المركزي', 'C-B1', 'فرع مركزي 1', 'C-C1', 'سلسلة مركزي 1', 'RC1', 'مندوب مركزي 1', 'كمال رضا', 50000],
+        // Top Retail
+        ['التوب ريتيل', 'T-B1', 'فرع توب 1', 'T-C1', 'سلسلة توب 1', 'RT1', 'مندوب توب 1', 'أحمد زينهم', 50000],
+        ['التوب ريتيل', 'T-B2', 'فرع توب 2', 'T-C2', 'سلسلة توب 2', 'RT2', 'مندوب توب 2', '', 50000],
+        // Army
+        ['الجيش', 'A-B1', 'فرع جيش 1', 'A-C1', 'سلسلة جيش 1', 'RA1', 'مندوب جيش 1', 'كامل حسن', 50000],
+        ['الجيش', 'A-B2', 'فرع جيش 2', 'A-C2', 'سلسلة جيش 2', 'RA2', 'مندوب جيش 2', '', 50000],
+      ]),
+      'تعريف الفروع و الاهداف'
+    );
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود المندوب', 'اسم المندوب', 'القطاع', 'اسم المشرف', 'الهدف'],
+        ['RD1', 'مندوب مباشر 1', 'التوريد المباشر', 'محمد مجدى', 0],
+        ['RC1', 'مندوب مركزي 1', 'التوريد المركزي', 'كمال رضا', 0],
+        ['RT1', 'مندوب توب 1', 'التوب ريتيل', 'أحمد زينهم', 0],
+        ['RT2', 'مندوب توب 2', 'التوب ريتيل', '', 0],
+        ['RA1', 'مندوب جيش 1', 'الجيش', 'كامل حسن', 0],
+        ['RA2', 'مندوب جيش 2', 'الجيش', '', 0],
+      ]),
+      'تعريف مندوبى البيع'
+    );
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل', 'تصنيف الجيش', 'التوب ريتيل'],
+        ['G69-IND', 'صنف صناعي', 'صناعى', 'صناعي - بسكويت', 'بسكويت الجيش', 'بسكويت توب'],
+        ['G69-COM', 'صنف تجاري', 'تجارى', 'مشروبات ساخنة', 'مشروبات الجيش', 'مشروبات توب'],
+        // Chain explicitly classifies this item as «صناعي» while item def says «تجارى»
+        ['G69-MIX', 'صنف مختلط', 'تجارى', 'صناعي - خاص', 'متنوع', 'متنوع'],
+      ]),
+      'تعريف الاصناف'
+    );
+    XLSX.utils.book_append_sheet(g69Wb, XLSX.utils.aoa_to_sheet([['اسم المستخدم', 'الصلاحيات'], ['u1', 'الكل']]), 'تعريف المستخدمين');
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+        ['D-B1', 'D-C1', '2026-12-01', 'RD1', 100, 1000],
+        ['D-B2', 'D-C2', '2026-12-01', 'RD1', 200, 2000],
+        ['C-B1', 'C-C1', '2026-12-01', 'RC1', 300, 3000],
+        ['T-B1', 'T-C1', '2026-12-01', 'RT1', 400, 4000],
+        ['A-B1', 'A-C1', '2026-12-01', 'RA1', 500, 5000],
+      ]),
+      'VF05N (2)'
+    );
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['Billing Dt.', 'Sold-to Party', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+        // Direct Supply: D-B1 (مجدي) gets BOTH G69-IND (100) + G69-COM (50) = 150
+        ['2026-12-01', 'D-B1', 'D-C1', 'G69-IND', 'RD1', 100, 10, 1000],
+        ['2026-12-01', 'D-B1', 'D-C1', 'G69-COM', 'RD1', 50, 5, 500],
+        // Direct Supply: D-B2 (عبدالمحسن) gets BOTH G69-IND (30) + G69-COM (70) = 100
+        ['2026-12-01', 'D-B2', 'D-C2', 'G69-IND', 'RD1', 30, 3, 300],
+        ['2026-12-01', 'D-B2', 'D-C2', 'G69-COM', 'RD1', 70, 7, 700],
+        // Direct Supply: D-B3 (branch with NO supervisor) must NOT leak to مجدي even though chain D-C1 belongs to مجدي!
+        ['2026-12-01', 'D-B3', 'D-C1', 'G69-IND', 'RD1', 999, 99, 9990],
+        // Central Supply: G69-IND (40, industrial) + G69-COM (60, commercial) + G69-MIX (25, chain=صناعي, classA=تجاري)
+        ['2026-12-01', 'C-B1', 'C-C1', 'G69-IND', 'RC1', 40, 4, 400],
+        ['2026-12-01', 'C-B1', 'C-C1', 'G69-COM', 'RC1', 60, 6, 600],
+        ['2026-12-01', 'C-B1', 'C-C1', 'G69-MIX', 'RC1', 25, 2.5, 250],
+        // Top Retail: T-B1 (أحمد زينهم) + T-B2 (blank supervisor) -> full sector for أحمد زينهم
+        ['2026-12-01', 'T-B1', 'T-C1', 'G69-IND', 'RT1', 80, 8, 800],
+        ['2026-12-01', 'T-B2', 'T-C2', 'G69-COM', 'RT2', 45, 4.5, 450],
+        // Army: A-B1 (كامل حسن) + A-B2 (blank supervisor) -> full sector for كامل حسن
+        ['2026-12-01', 'A-B1', 'A-C1', 'G69-IND', 'RA1', 120, 12, 1200],
+        ['2026-12-01', 'A-B2', 'A-C2', 'G69-COM', 'RA2', 55, 5.5, 550],
+      ]),
+      'Zsales_Price (2)'
+    );
+    // Intentionally assign single-group categories in `اهداف الفئات` to prove rules override restriction!
+    XLSX.utils.book_append_sheet(
+      g69Wb,
+      XLSX.utils.aoa_to_sheet([
+        ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+        ['التوريد المباشر', 'مشرف قطاع', 'SUP-MM', 'محمد مجدى', 'بسكويت', 0],
+        ['التوريد المباشر', 'مشرف قطاع', 'SUP-MA', 'محمد عبدالمحسن', 'مشروبات ساخنة', 0],
+        ['التوريد المركزي', 'مشرف قطاع', 'SUP-KR', 'كمال رضا', 'بسكويت', 0],
+        ['التوريد المركزي', 'مشرف قطاع', 'SUP-AS', 'احمد سيد', 'مشروبات ساخنة', 0],
+        ['التوب ريتيل', 'مشرف قطاع', 'SUP-AZ', 'أحمد زينهم', 'بسكويت توب', 0],
+        ['الجيش', 'مشرف قطاع', 'SUP-KH', 'كامل حسن', 'بسكويت الجيش', 0],
+      ]),
+      'اهداف الفئات'
+    );
+
+    const g69Rep = validateExcelBuffer(
+      XLSX.write(g69Wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Supervisor_Rules_G69.xlsx'
+    );
+    assert.equal(g69Rep.canCommit, true, `G69 errors: ${JSON.stringify(g69Rep.errors)}`);
+    commitValidatedImport(g69Db, g69Rep.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+    const g69Comp = createCompetition(
+      g69Db,
+      { id: 1 },
+      {
+        name: 'مسابقة قواعد المشرفين 69',
+        items: [
+          { itemCode: 'G69-IND', itemName: 'صنف صناعي', equivalentFactor: 1 },
+          { itemCode: 'G69-COM', itemName: 'صنف تجاري', equivalentFactor: 1 },
+          { itemCode: 'G69-MIX', itemName: 'صنف مختلط', equivalentFactor: 1 },
+        ],
+      }
+    );
+
+    const g69All = getCompetitionAnalytics(g69Db, adminUser, g69Comp.id, { sector: 'ALL' });
+    const findSup = (sec: string, name: string) =>
+      g69All.participants.find(
+        (p) =>
+          p.roleKind === 'supervisor' &&
+          p.sectorName === sec &&
+          normalizeArabicName(p.employeeName) === normalizeArabicName(name)
+      )!;
+
+    // 1. Direct Supply: BOTH supervisors get BOTH groups STRICTLY on their own branches; unlinked branch D-B3 excluded!
+    const mm = findSup('التوريد المباشر', 'محمد مجدي');
+    const ma = findSup('التوريد المباشر', 'محمد عبدالمحسن');
+    assert.ok(mm && ma, 'Both Direct Supply supervisors must be present');
+    assert.equal(mm.industrialSoldQty, 100, 'محمد مجدي industrial qty from branch D-B1 only (no D-B3 leak)');
+    assert.equal(mm.commercialSoldQty, 50, 'محمد مجدي commercial qty from branch D-B1 (not restricted to 1 group)');
+    assert.equal(mm.soldStandardQty, 150);
+    assert.equal(ma.industrialSoldQty, 30, 'محمد عبدالمحسن industrial qty from branch D-B2 (not restricted to 1 group)');
+    assert.equal(ma.commercialSoldQty, 70, 'محمد عبدالمحسن commercial qty from branch D-B2 only');
+    assert.equal(ma.soldStandardQty, 100);
+
+    // 2. Central Supply: كمال رضا = صناعي (chains_category OR classA => 40 + 25 = 65), أحمد سيد = تجاري (classA => 60 + 25 = 85)
+    const kr = findSup('التوريد المركزي', 'كمال رضا');
+    const asSup = findSup('التوريد المركزي', 'أحمد سيد');
+    assert.ok(kr && asSup, 'Both Central Supply supervisors must be present');
+    assert.equal(kr.soldStandardQty, 65, 'كمال رضا gets G69-IND (40) + G69-MIX (25 classified صناعي in chains_category)');
+    assert.equal(asSup.soldStandardQty, 85, 'أحمد سيد gets G69-COM (60) + G69-MIX (25 classified تجاري in items classA)');
+
+    // 3. Top Retail: أحمد زينهم gets FULL sector across BOTH groups (including T-B2 blank supervisor)
+    const az = findSup('التوب ريتيل', 'احمد زينهم');
+    assert.ok(az);
+    assert.equal(az.industrialSoldQty, 80);
+    assert.equal(az.commercialSoldQty, 45);
+    assert.equal(az.soldStandardQty, 125);
+
+    // 4. Army: كامل حسن gets FULL sector across BOTH groups (including A-B2 blank supervisor)
+    const kh = findSup('الجيش', 'كامل حسن');
+    assert.ok(kh);
+    assert.equal(kh.industrialSoldQty, 120);
+    assert.equal(kh.commercialSoldQty, 55);
+    assert.equal(kh.soldStandardQty, 175);
+
+    // 5. Commissions parity with ZSALES
+    const g69Comm = getCommissionsAnalytics(g69Db, adminUser, { source: 'ZSALES', sector: 'ALL' });
+    const findCommSup = (sec: string, name: string) =>
+      g69Comm.participants.find(
+        (p) =>
+          p.roleKind === 'supervisor' &&
+          p.sectorName === sec &&
+          normalizeArabicName(p.employeeName) === normalizeArabicName(name)
+      )!;
+    assert.equal(findCommSup('التوريد المباشر', 'محمد مجدي').sales, 1500, 'Commissions: محمد مجدي strictly branch D-B1 (1000+500)');
+    assert.equal(findCommSup('التوريد المباشر', 'محمد عبدالمحسن').sales, 1000, 'Commissions: محمد عبدالمحسن strictly branch D-B2 (300+700)');
+    assert.equal(findCommSup('التوريد المركزي', 'كمال رضا').sales, 650, 'Commissions: كمال رضا صناعي (400+250)');
+    assert.equal(findCommSup('التوريد المركزي', 'أحمد سيد').sales, 850, 'Commissions: أحمد سيد تجاري (600+250)');
+    assert.equal(findCommSup('التوب ريتيل', 'أحمد زينهم').sales, 1250, 'Commissions: أحمد زينهم full sector (800+450)');
+    assert.equal(findCommSup('الجيش', 'كامل حسن').sales, 1750, 'Commissions: كامل حسن full sector (1200+550)');
+
+    // 6. RLS / Fail-Closed isolation: Army-only user cannot see any other sector supervisor
+    const armyOnlyUser: UserProfile = {
+      id: 690,
+      username: 'army.only',
+      fullName: 'مشرف الجيش',
+      email: null,
+      role: 'sector_manager',
+      allowedSectors: ['الجيش'],
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00Z',
+    };
+    const armyView = getCompetitionAnalytics(g69Db, armyOnlyUser, g69Comp.id, { sector: 'ALL' });
+    assert.ok(armyView.participants.every((p) => p.sectorName === 'الجيش'));
+    assert.equal(armyView.participants.some((p) => normalizeArabicName(p.employeeName) === normalizeArabicName('محمد مجدي')), false);
+    assert.equal(armyView.participants.some((p) => normalizeArabicName(p.employeeName) === normalizeArabicName('كمال رضا')), false);
+
+    // 7. getDepartmentsChainsBreakdown normalized supervisor sorting (no undefined lookup mismatch)
+    const chainsSorted = getDepartmentsChainsBreakdown(g69Db, adminUser, { source: 'ZSALES', sector: 'التوريد المباشر' });
+    assert.ok(chainsSorted.length >= 2);
+    assert.equal(
+      normalizeArabicName(chainsSorted[0].supervisorName),
+      normalizeArabicName('محمد مجدي'),
+      'Supervisor with higher total sales (D-C1 incl. D-B3 = 11490) must sort first using normalized key'
+    );
+    g69Db.close();
+  }
+
+  console.log('All Sales BI Engine tests PASSED (69/69 assertion groups verified).');
 }
 
 runTests();

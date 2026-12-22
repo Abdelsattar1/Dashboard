@@ -18,6 +18,7 @@ import {
   canonicalizeSectorName,
   loadEntityPeriodIndex,
   normalizeArabic,
+  normalizeArabicName,
   normalizeCode,
   ORIGINAL_SECTORS,
   stripLeadingZeros,
@@ -28,6 +29,11 @@ import {
   getDepartmentManagerRules,
   resolveDepartmentManagerSectorsWithRules,
 } from '../src/utils/dept-manager-rules.ts';
+import {
+  isMeaningfulSupervisorName,
+  matchesSupervisorItemClass,
+  resolveSupervisorAttributionRule,
+} from '../src/utils/supervisor-rules.ts';
 
 export const DEFAULT_COMP_GROUP1_LABEL = 'أصناف الصناعى';
 export const DEFAULT_COMP_GROUP2_LABEL = 'الأصناف التجارى';
@@ -847,6 +853,7 @@ export function getCompetitionAnalytics(
 
   interface ItemMeta {
     itemName: string;
+    categoryName: string;
     classAType: ClassAType;
     chainsCategory: string;
     armyCategory: string;
@@ -862,6 +869,7 @@ export function getCompetitionAnalytics(
     const cleanTopRetail = it.top_retail_category.replace(/\s+/g, ' ').trim();
     const meta: ItemMeta = {
       itemName: (it.item_name || exact).trim(),
+      categoryName: (it.category_name || '').trim(),
       classAType: classifyClassA(it.category_name),
       chainsCategory: cleanChains,
       armyCategory: cleanArmy,
@@ -1267,6 +1275,8 @@ export function getCompetitionAnalytics(
   const repCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${repKey}::${normSectorCat}`
   const supSplitMap = new Map<string, SplitBucket>(); // `${sec}::${supNorm}`
   const supCatSplitMap = new Map<string, SplitBucket>(); // `${sec}::${supNorm}::${normSectorCat}`
+  const branchSupSplitMap = new Map<string, SplitBucket>(); // `${sec}::${branchSupNorm}` (strictly branch-assigned, no chain/rep fallback)
+  const sectorClassSplitMap = new Map<string, SplitBucket>(); // `${sec}::industrial` | `${sec}::commercial`
 
   const sectorItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const sectorCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
@@ -1276,6 +1286,8 @@ export function getCompetitionAnalytics(
   const repCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const supItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
   const supCatItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
+  const branchSupItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
+  const sectorClassItemsMap = new Map<string, Map<string, CompetitionParticipantItemBreakdown>>();
 
   const activeRepsBySector = new Map<string, Map<string, { repCode: string; repName: string }>>();
 
@@ -1356,6 +1368,20 @@ export function getCompetitionAnalytics(
     addItemBreakdownBucket(sectorItemsMap, sec, sec, breakdownRule, rawQty, stdQty);
     addItemBreakdownBucket(sectorCatItemsMap, `${sec}::${normSectorCat}`, sec, breakdownRule, rawQty, stdQty);
 
+    const itemClsInput = {
+      chainsCategory: itemMeta?.chainsCategory,
+      categoryName: itemMeta?.categoryName,
+      classAType,
+    };
+    if (matchesSupervisorItemClass(itemClsInput, 'industrial')) {
+      addSplitBucket(sectorClassSplitMap, `${sec}::industrial`, indAdd, comAdd, stdQty);
+      addItemBreakdownBucket(sectorClassItemsMap, `${sec}::industrial`, sec, breakdownRule, rawQty, stdQty);
+    }
+    if (matchesSupervisorItemClass(itemClsInput, 'commercial')) {
+      addSplitBucket(sectorClassSplitMap, `${sec}::commercial`, indAdd, comAdd, stdQty);
+      addItemBreakdownBucket(sectorClassItemsMap, `${sec}::commercial`, sec, breakdownRule, rawQty, stdQty);
+    }
+
     if (repKey) {
       addSplitBucket(repSplitMap, `${sec}::${repKey}`, indAdd, comAdd, stdQty);
       addSplitBucket(repCatSplitMap, `${sec}::${repKey}::${normSectorCat}`, indAdd, comAdd, stdQty);
@@ -1411,7 +1437,12 @@ export function getCompetitionAnalytics(
       rawRepSup ||
       (repKey ? branchSupByRepMap.get(`${sec}::${repKey}`) || '' : '') ||
       (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '');
-    const supNorm = normalizeArabic(resolvedSupName);
+    const branchSupNorm = isMeaningfulSupervisorName(rawBranchSup) ? normalizeArabicName(rawBranchSup) : '';
+    if (branchSupNorm) {
+      addSplitBucket(branchSupSplitMap, `${sec}::${branchSupNorm}`, indAdd, comAdd, stdQty);
+      addItemBreakdownBucket(branchSupItemsMap, `${sec}::${branchSupNorm}`, sec, breakdownRule, rawQty, stdQty);
+    }
+    const supNorm = normalizeArabicName(resolvedSupName);
     if (supNorm) {
       addSplitBucket(supSplitMap, `${sec}::${supNorm}`, indAdd, comAdd, stdQty);
       addSplitBucket(supCatSplitMap, `${sec}::${supNorm}::${normSectorCat}`, indAdd, comAdd, stdQty);
@@ -1680,6 +1711,42 @@ export function getCompetitionAnalytics(
     const sec = sp.sectorName;
     const key = `${sec}::${sp.normName}`;
     const spItems = new Map<string, CompetitionParticipantItemBreakdown>();
+    const attrRule = resolveSupervisorAttributionRule(sec, sp.employeeName);
+
+    if (attrRule.mode === 'branch_assigned_both_groups') {
+      // Direct Supply (`محمد مجدي`, `محمد عبدالمحسن`): strictly their own assigned branches, BOTH groups
+      const b = branchSupSplitMap.get(key);
+      sp.sold = b ? { ind: b.ind, com: b.com, total: b.total } : { ind: 0, com: 0, total: 0 };
+      mergeItemBreakdownMaps(spItems, branchSupItemsMap.get(key));
+      sp.achievedItems = finalizeItemBreakdownList(spItems);
+      sp.hasExplicitCategories = false;
+      sp.assignedCats.clear();
+      continue;
+    }
+
+    if (attrRule.mode === 'full_sector_both_groups') {
+      // Army (`كامل حسن`) & Top Retail (`أحمد زينهم`): full sector sales across BOTH groups
+      const s = sectorSplitMap.get(sec);
+      sp.sold = s ? { ind: s.ind, com: s.com, total: s.total } : { ind: 0, com: 0, total: 0 };
+      mergeItemBreakdownMaps(spItems, sectorItemsMap.get(sec));
+      sp.achievedItems = finalizeItemBreakdownList(spItems);
+      sp.hasExplicitCategories = false;
+      sp.assignedCats.clear();
+      continue;
+    }
+
+    if (attrRule.mode === 'sector_class_filter' && attrRule.itemClass) {
+      // Central Supply (`كمال رضا` = صناعي, `أحمد سيد` = تجاري)
+      const clsKey = `${sec}::${attrRule.itemClass}`;
+      const c = sectorClassSplitMap.get(clsKey);
+      sp.sold = c ? { ind: c.ind, com: c.com, total: c.total } : { ind: 0, com: 0, total: 0 };
+      mergeItemBreakdownMaps(spItems, sectorClassItemsMap.get(clsKey));
+      sp.achievedItems = finalizeItemBreakdownList(spItems);
+      sp.hasExplicitCategories = false;
+      sp.assignedCats.clear();
+      continue;
+    }
+
     if (sp.hasExplicitCategories) {
       const sum: SplitBucket = { ind: 0, com: 0, total: 0 };
       for (const normCat of sp.assignedCats.keys()) {

@@ -12,6 +12,7 @@ import {
   canonicalizeSectorName,
   loadEntityPeriodIndex,
   normalizeArabic,
+  normalizeArabicName,
   normalizeCode,
   stripLeadingZeros,
 } from '../excel-engine.ts';
@@ -409,7 +410,7 @@ export function getReturnsBonusAnalytics(
     }
 
     // Scope bucket aggregation for exact KPI denominators under cascading filters
-    const bKey = `${sectorName}::${normalizeArabic(supervisorName)}::${normalizeArabic(chainName)}::${canonicalCompareCode(repCode) || '-'}`;
+    const bKey = `${sectorName}::${normalizeArabicName(supervisorName)}::${normalizeArabicName(chainName)}::${canonicalCompareCode(repCode) || '-'}`;
     let bucket = scopeBucketMap.get(bKey);
     if (!bucket) {
       bucket = {

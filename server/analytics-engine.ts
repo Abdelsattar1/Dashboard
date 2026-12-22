@@ -44,3 +44,12 @@ export {
   getSavedCommissionRules,
   saveCommissionRules,
 } from './analytics/commissions-analytics.ts';
+
+export { normalizeArabicName } from '../src/utils/normalize.ts';
+export {
+  matchesSupervisorItemClass,
+  resolveSupervisorAttributionRule,
+  type SupervisorAttributionMode,
+  type SupervisorAttributionRule,
+  type SupervisorItemClassFilter,
+} from '../src/utils/supervisor-rules.ts';

@@ -1,18 +1,23 @@
-export function normalizeArabic(input: string): string {
-  return String(input || '')
+export function normalizeArabicName(input: string | null | undefined): string {
+  if (input === null || input === undefined) return '';
+  return String(input)
     .replace(/[\u00A0\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, ' ')
-    .trim()
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
     .replace(/[أإآٱ]/g, 'ا')
     .replace(/[ىی]/g, 'ي')
     .replace(/ک/g, 'ك')
     .replace(/ة/g, 'ه')
     .replace(/\s+/g, ' ')
+    .trim()
     .toLowerCase();
 }
 
+export function normalizeArabic(input: string): string {
+  return normalizeArabicName(input);
+}
+
 export function normalizeArabicCompact(input: string): string {
-  return normalizeArabic(input).replace(/\s+/g, '');
+  return normalizeArabicName(input).replace(/\s+/g, '');
 }
 
 export function normalizeCode(raw: string): string {

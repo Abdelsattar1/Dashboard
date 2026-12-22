@@ -11,6 +11,7 @@ import {
   canonicalizeSectorName,
   loadEntityPeriodIndex,
   normalizeArabic,
+  normalizeArabicName,
   normalizeCode,
   stripLeadingZeros,
 } from '../excel-engine.ts';
@@ -26,6 +27,11 @@ import {
   matchDepartmentManagerRule,
   resolveDepartmentManagerSectorsWithRules,
 } from '../../src/utils/dept-manager-rules.ts';
+import {
+  isMeaningfulSupervisorName,
+  matchesSupervisorItemClass,
+  resolveSupervisorAttributionRule,
+} from '../../src/utils/supervisor-rules.ts';
 import { parseSectorFilter } from '../../src/utils/sector-filter.ts';
 import {
   type AnalyticsFilterParams,
@@ -385,6 +391,28 @@ export function getCommissionsAnalytics(
     return repDefByExact.get(exact) ?? repDefByTrimmed.get(stripLeadingZeros(exact));
   };
 
+  const itemDefRows = db
+    .prepare(
+      `SELECT item_code, COALESCE(category_name, '') AS category_name, COALESCE(chains_category, '') AS chains_category
+       FROM items
+       WHERE batch_id = ?`
+    )
+    .all(activeBatch.id) as Array<{
+    item_code: string;
+    category_name: string;
+    chains_category: string;
+  }>;
+  const itemClassByExact = new Map<string, { categoryName: string; chainsCategory: string }>();
+  const itemClassByTrimmed = new Map<string, { categoryName: string; chainsCategory: string }>();
+  for (const it of itemDefRows) {
+    const exact = normalizeCode(it.item_code);
+    if (!exact) continue;
+    const entry = { categoryName: it.category_name, chainsCategory: it.chains_category };
+    if (!itemClassByExact.has(exact)) itemClassByExact.set(exact, entry);
+    const trimmed = stripLeadingZeros(exact);
+    if (trimmed && !itemClassByTrimmed.has(trimmed)) itemClassByTrimmed.set(trimmed, entry);
+  }
+
   // Query all scoped sales records (across all authorized sectors in date/source scope)
   const fullAuthScope = buildScopeFilter(user, { ...params, sector: 'ALL' }, activeBatch.id, 'sr', db);
   const scopedSalesRows = db
@@ -396,6 +424,7 @@ export function getCommissionsAnalytics(
         COALESCE(sr.payer_code, '') AS payer_code,
         COALESCE(sr.resolved_chain_name, '') AS chain_name,
         COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '') AS rep_code,
+        COALESCE(sr.item_code, '') AS item_code,
         COALESCE(SUM(sr.sales_value), 0) AS sales,
         COALESCE(SUM(sr.tax_value), 0) AS tax
        FROM sales_records sr
@@ -406,7 +435,8 @@ export function getCommissionsAnalytics(
         COALESCE(sr.resolved_branch_code, sr.sold_to_code, ''),
         COALESCE(sr.payer_code, ''),
         COALESCE(sr.resolved_chain_name, ''),
-        COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, '')`
+        COALESCE(NULLIF(sr.resolved_rep_code, ''), sr.rep_code, ''),
+        COALESCE(sr.item_code, '')`
     )
     .all(...fullAuthScope.args) as Array<{
     resolved_sector: string;
@@ -415,12 +445,15 @@ export function getCommissionsAnalytics(
     payer_code: string;
     chain_name: string;
     rep_code: string;
+    item_code: string;
     sales: number;
     tax: number;
   }>;
 
   const sectorSalesMap = new Map<string, { sales: number; tax: number }>();
   const supervisorSalesMap = new Map<string, { sales: number; tax: number }>();
+  const branchSupSalesMap = new Map<string, { sales: number; tax: number }>();
+  const sectorClassSalesMap = new Map<string, { sales: number; tax: number }>();
   const supervisorDisplayByNormKey = new Map<string, string>();
   const supervisorHistChainsMap = new Map<string, Set<string>>();
 
@@ -462,6 +495,25 @@ export function getCommissionsAnalytics(
     secBucket.tax += r.tax;
     sectorSalesMap.set(sec, secBucket);
 
+    const normItemCode = normalizeCode(r.item_code);
+    const itemCls = normItemCode
+      ? itemClassByExact.get(normItemCode) ?? itemClassByTrimmed.get(stripLeadingZeros(normItemCode))
+      : undefined;
+    if (matchesSupervisorItemClass(itemCls, 'industrial')) {
+      const k = `${sec}::industrial`;
+      const b = sectorClassSalesMap.get(k) ?? { sales: 0, tax: 0 };
+      b.sales += r.sales;
+      b.tax += r.tax;
+      sectorClassSalesMap.set(k, b);
+    }
+    if (matchesSupervisorItemClass(itemCls, 'commercial')) {
+      const k = `${sec}::commercial`;
+      const b = sectorClassSalesMap.get(k) ?? { sales: 0, tax: 0 };
+      b.sales += r.sales;
+      b.tax += r.tax;
+      sectorClassSalesMap.set(k, b);
+    }
+
     const payerKey = normalizeCode(r.payer_code);
     const chainDef =
       (payerKey ? chainByExact.get(payerKey) ?? chainByTrimmed.get(stripLeadingZeros(payerKey)) : undefined) ??
@@ -500,7 +552,23 @@ export function getCommissionsAnalytics(
         : '') ||
       (chainDef?.supervisor_name && chainDef.supervisor_name.trim() !== 'غير محدد' ? chainDef.supervisor_name : '') ||
       (repDef?.supervisor_name && repDef.supervisor_name.trim() !== 'غير محدد' ? repDef.supervisor_name : '');
-    const supNorm = normalizeArabic(supName);
+    const strictBranchSup =
+      (effPeriodBranch?.supervisorName && isMeaningfulSupervisorName(effPeriodBranch.supervisorName)
+        ? effPeriodBranch.supervisorName
+        : '') ||
+      (branchDef && matchSec(branchDef.sector_name) && isMeaningfulSupervisorName(branchDef.supervisor_name)
+        ? branchDef.supervisor_name
+        : '') ||
+      (branchDef?.supervisor_name && isMeaningfulSupervisorName(branchDef.supervisor_name) ? branchDef.supervisor_name : '');
+    const branchSupNorm = normalizeArabicName(strictBranchSup);
+    if (branchSupNorm) {
+      const bKey = `${sec}::${branchSupNorm}`;
+      const bb = branchSupSalesMap.get(bKey) ?? { sales: 0, tax: 0 };
+      bb.sales += r.sales;
+      bb.tax += r.tax;
+      branchSupSalesMap.set(bKey, bb);
+    }
+    const supNorm = normalizeArabicName(supName);
     if (supNorm) {
       const supKey = `${sec}::${supNorm}`;
       const sb = supervisorSalesMap.get(supKey) ?? { sales: 0, tax: 0 };
@@ -697,7 +765,15 @@ export function getCommissionsAnalytics(
           : entry.catTargetSum
       ).toFixed(2)
     );
-    const salesBucket = supervisorSalesMap.get(supKey) ?? { sales: 0, tax: 0 };
+    const attrRule = resolveSupervisorAttributionRule(entry.sectorName, entry.supervisorName);
+    const salesBucket =
+      attrRule.mode === 'branch_assigned_both_groups'
+        ? (branchSupSalesMap.get(supKey) ?? { sales: 0, tax: 0 })
+        : attrRule.mode === 'full_sector_both_groups'
+          ? (sectorSalesMap.get(entry.sectorName) ?? { sales: 0, tax: 0 })
+          : attrRule.mode === 'sector_class_filter' && attrRule.itemClass
+            ? (sectorClassSalesMap.get(`${entry.sectorName}::${attrRule.itemClass}`) ?? { sales: 0, tax: 0 })
+            : (supervisorSalesMap.get(supKey) ?? { sales: 0, tax: 0 });
     const sales = Number(salesBucket.sales.toFixed(2));
     const tax = Number(salesBucket.tax.toFixed(2));
     const netAfterTaxSales = Number((sales - tax).toFixed(2));

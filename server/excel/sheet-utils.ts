@@ -3,11 +3,12 @@ import * as XLSX from 'xlsx';
 import {
   canonicalCompareCode,
   normalizeArabic,
+  normalizeArabicName,
   normalizeCode,
   stripLeadingZeros,
 } from '../../src/utils/normalize.ts';
 
-export { XLSX, canonicalCompareCode, normalizeArabic, normalizeCode, stripLeadingZeros };
+export { XLSX, canonicalCompareCode, normalizeArabic, normalizeArabicName, normalizeCode, stripLeadingZeros };
 
 export const REQUIRED_SHEETS = [
   'VF05N (2)',

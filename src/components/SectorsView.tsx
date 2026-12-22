@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { AggregationMetricRow, DepartmentChainRow, SalesSource, SectorMetricRow } from '../types/bi';
 import { formatEGP, formatNum, formatPct, formatPctOneDecimal } from '../utils/format';
-import { normalizeArabic as normalizeArabicText } from '../utils/normalize';
+import { normalizeArabicName as normalizeArabicText } from '../utils/normalize';
 import {
   encodeSectorFilter,
   formatSectorFilterSummary,

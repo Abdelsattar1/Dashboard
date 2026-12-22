@@ -25,6 +25,7 @@ import type {
   SalesSource,
 } from '../types/bi';
 import { apiRequest } from '../utils/api';
+import { normalizeArabicName } from '../utils/normalize';
 import {
   buildActiveFilterMeta,
   buildExportFilename,
@@ -1190,16 +1191,16 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
   ]);
 
   const filteredRows = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
+    const q = normalizeArabicName(searchText);
     const list = liveParticipants.filter((r) => {
       if (roleFilter !== 'ALL' && r.roleKind !== roleFilter) return false;
       if (!q) return true;
       return (
-        r.employeeName.toLowerCase().includes(q) ||
-        r.roleLabel.toLowerCase().includes(q) ||
-        r.sectorName.toLowerCase().includes(q) ||
-        r.employeeCode.toLowerCase().includes(q) ||
-        r.assignedCategories.some((c) => c.toLowerCase().includes(q))
+        normalizeArabicName(r.employeeName).includes(q) ||
+        normalizeArabicName(r.roleLabel).includes(q) ||
+        normalizeArabicName(r.sectorName).includes(q) ||
+        normalizeArabicName(r.employeeCode).includes(q) ||
+        r.assignedCategories.some((c) => normalizeArabicName(c).includes(q))
       );
     });
 

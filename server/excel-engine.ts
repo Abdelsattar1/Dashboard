@@ -10,6 +10,7 @@ export {
   extractMonthKey,
   getActiveSalesPeriods,
   normalizeArabic,
+  normalizeArabicName,
   normalizeCode,
   parseNumericValue,
   parseSalesPeriodFromCell,

@@ -24,7 +24,7 @@ import {
   type ExportColumn,
 } from '../utils/exporters';
 import { formatEGP, formatPctOneDecimal } from '../utils/format';
-import { canonicalCompareCode, normalizeArabic as normalizeText } from '../utils/normalize';
+import { canonicalCompareCode, normalizeArabicName as normalizeText } from '../utils/normalize';
 import { parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
 import { ExportButtons } from './ExportButtons';
 import { SectorMultiSelect } from './SectorMultiSelect';

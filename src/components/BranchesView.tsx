@@ -11,7 +11,7 @@ import {
 import { formatEGP, formatNum, formatPctOneDecimal } from '../utils/format';
 import {
   canonicalCompareCode as normalizeRepKey,
-  normalizeArabic as normalizeArabicText,
+  normalizeArabicName as normalizeArabicText,
   normalizeCode as normalizeRepDisplayCode,
 } from '../utils/normalize';
 import { formatSectorFilterSummary, parseSectorFilter, reconcileCascadingFilterValue } from '../utils/sector-filter';
