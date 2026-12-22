@@ -599,90 +599,6 @@ export const RepsView: React.FC<RepsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Top KPI Cards — 100% consistent with scoped table totals & cross-sector target exclusion */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">
-            {parsedSectorFilter.mode === 'MULTI'
-              ? `مبيعات جهاز البيع — ${effectiveSectorLabel}`
-              : 'إجمالي مبيعات جهاز البيع'}
-          </div>
-          <div className="text-xl font-bold font-num tabular-nums text-slate-900" dir="ltr">
-            {formatEGP(totals.sales)}
-          </div>
-          <div className="text-xs text-slate-500 mt-2">
-            من <span className="font-num font-semibold text-slate-700">{formatNum(filtered.length)}</span> مندوب
-            {totals.externalRepsCount > 0 && (
-              <span>
-                {' '}
-                (منهم <span className="font-num font-semibold text-amber-700">{formatNum(totals.externalRepsCount)}</span> من قطاع آخر)
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">إجمالي الضريبة والمرتجعات</div>
-          <div className="text-xl font-bold font-num tabular-nums text-slate-900" dir="ltr">
-            {formatEGP(totals.tax)}
-          </div>
-          <div className="text-xs text-slate-500 mt-2">
-            <span className="font-num font-semibold text-slate-700">{formatNum(totals.recordCount)}</span> سجل ·{' '}
-            <span className="font-num font-semibold text-slate-700">{formatNum(totals.returnCount)}</span> مرتجع
-          </div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">
-            إجمالي أهداف جهاز البيع ({targetMode === 'manual' ? 'يدوي' : 'أوتوماتيك'})
-          </div>
-          <div className="text-xl font-bold font-num tabular-nums text-teal-800" dir="ltr">
-            {formatEGP(totals.target)}
-          </div>
-          <div className="text-xs text-slate-500 mt-2">
-            {totals.externalRepsCount > 0 ? (
-              <span>
-                أهداف مناديب القطاع فقط (تم استبعاد أهداف{' '}
-                <span className="font-num font-semibold text-amber-700">{formatNum(totals.externalRepsCount)}</span> مندوب من قطاعات أخرى)
-              </span>
-            ) : (
-              <span>
-                <span className="font-num font-semibold text-slate-700">{formatNum(totals.targetedRepsCount)}</span> مندوب بهدف ·{' '}
-                <span className="font-num font-semibold text-slate-700">{formatNum(Math.trunc(totals.branchCount))}</span> فرع
-              </span>
-            )}
-          </div>
-        </div>
-
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">نسبة التحقيق الإجمالية</div>
-          <div
-            className={`text-xl font-bold font-num tabular-nums ${
-              totals.achievementPct === null
-                ? 'text-slate-400'
-                : totals.achievementPct >= 100
-                  ? 'text-emerald-700'
-                  : 'text-teal-700'
-            }`}
-            dir="ltr"
-          >
-            {formatRepAchievement(totals.achievementPct)}
-          </div>
-          <div className="text-xs text-slate-500 mt-2">
-            {totals.target - totals.tax > 0 ? (
-              <>
-                صافي الهدف بعد الضريبة:{' '}
-                <span className="font-num font-semibold text-slate-700" dir="ltr">
-                  {formatEGP(totals.target - totals.tax)}
-                </span>
-              </>
-            ) : (
-              <span>لا يوجد هدف صافي موجب ضمن النطاق الحالي</span>
-            )}
-          </div>
-        </div>
-      </div>
-
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
       <div className="p-5 border-b border-slate-200 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -819,71 +735,83 @@ export const RepsView: React.FC<RepsViewProps> = ({
         )}
       </div>
 
-      <div className="overflow-x-auto">
-        <table className="w-full text-sm text-right">
-          <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+      <div className="w-full overflow-x-hidden">
+        <table className="w-full table-fixed text-xs text-right border-collapse">
+          <colgroup>
+            <col className="w-[6%]" />
+            <col className="w-[13%]" />
+            <col className="w-[8%]" />
+            <col className="w-[9.5%]" />
+            <col className="w-[12%]" />
+            <col className="w-[10.5%]" />
+            <col className="w-[12.5%]" />
+            <col className="w-[7.5%]" />
+            <col className="w-[5%]" />
+            <col className="w-[16%]" />
+          </colgroup>
+          <thead className="bg-slate-50 border-b border-slate-200 text-[10.5px] 2xl:text-xs font-semibold text-slate-600">
             <tr>
-              <th className="py-3 px-4 whitespace-nowrap">كود المندوب</th>
-              <th className="py-3 px-4 whitespace-nowrap">اسم المندوب</th>
-              <th className="py-3 px-4 whitespace-nowrap">القطاع</th>
-              <th className="py-3 px-4 whitespace-nowrap">المشرف</th>
-              <th className="py-3 px-4 whitespace-nowrap">
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight break-words">كود المندوب</th>
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight break-words">اسم المندوب</th>
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight break-words">القطاع</th>
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight break-words">المشرف</th>
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight">
                 <button
                   onClick={() => toggleSort('sales')}
-                  className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                  className="inline-flex items-center gap-0.5 cursor-pointer hover:text-slate-900 leading-tight text-right"
                 >
                   <span>المبيعات</span>
-                  <ArrowUpDown className="w-3.5 h-3.5" />
+                  <ArrowUpDown className="w-3 h-3 shrink-0" />
                 </button>
               </th>
-              <th className="py-3 px-4 whitespace-nowrap">
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight">
                 <button
                   onClick={() => toggleSort('tax')}
-                  className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                  className="inline-flex items-center gap-0.5 cursor-pointer hover:text-slate-900 leading-tight text-right"
                 >
                   <span>الضريبة</span>
-                  <ArrowUpDown className="w-3.5 h-3.5" />
+                  <ArrowUpDown className="w-3 h-3 shrink-0" />
                 </button>
               </th>
-              <th className="py-3 px-4 whitespace-nowrap">
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight">
                 <button
                   onClick={() => toggleSort('target')}
-                  className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                  className="inline-flex items-center gap-0.5 cursor-pointer hover:text-slate-900 leading-tight text-right"
                 >
                   <span>{targetMode === 'manual' ? 'الهدف (يدوي)' : 'الهدف (أوتوماتيك)'}</span>
-                  <ArrowUpDown className="w-3.5 h-3.5" />
+                  <ArrowUpDown className="w-3 h-3 shrink-0" />
                 </button>
               </th>
-              <th className="py-3 px-4 whitespace-nowrap">
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight">
                 <button
                   onClick={() => toggleSort('achievementPct')}
-                  className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                  className="inline-flex items-center gap-0.5 cursor-pointer hover:text-slate-900 leading-tight text-right"
                 >
                   <span>نسبة التحقيق</span>
-                  <ArrowUpDown className="w-3.5 h-3.5" />
+                  <ArrowUpDown className="w-3 h-3 shrink-0" />
                 </button>
               </th>
-              <th className="py-3 px-4 whitespace-nowrap">
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight">
                 <button
                   onClick={() => toggleSort('branchCount')}
-                  className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                  className="inline-flex items-center gap-0.5 cursor-pointer hover:text-slate-900 leading-tight text-right"
                 >
                   <span>الفروع</span>
-                  <ArrowUpDown className="w-3.5 h-3.5" />
+                  <ArrowUpDown className="w-3 h-3 shrink-0" />
                 </button>
               </th>
-              <th className="py-2.5 px-4 whitespace-nowrap">
-                <div className="inline-flex items-center gap-1.5">
+              <th className="py-2 px-1.5 2xl:px-2.5 leading-tight">
+                <div className="flex flex-wrap items-center gap-1">
                   <button
                     type="button"
                     onClick={() => toggleSort('remainingToTarget')}
-                    className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                    className="inline-flex items-center gap-0.5 cursor-pointer hover:text-slate-900 leading-tight text-right"
                   >
                     <span>المتبقى على تحقيق</span>
-                    <ArrowUpDown className="w-3.5 h-3.5" />
+                    <ArrowUpDown className="w-3 h-3 shrink-0" />
                   </button>
                   <div
-                    className="inline-flex items-center gap-0.5 bg-white border border-slate-300 rounded px-1.5 py-0.5 focus-within:ring-2 focus-within:ring-teal-600 focus-within:border-teal-600"
+                    className="inline-flex items-center gap-0.5 bg-white border border-slate-300 rounded px-1 py-0.5 focus-within:ring-2 focus-within:ring-teal-600 focus-within:border-teal-600"
                     onClick={(e) => e.stopPropagation()}
                   >
                     <input
@@ -901,15 +829,15 @@ export const RepsView: React.FC<RepsViewProps> = ({
                           setThresholdPctInput('100');
                         }
                       }}
-                      className="w-12 text-xs font-num tabular-nums text-center text-slate-900 bg-transparent focus:outline-none"
+                      className="w-10 text-[11px] font-num tabular-nums text-center text-slate-900 bg-transparent focus:outline-none"
                     />
-                    <span className="text-[11px] font-num font-bold text-slate-500">%</span>
+                    <span className="text-[10px] font-num font-bold text-slate-500">%</span>
                   </div>
                 </div>
               </th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100">
+          <tbody className="divide-y divide-slate-100 text-[10.5px] xl:text-[11px] 2xl:text-xs">
             {filtered.length === 0 ? (
               <tr>
                 <td colSpan={10} className="py-8 text-center text-xs text-slate-500">
@@ -929,39 +857,60 @@ export const RepsView: React.FC<RepsViewProps> = ({
                 const isDirty = dirtyEntries.some((d) => d.rep.repCode === r.repCode);
 
                 return (
-                  <tr key={`${r.sectorName}-${r.repCode}`} className="hover:bg-slate-50/70">
-                    <td className="py-2.5 px-4 font-num text-xs font-medium text-slate-700 whitespace-nowrap">
+                  <tr key={`${r.sectorName}-${r.repCode}`} className="hover:bg-slate-50/70 align-middle">
+                    <td
+                      className="py-2 px-1.5 2xl:px-2.5 font-num font-medium text-slate-700 break-all leading-tight"
+                      title={r.repCode}
+                    >
                       {r.repCode}
                     </td>
-                    <td className="py-2.5 px-4 font-medium text-slate-900 whitespace-nowrap">{r.repName}</td>
-                    <td className="py-2.5 px-4 text-xs text-slate-600 whitespace-nowrap">
-                      <div>{r.sectorName}</div>
+                    <td
+                      className="py-2 px-1.5 2xl:px-2.5 font-medium text-slate-900 break-words leading-snug"
+                      title={r.repName}
+                    >
+                      <div className="line-clamp-2">{r.repName}</div>
+                    </td>
+                    <td
+                      className="py-2 px-1.5 2xl:px-2.5 text-slate-600 break-words leading-snug"
+                      title={r.sectorName}
+                    >
+                      <div className="line-clamp-2">{r.sectorName}</div>
                       {r.isExternalSector && (
-                        <div className="text-[10px] text-amber-700">يتبع قطاعاً آخر</div>
+                        <div className="text-[9.5px] text-amber-700 leading-tight">يتبع قطاعاً آخر</div>
                       )}
                     </td>
-                    <td className="py-2.5 px-4 text-xs text-slate-600 whitespace-nowrap">{r.supervisorName}</td>
                     <td
-                      className="py-2.5 px-4 font-num tabular-nums font-semibold text-slate-900 whitespace-nowrap"
+                      className="py-2 px-1.5 2xl:px-2.5 text-slate-600 break-words leading-snug"
+                      title={r.supervisorName}
+                    >
+                      <div className="line-clamp-2">{r.supervisorName}</div>
+                    </td>
+                    <td
+                      className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums font-semibold text-slate-900 text-right truncate"
                       dir="ltr"
+                      title={formatEGP(r.sales)}
                     >
                       {formatEGP(r.sales)}
                     </td>
-                    <td className="py-2.5 px-4 font-num tabular-nums text-slate-600 whitespace-nowrap" dir="ltr">
+                    <td
+                      className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-slate-600 text-right truncate"
+                      dir="ltr"
+                      title={formatEGP(r.tax)}
+                    >
                       {formatEGP(r.tax)}
                     </td>
-                    <td className="py-2 px-4 font-num tabular-nums text-slate-700 whitespace-nowrap">
+                    <td className="py-1.5 px-1.5 2xl:px-2.5 font-num tabular-nums text-slate-700">
                       {r.isExternalSector ? (
                         <div>
-                          <div dir="ltr" className="text-slate-500">
+                          <div dir="ltr" className="text-slate-500 text-right truncate" title={formatEGP(0)}>
                             {formatEGP(0)}
                           </div>
-                          <div className="text-[10px] text-amber-700">
-                            هدف 0 (تابع لقطاع {r.sectorName})
+                          <div className="text-[9.5px] text-amber-700 leading-tight break-words">
+                            هدف 0 ({r.sectorName})
                           </div>
                         </div>
                       ) : editable ? (
-                        <div className="space-y-0.5 min-w-[140px]">
+                        <div className="w-full space-y-0.5">
                           <input
                             type="number"
                             min="0"
@@ -981,29 +930,36 @@ export const RepsView: React.FC<RepsViewProps> = ({
                                 (e.currentTarget as HTMLInputElement).blur();
                               }
                             }}
-                            className={`w-36 px-2.5 py-1 text-xs font-num tabular-nums text-left border rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 ${
+                            className={`w-full px-1.5 py-0.5 text-[10.5px] 2xl:text-xs font-num tabular-nums text-left border rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 ${
                               isDirty
                                 ? 'border-amber-400 bg-amber-50/50 text-slate-900'
                                 : 'border-slate-300 bg-white text-slate-900'
                             }`}
                           />
-                          <div className="text-[10px] text-slate-400 whitespace-nowrap">
-                            الأوتوماتيك: <span dir="ltr">{formatEGP(r.autoTarget)}</span>
+                          <div
+                            className="text-[9.5px] text-slate-400 leading-tight truncate"
+                            title={`الأوتوماتيك: ${formatEGP(r.autoTarget)}`}
+                          >
+                            آلي: <span dir="ltr">{formatEGP(r.autoTarget)}</span>
                           </div>
                         </div>
                       ) : (
-                        <div dir="ltr">
+                        <div dir="ltr" className="text-right truncate" title={formatEGP(r.target)}>
                           <span>{formatEGP(r.target)}</span>
                           {targetMode === 'manual' && r.repCode !== 'غير محدد' && (
-                            <div className="text-[10px] text-slate-400" dir="rtl">
-                              الأوتوماتيك: <span dir="ltr">{formatEGP(r.autoTarget)}</span>
+                            <div
+                              className="text-[9.5px] text-slate-400 leading-tight truncate"
+                              dir="rtl"
+                              title={`الأوتوماتيك: ${formatEGP(r.autoTarget)}`}
+                            >
+                              آلي: <span dir="ltr">{formatEGP(r.autoTarget)}</span>
                             </div>
                           )}
                         </div>
                       )}
                     </td>
                     <td
-                      className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                      className={`py-2 px-1.5 2xl:px-2.5 font-num tabular-nums font-semibold text-right truncate ${
                         r.achievementPct === null
                           ? 'text-slate-400'
                           : r.achievementPct >= 100
@@ -1011,13 +967,18 @@ export const RepsView: React.FC<RepsViewProps> = ({
                             : 'text-teal-700'
                       }`}
                       dir="ltr"
+                      title={formatRepAchievement(r.achievementPct)}
                     >
                       {formatRepAchievement(r.achievementPct)}
                     </td>
-                    <td className="py-2.5 px-4 font-num tabular-nums text-slate-700 whitespace-nowrap">
+                    <td className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-slate-700 text-center">
                       {formatNum(Math.trunc(r.branchCount || 0))}
                     </td>
-                    <td className="py-2.5 px-4 whitespace-nowrap" dir="ltr">
+                    <td
+                      className="py-2 px-1.5 2xl:px-2.5 text-right truncate"
+                      dir="ltr"
+                      title={formatEGP(r.remainingToTarget)}
+                    >
                       {renderRemainingValue(r.remainingToTarget)}
                     </td>
                   </tr>
@@ -1026,27 +987,47 @@ export const RepsView: React.FC<RepsViewProps> = ({
             )}
           </tbody>
           {filtered.length > 0 && (
-            <tfoot className="bg-sky-50 border-t-2 border-slate-300 font-bold text-slate-900">
+            <tfoot className="bg-sky-50 border-t-2 border-slate-300 font-bold text-slate-900 text-[10.5px] xl:text-[11px] 2xl:text-xs">
               <tr>
-                <td colSpan={4} className="py-2.5 px-4 whitespace-nowrap">
+                <td colSpan={4} className="py-2 px-1.5 2xl:px-2.5 truncate">
                   الإجمالي ({formatNum(filtered.length)} مندوب)
                 </td>
-                <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                <td
+                  className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-right truncate"
+                  dir="ltr"
+                  title={formatEGP(totals.sales)}
+                >
                   {formatEGP(totals.sales)}
                 </td>
-                <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                <td
+                  className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-right truncate"
+                  dir="ltr"
+                  title={formatEGP(totals.tax)}
+                >
                   {formatEGP(totals.tax)}
                 </td>
-                <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                <td
+                  className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-right truncate"
+                  dir="ltr"
+                  title={formatEGP(totals.target)}
+                >
                   {formatEGP(totals.target)}
                 </td>
-                <td className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
+                <td
+                  className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-teal-900 text-right truncate"
+                  dir="ltr"
+                  title={formatRepAchievement(totals.achievementPct)}
+                >
                   {formatRepAchievement(totals.achievementPct)}
                 </td>
-                <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap">
+                <td className="py-2 px-1.5 2xl:px-2.5 font-num tabular-nums text-center">
                   {formatNum(Math.trunc(totals.branchCount))}
                 </td>
-                <td className="py-2.5 px-4 whitespace-nowrap" dir="ltr">
+                <td
+                  className="py-2 px-1.5 2xl:px-2.5 text-right truncate"
+                  dir="ltr"
+                  title={formatEGP(totals.remainingToTarget)}
+                >
                   {renderRemainingValue(totals.remainingToTarget, true)}
                 </td>
               </tr>

@@ -663,101 +663,56 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Top KPI Cards (Filtered & Computed Dynamically) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {/* Card 1: Total Sales & Net Sales (Branches / Unlinked) */}
-        <div
-          className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between"
-          title={`${formatEGP(tab === 'linked' ? tableTotals.sales : unlinkedTotals.sales)} | صافي: ${formatEGP(tab === 'linked' ? tableTotals.netSales : unlinkedTotals.netSales)}`}
-        >
-          <div className="text-xs font-semibold text-slate-500 mb-2">
-            {tab === 'unlinked'
-              ? 'مبيعات السجلات غير المرتبطة بفروع'
-              : parsedEffectiveSector.mode !== 'ALL'
-                ? `مبيعات فروع ${formatSectorFilterSummary(effectiveSector, { maxInline: 2 })}`
-                : 'مبيعات الفروع'}
-          </div>
-          <div className="space-y-1.5">
-            <div>
-              <div className="text-[11px] text-slate-500">إجمالي قيمة المبيعات</div>
-              <span className="text-xl font-bold font-num tabular-nums text-slate-900" dir="ltr">
-                {formatEGP(tab === 'linked' ? tableTotals.sales : unlinkedTotals.sales)}
-              </span>
-            </div>
-            <div className="pt-1 border-t border-slate-100">
-              <div className="text-[11px] text-teal-700">صافي قيمة المبيعات</div>
-              <span className="text-base font-bold font-num tabular-nums text-teal-800" dir="ltr">
-                {formatEGP(tab === 'linked' ? tableTotals.netSales : unlinkedTotals.netSales)}
-              </span>
-            </div>
-          </div>
-          <div className="text-xs text-slate-500 mt-2">
-            {tab === 'linked' ? (
-              <>
-                من <span className="font-num font-semibold text-slate-700">{formatNum(filteredBranches.length)}</span> فرع · التحقيق:{' '}
-                <span className="font-num font-semibold text-teal-700" dir="ltr">
-                  {tableTotals.achievementPct !== null ? formatPctOneDecimal(tableTotals.achievementPct) : '—'}
-                </span>
-              </>
-            ) : (
-              <>
-                عبر <span className="font-num font-semibold text-slate-700">{formatNum(filteredUnlinked.length)}</span> سجل · الضريبة:{' '}
-                <span className="font-num font-semibold text-slate-700" dir="ltr">
-                  {formatEGP(unlinkedTotals.tax)}
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Card 2: Active Branches */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">
+      {/* Top KPI Cards (Compact 3-Card Row) */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {/* Card 1: Active Branches */}
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col justify-between gap-1.5">
+          <div className="text-[11px] font-semibold text-slate-500 leading-snug">
             عدد الفروع النشطة ونسبتها إلى إجمالي عدد الفروع
           </div>
-          <div className="flex items-baseline justify-between gap-3">
-            <span className="text-2xl font-bold font-num tabular-nums text-emerald-700" dir="ltr">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-lg font-bold font-num tabular-nums text-emerald-700 whitespace-nowrap" dir="ltr">
               {formatNum(kpis.activeCount)}
             </span>
-            <span className="text-lg font-bold font-num tabular-nums text-teal-800" dir="ltr">
+            <span className="text-sm font-bold font-num tabular-nums text-teal-800 whitespace-nowrap" dir="ltr">
               {formatPctOneDecimal(kpis.activePct)}
             </span>
           </div>
-          <div className="text-xs text-slate-500 mt-2">
+          <div className="text-[11px] text-slate-500 leading-snug">
             من إجمالي <span className="font-num font-semibold text-slate-700">{formatNum(kpis.totalWithTarget)}</span> فرع له هدف (&gt; 0)
           </div>
         </div>
 
-        {/* Card 3: Inactive Branches */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">
+        {/* Card 2: Inactive Branches */}
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col justify-between gap-1.5">
+          <div className="text-[11px] font-semibold text-slate-500 leading-snug">
             عدد الفروع الغير نشطة ونسبتها إلى إجمالي عدد الفروع
           </div>
-          <div className="flex items-baseline justify-between gap-3">
-            <span className="text-2xl font-bold font-num tabular-nums text-rose-700" dir="ltr">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-lg font-bold font-num tabular-nums text-rose-700 whitespace-nowrap" dir="ltr">
               {formatNum(kpis.inactiveCount)}
             </span>
-            <span className="text-lg font-bold font-num tabular-nums text-rose-700" dir="ltr">
+            <span className="text-sm font-bold font-num tabular-nums text-rose-700 whitespace-nowrap" dir="ltr">
               {formatPctOneDecimal(kpis.inactivePct)}
             </span>
           </div>
-          <div className="text-xs text-slate-500 mt-2">
+          <div className="text-[11px] text-slate-500 leading-snug">
             مبيعات صفرية من أصل <span className="font-num font-semibold text-slate-700">{formatNum(kpis.totalWithTarget)}</span> فرع له هدف
           </div>
         </div>
 
-        {/* Card 4: Branch Efficiency */}
-        <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between">
-          <div className="text-xs font-semibold text-slate-500 mb-2">كفاءة الفروع</div>
-          <div className="flex items-baseline justify-between gap-3">
-            <span className="text-2xl font-bold font-num tabular-nums text-teal-800" dir="ltr">
+        {/* Card 3: Branch Efficiency */}
+        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-col justify-between gap-1.5">
+          <div className="text-[11px] font-semibold text-slate-500 leading-snug">كفاءة الفروع</div>
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-lg font-bold font-num tabular-nums text-teal-800 whitespace-nowrap" dir="ltr">
               {formatPctOneDecimal(kpis.efficiencyPct)}
             </span>
-            <span className="text-sm font-semibold font-num tabular-nums text-slate-700" dir="ltr">
+            <span className="text-xs font-semibold font-num tabular-nums text-slate-700 whitespace-nowrap" dir="ltr">
               {formatNum(kpis.efficientCount)} / {formatNum(kpis.totalWithTarget)}
             </span>
           </div>
-          <div className="text-xs text-slate-500 mt-2">
+          <div className="text-[11px] text-slate-500 leading-snug">
             الفروع المحققة <span className="font-num font-semibold text-slate-700" dir="ltr">&ge; 70.5%</span> من إجمالي الفروع ذات الهدف
           </div>
         </div>
