@@ -2759,12 +2759,35 @@ export async function supabaseSyncItemCategoryTargetsFromDb(db: Database.Databas
 
 export async function supabaseUpsertRepManualTargetsFromDb(
   db: Database.Database,
-  repCodes?: string[]
+  repCodes?: string[],
+  periodKey?: string
 ): Promise<void> {
   const sb = getSupabaseClient();
-  const allRows = db
-    .prepare(`SELECT rep_code, period_key, rep_name, sector_name, target_value, updated_at FROM rep_manual_targets`)
-    .all() as Array<{
+  let cleanPeriod = '';
+  if (periodKey !== undefined) {
+    cleanPeriod = String(periodKey || '').trim();
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(cleanPeriod)) {
+      throw new Error(
+        'لا يمكن مزامنة الأهداف اليدوية بدون تحديد شهر صريح (period_key بصيغة YYYY-MM).'
+      );
+    }
+  }
+  const allRows = (
+    cleanPeriod
+      ? db
+          .prepare(
+            `SELECT rep_code, period_key, rep_name, sector_name, target_value, updated_at
+             FROM rep_manual_targets
+             WHERE period_key = ?`
+          )
+          .all(cleanPeriod)
+      : db
+          .prepare(
+            `SELECT rep_code, period_key, rep_name, sector_name, target_value, updated_at
+             FROM rep_manual_targets`
+          )
+          .all()
+  ) as Array<{
     rep_code: string;
     period_key: string;
     rep_name: string;

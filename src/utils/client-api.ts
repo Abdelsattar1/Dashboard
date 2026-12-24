@@ -461,13 +461,20 @@ export async function handleClientApiRequest<T>(
       endDate?: string;
       periodKey?: string;
     }>(options.body);
-    const { savedCodes } = runSharedHandler(() => handlePutRepManualTargets(ctx, body));
-    if (useSupabase) {
-      await supabaseUpsertRepManualTargetsFromDb(db, savedCodes);
+    const { savedCodes, periodKey } = runSharedHandler(() => handlePutRepManualTargets(ctx, body));
+    if (useSupabase && savedCodes.length > 0) {
+      const explicitPeriod = String(periodKey || '').trim();
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(explicitPeriod)) {
+        throw new ClientHttpError(
+          400,
+          'يرجى اختيار شهر صريح (period_key بصيغة YYYY-MM) قبل حفظ ومزامنة الأهداف اليدوية.'
+        );
+      }
+      await supabaseUpsertRepManualTargetsFromDb(db, savedCodes, explicitPeriod);
       lastCloudSyncAt = Date.now();
     }
     await persistClientDb();
-    return { success: true } as T;
+    return { success: true, periodKey: periodKey || undefined } as T;
   }
 
   if (pathname === '/api/analytics/items' && method === 'GET') {

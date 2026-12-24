@@ -11,6 +11,7 @@ import {
   getSavedCommissionRules,
   getSavedRepTargetMode,
   getTimelineSeries,
+  resolveTargetPeriodKeyForWrite,
   saveCommissionRules,
   saveItemCategoryTargets,
   saveRepManualTargets,
@@ -18,6 +19,7 @@ import {
   type ItemCategoryTargetInput,
   type RepManualTargetInput,
 } from '../../server/analytics-engine.ts';
+import { getActiveBatch } from '../../server/analytics/core-utils.ts';
 import {
   getDepartmentManagerRules,
   saveDepartmentManagerRules,
@@ -128,7 +130,13 @@ export function handlePutRepManualTargets(
       endDate: input.endDate,
       periodKey: input.periodKey,
     });
-    return { success: true as const, savedCodes };
+    const activeBatch = getActiveBatch(ctx.db);
+    const periodKey = resolveTargetPeriodKeyForWrite(ctx.db, activeBatch?.id ?? null, {
+      startDate: input.startDate,
+      endDate: input.endDate,
+      periodKey: input.periodKey,
+    });
+    return { success: true as const, savedCodes, periodKey };
   } catch (err) {
     throw normalizeHandlerError(err, 'تعذر حفظ الأهداف اليدوية للمناديب');
   }

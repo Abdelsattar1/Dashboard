@@ -36,6 +36,49 @@ function formatRepAchievement(pct: number | null | undefined): string {
   return `${pct.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
 }
 
+function extractMonthKeyStrict(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  const isoMatch = s.match(/^(\d{4})-(0[1-9]|1[0-2])(?:-\d{2})?$/);
+  return isoMatch ? `${isoMatch[1]}-${isoMatch[2]}` : '';
+}
+
+function derivePeriodKeyFromDateRange(
+  startDate: string,
+  endDate: string
+): { periodKey: string; reason: 'ok' | 'multi_month' | 'missing' } {
+  const rawStart = String(startDate || '').trim();
+  const rawEnd = String(endDate || '').trim();
+  if (!rawStart || !rawEnd) {
+    return { periodKey: '', reason: 'missing' };
+  }
+  let startM = extractMonthKeyStrict(rawStart);
+  let endM = extractMonthKeyStrict(rawEnd);
+  if (!startM || !endM) {
+    const slashStart = rawStart.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    const slashEnd = rawEnd.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (slashStart && slashEnd) {
+      const s1 = Number(slashStart[1]);
+      const s2 = Number(slashStart[2]);
+      const sy = slashStart[3];
+      const e1 = Number(slashEnd[1]);
+      const e2 = Number(slashEnd[2]);
+      const ey = slashEnd[3];
+      // Disambiguate MM/DD/YYYY when either day field exceeds 12
+      if ((s2 > 12 || e2 > 12) && s1 >= 1 && s1 <= 12 && e1 >= 1 && e1 <= 12) {
+        startM = `${sy}-${String(s1).padStart(2, '0')}`;
+        endM = `${ey}-${String(e1).padStart(2, '0')}`;
+      }
+    }
+  }
+  if (!startM || !endM) {
+    return { periodKey: '', reason: 'missing' };
+  }
+  if (startM === endM) {
+    return { periodKey: startM, reason: 'ok' };
+  }
+  return { periodKey: '', reason: 'multi_month' };
+}
+
 function computeRepAchievement(sales: number, target: number, tax: number): number | null {
   const denom = target - tax;
   if (!Number.isFinite(denom) || denom <= 0) return null;
@@ -122,6 +165,16 @@ export const RepsView: React.FC<RepsViewProps> = ({
   const [savingMode, setSavingMode] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [explicitPeriodKey, setExplicitPeriodKey] = useState<string>('');
+
+  const rangeInfo = useMemo(
+    () => derivePeriodKeyFromDateRange(startDate, endDate),
+    [startDate, endDate]
+  );
+  const effectivePeriodKey =
+    rangeInfo.reason === 'ok'
+      ? rangeInfo.periodKey
+      : extractMonthKeyStrict(explicitPeriodKey);
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const draftsRef = useRef<Record<string, string>>({});
@@ -133,6 +186,14 @@ export const RepsView: React.FC<RepsViewProps> = ({
     setSaveMessage(null);
     setSaveError(null);
   }, [sectorFilter]);
+
+  useEffect(() => {
+    setSaveError(null);
+    setSaveMessage(null);
+    if (rangeInfo.reason === 'ok') {
+      setExplicitPeriodKey('');
+    }
+  }, [startDate, endDate, rangeInfo.reason]);
 
   useEffect(() => {
     // Sync server manual values when reps reload & clear stale drafts that match persisted value
@@ -296,12 +357,26 @@ export const RepsView: React.FC<RepsViewProps> = ({
 
       if (payload.length === 0) return true;
 
+      if (!effectivePeriodKey) {
+        setSaveError(
+          rangeInfo.reason === 'multi_month'
+            ? 'نطاق التاريخ يمتد لأكثر من شهر. يرجى اختيار شهر صريح (YYYY-MM) قبل حفظ ومزامنة الأهداف اليدوية.'
+            : 'نطاق التاريخ غير محدد بشهر واحد. يرجى اختيار شهر صريح (YYYY-MM) قبل حفظ ومزامنة الأهداف اليدوية.'
+        );
+        return false;
+      }
+
       setSavingTargets(true);
       setSaveError(null);
       try {
         await apiRequest('/api/analytics/reps/manual-targets', {
           method: 'PUT',
-          body: JSON.stringify({ targets: payload, startDate, endDate }),
+          body: JSON.stringify({
+            targets: payload,
+            startDate,
+            endDate,
+            periodKey: effectivePeriodKey,
+          }),
         });
 
         setSavedManualOverrides((prev) => {
@@ -340,7 +415,7 @@ export const RepsView: React.FC<RepsViewProps> = ({
         setSavingTargets(false);
       }
     },
-    [canEditTargets, reps, canEditRepRow, getPersistedManualValue, onRefresh, startDate, endDate]
+    [canEditTargets, reps, canEditRepRow, getPersistedManualValue, onRefresh, startDate, endDate, effectivePeriodKey, rangeInfo.reason]
   );
 
   const handleManualDraftChange = (repCode: string, nextValue: string) => {
@@ -697,13 +772,31 @@ export const RepsView: React.FC<RepsViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-3">
               {targetMode === 'manual' && (
-                <div className="inline-flex items-center gap-1.5 text-slate-600">
+                <div className="flex flex-wrap items-center gap-2 text-slate-600">
                   {canEditTargets ? (
                     <>
                       <Cloud className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                       <span>
                         أدخل أو عدّل الهدف لأي مندوب وسيتم الحفظ والتحديث تلقائياً (Upsert) على آخر إدخال، مع الاحتفاظ بالقيم عند التبديل إلى الأوتوماتيك.
                       </span>
+                      {rangeInfo.reason !== 'ok' && (
+                        <label className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-300 bg-amber-50 text-amber-900 font-semibold">
+                          <span>
+                            {rangeInfo.reason === 'multi_month' ? 'اختر شهراً صريحاً:' : 'شهر الهدف:'}
+                          </span>
+                          <input
+                            type="month"
+                            dir="ltr"
+                            aria-label="اختيار شهر الهدف اليدوي"
+                            value={explicitPeriodKey}
+                            onChange={(e) => {
+                              setExplicitPeriodKey(e.target.value);
+                              setSaveError(null);
+                            }}
+                            className="bg-white border border-amber-300 rounded px-1.5 py-0.5 text-[11px] font-num text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-600"
+                          />
+                        </label>
+                      )}
                     </>
                   ) : (
                     <>

@@ -107,6 +107,7 @@ import {
   handleListUsers,
   handleLogin,
   handlePutCompetitionTargets,
+  handlePutRepManualTargets,
   handlePutRepTargetMode,
   handleRecordRuntimeError,
   handleResetUserPassword,
@@ -128,6 +129,7 @@ import {
   fetchBatchScopedOrFallback,
   fetchSalesRecordsFast,
   mergeUniqueRowsById,
+  supabaseUpsertRepManualTargetsFromDb,
   syncSupabaseToLocalDb,
 } from '../src/utils/supabase-sync.ts';
 
@@ -10854,7 +10856,101 @@ async function runAsyncReliabilityTests() {
     g75Db.close();
   }
 
-  console.log('All Sales BI Engine tests PASSED (75/75 assertion groups verified).');
+  // ------------------------------------------------------------------
+  // 76. Manual Rep Target Period Scoping (Single Month + Legacy Empty Row)
+  // ------------------------------------------------------------------
+  {
+    const g76Db = initDatabase(':memory:');
+    const g76Admin: UserProfile = {
+      id: 1,
+      username: 'admin',
+      fullName: 'مدير النظام',
+      email: 'admin@test.local',
+      role: 'admin',
+      allowedSectors: ['ALL'],
+      isActive: true,
+      createdAt: '2026-12-24T00:00:00Z',
+    };
+    const nowIso = '2026-12-24T00:00:00Z';
+    const b76Id = Number(
+      g76Db
+        .prepare(
+          `INSERT INTO import_batches (batch_uuid, filename, imported_by_name, status, created_at)
+           VALUES ('b76-uuid', 'g76.xlsx', 'admin', 'active', ?)`
+        )
+        .run(nowIso).lastInsertRowid
+    );
+    g76Db
+      .prepare(
+        `INSERT INTO sales_reps (batch_id, rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status)
+         VALUES (?, '101179', 'مندوب تجريبي', 'التوريد المباشر', 'محمد مجدي', 1000, 'نشط')`
+      )
+      .run(b76Id);
+    // Simulate legacy empty period_key row previously hydrated from Supabase
+    g76Db
+      .prepare(
+        `INSERT INTO rep_manual_targets (rep_code, period_key, rep_name, sector_name, target_value, updated_at)
+         VALUES ('101179', '', 'مندوب تجريبي', 'التوريد المباشر', 50000, ?)`
+      )
+      .run(nowIso);
+
+    const putRes = handlePutRepManualTargets(
+      { db: g76Db, user: g76Admin },
+      {
+        targets: [{ repCode: '101179', repName: 'مندوب تجريبي', sectorName: 'التوريد المباشر', targetValue: 75000 }],
+        startDate: '2026-12-01',
+        endDate: '2026-12-31',
+      }
+    );
+    assert.deepEqual(putRes, { success: true, savedCodes: ['101179'], periodKey: '2026-12' });
+
+    const capturedUpserts: Array<{ rows: Array<Record<string, unknown>>; opts: Record<string, unknown> }> = [];
+    const mockSb76 = {
+      from(table: string) {
+        assert.equal(table, 'rep_manual_targets');
+        return {
+          async upsert(rows: Array<Record<string, unknown>>, opts: Record<string, unknown>) {
+            capturedUpserts.push({ rows, opts });
+            return { error: null };
+          },
+        };
+      },
+    };
+    try {
+      __setSupabaseClientForTest(mockSb76 as never);
+      await supabaseUpsertRepManualTargetsFromDb(g76Db, putRes.savedCodes, putRes.periodKey);
+      assert.equal(capturedUpserts.length, 1);
+      assert.equal(capturedUpserts[0].rows.length, 1, 'Must sync ONLY the explicit period_key row, ignoring legacy empty row');
+      assert.equal(capturedUpserts[0].rows[0].rep_code, '101179');
+      assert.equal(capturedUpserts[0].rows[0].period_key, '2026-12');
+      assert.equal(capturedUpserts[0].rows[0].target_value, 75000);
+      assert.deepEqual(capturedUpserts[0].opts, { onConflict: 'rep_code,period_key' });
+
+      // Calling without explicit periodKey must still fail closed on legacy empty-period row
+      await assert.rejects(
+        () => supabaseUpsertRepManualTargetsFromDb(g76Db, putRes.savedCodes),
+        /period_key/
+      );
+      // Multi-month range must be rejected cleanly
+      assert.throws(
+        () =>
+          handlePutRepManualTargets(
+            { db: g76Db, user: g76Admin },
+            {
+              targets: [{ repCode: '101179', repName: 'مندوب تجريبي', sectorName: 'التوريد المباشر', targetValue: 80000 }],
+              startDate: '2026-11-01',
+              endDate: '2026-12-31',
+            }
+          ),
+        /YYYY-MM/
+      );
+    } finally {
+      __setSupabaseClientForTest(null);
+      g76Db.close();
+    }
+  }
+
+  console.log('All Sales BI Engine tests PASSED (76/76 assertion groups verified).');
 }
 
 runTests();
