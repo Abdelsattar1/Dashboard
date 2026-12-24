@@ -745,3 +745,53 @@ export function persistClientDb(): Promise<void> {
 export function exportClientDbBytes(): Uint8Array | null {
   return clientRawDb ? clientRawDb.export() : null;
 }
+
+export async function clearClientDbCache(): Promise<void> {
+  if (initPromise) {
+    try {
+      await initPromise;
+    } catch {
+      // Ignore initialization errors while clearing cache
+    }
+  }
+  while (activePersistPromise || queuedPersistPromise) {
+    const pending = queuedPersistPromise ?? activePersistPromise;
+    try {
+      await pending;
+    } catch {
+      // Ignore persistence errors while clearing cache
+    }
+  }
+  const raw = clientRawDb;
+  clientRawDb = null;
+  clientDbAdapter = null;
+  initPromise = null;
+  if (raw) {
+    try {
+      raw.close();
+    } catch {
+      // Ignore close errors
+    }
+  }
+  if (typeof window === 'undefined' || !window.indexedDB) return;
+  try {
+    const idb = await openIdb(5_000);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => resolve(), 5_000);
+      const tx = idb.transaction(IDB_STORE, 'readwrite');
+      const store = tx.objectStore(IDB_STORE);
+      const req = store.delete(IDB_KEY);
+      req.onsuccess = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      req.onerror = () => {
+        clearTimeout(timer);
+        reject(req.error);
+      };
+    });
+  } catch {
+    // Best-effort IndexedDB cleanup
+  }
+}
+

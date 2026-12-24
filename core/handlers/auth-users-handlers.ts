@@ -260,7 +260,7 @@ export async function handleChangeOwnPassword(
   deps: {
     hashPassword: (plain: string) => string | Promise<string>;
     verifyPassword: (plain: string, storedHash: string) => boolean | Promise<boolean>;
-    supabaseChangePassword?: (newPassword: string) => Promise<void>;
+    supabaseChangePassword?: (newPassword: string, currentPassword: string) => Promise<void>;
   }
 ): Promise<{ success: true; user: UserProfile }> {
   const u = requireHandlerUser(ctx.user);
@@ -273,7 +273,7 @@ export async function handleChangeOwnPassword(
 
   if (deps.supabaseChangePassword) {
     try {
-      await deps.supabaseChangePassword(newPass);
+      await deps.supabaseChangePassword(newPass, currentPass);
       return { success: true, user: u };
     } catch (err) {
       throw normalizeHandlerError(err, 'تعذر تحديث كلمة المرور');

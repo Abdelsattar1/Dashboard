@@ -172,9 +172,36 @@ async function startServer() {
     }
   });
 
+  const LOGIN_MAX_ATTEMPTS = 5;
+  const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+
   app.post('/api/auth/login', async (req, res) => {
+    const body = (req.body || {}) as { username?: string; email?: string; password?: string };
+    const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+    const identifier = String(body.email || body.username || '').trim().toLowerCase();
+    const rateKey = `${ip}::${identifier}`;
+    const now = Date.now();
+    if (loginAttempts.size > 500) {
+      for (const [k, v] of loginAttempts) {
+        if (now >= v.resetAt) loginAttempts.delete(k);
+      }
+    }
+    const existingAttempt = loginAttempts.get(rateKey);
+    const attemptEntry =
+      !existingAttempt || now >= existingAttempt.resetAt
+        ? { count: 0, resetAt: now + LOGIN_WINDOW_MS }
+        : existingAttempt;
+    if (attemptEntry.count >= LOGIN_MAX_ATTEMPTS) {
+      res.status(429).json({
+        error: 'تم تجاوز الحد الأقصى لمحاولات تسجيل الدخول. يرجى المحاولة بعد 15 دقيقة.',
+      });
+      return;
+    }
+    attemptEntry.count += 1;
+    loginAttempts.set(rateKey, attemptEntry);
+
     try {
-      const body = (req.body || {}) as { username?: string; email?: string; password?: string };
       const envPasscode = process.env.ADMIN_PASSCODE?.trim();
       const result = await handleLogin({ db, user: null }, body, {
         verifyPassword,
@@ -183,6 +210,7 @@ async function startServer() {
           : undefined,
         signToken: (profile) => signToken({ id: profile.id, username: profile.username, role: profile.role }),
       });
+      loginAttempts.delete(rateKey);
       res.json(result);
     } catch (err) {
       sendRouteError(res, err, 'تعذر تسجيل الدخول');

@@ -58,6 +58,7 @@ import type {
   UserProfile,
 } from './types/bi';
 import { apiRequest, setAuthToken, setOnConnectionIssue, setOnUnauthorized } from './utils/api';
+import { purgeCloudCache } from './utils/client-api';
 import { setActiveSupabaseSession } from './utils/client-auth';
 import { formatDateTime } from './utils/format';
 import { canEditTargetsRole, getRoleShortLabel } from './utils/roles';
@@ -513,6 +514,7 @@ export default function App() {
     setPwModalOpen(false);
     if (isSupabaseConfigured()) {
       await supabaseSignOut().catch(() => {});
+      await purgeCloudCache().catch(() => {});
     }
     checkAuthStatus();
   };

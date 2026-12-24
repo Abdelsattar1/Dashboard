@@ -631,8 +631,42 @@ export async function supabaseSignOut(): Promise<void> {
   await sb.auth.signOut();
 }
 
-export async function supabaseChangeOwnPassword(newPassword: string): Promise<void> {
+export async function supabaseChangeOwnPassword(newPassword: string, currentPassword: string): Promise<void> {
+  const makeBadRequest = (msg: string) => {
+    const err = new Error(msg) as Error & { status?: number };
+    err.status = 400;
+    return err;
+  };
+  if (!currentPassword) {
+    throw makeBadRequest('كلمة المرور الحالية غير صحيحة');
+  }
   const sb = getSupabaseClient();
+  const { data: userData, error: userErr } = await sb.auth.getUser();
+  const email = String(userData?.user?.email || '').trim().toLowerCase();
+  if (userErr || !email) {
+    const err = new Error('تعذر التحقق من الجلسة الحالية.') as Error & { status?: number };
+    err.status = 401;
+    throw err;
+  }
+  const { url, anonKey } = getSupabaseConfig();
+  if (!url || !anonKey) {
+    throw new Error('متغيرات البيئة VITE_SUPABASE_URL و VITE_SUPABASE_ANON_KEY غير مضبوطة.');
+  }
+  const tempClient = createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: 'sb-password-verify-temp',
+    },
+  });
+  const { error: verifyErr } = await tempClient.auth.signInWithPassword({
+    email,
+    password: currentPassword,
+  });
+  if (verifyErr) {
+    throw makeBadRequest('كلمة المرور الحالية غير صحيحة');
+  }
   const { error } = await sb.auth.updateUser({ password: newPassword });
   if (error) throw formatSupabaseError(error, 'تعذر تحديث كلمة المرور في Supabase Auth');
 }
@@ -2925,17 +2959,40 @@ export async function supabaseDeleteCompetition(db: Database.Database, compId: n
   await syncSupabaseToLocalDb(db);
 }
 
-export async function supabaseSyncCompetitionTargetsFromDb(db: Database.Database, compId: number): Promise<void> {
+export async function supabaseSyncCompetitionTargetsFromDb(
+  db: Database.Database,
+  compId: number,
+  onlyKeys?: string[]
+): Promise<void> {
   const sb = getSupabaseClient();
-  const rows = db
-    .prepare(`SELECT competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty FROM competition_targets WHERE competition_id = ?`)
-    .all(compId) as Array<{
+  type TargetSyncRow = {
     competition_id: number;
     participant_key: string;
     target_qty: number;
     industrial_target_qty: number;
     commercial_target_qty: number;
-  }>;
+  };
+  let rows: TargetSyncRow[] = [];
+  if (onlyKeys !== undefined) {
+    const cleanKeys = Array.from(new Set(onlyKeys.map((k) => String(k || '').trim()).filter(Boolean)));
+    if (cleanKeys.length === 0) return;
+    for (let i = 0; i < cleanKeys.length; i += 300) {
+      const keySlice = cleanKeys.slice(i, i + 300);
+      const placeholders = keySlice.map(() => '?').join(', ');
+      const chunk = db
+        .prepare(
+          `SELECT competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty
+           FROM competition_targets
+           WHERE competition_id = ? AND participant_key IN (${placeholders})`
+        )
+        .all(compId, ...keySlice) as TargetSyncRow[];
+      rows.push(...chunk);
+    }
+  } else {
+    rows = db
+      .prepare(`SELECT competition_id, participant_key, target_qty, industrial_target_qty, commercial_target_qty FROM competition_targets WHERE competition_id = ?`)
+      .all(compId) as TargetSyncRow[];
+  }
   if (rows.length === 0) return;
   for (let i = 0; i < rows.length; i += 300) {
     const slice = rows.slice(i, i + 300);

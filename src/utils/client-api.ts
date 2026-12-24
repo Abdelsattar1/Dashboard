@@ -74,7 +74,7 @@ import {
   setActiveSupabaseSession,
   verifyPasswordClient,
 } from './client-auth.ts';
-import { exportClientDbBytes, getClientDb, persistClientDb } from './client-db.ts';
+import { clearClientDbCache, exportClientDbBytes, getClientDb, persistClientDb } from './client-db.ts';
 import {
   getLastSupabaseSyncProgressAt,
   getLastSupabaseSyncStage,
@@ -162,6 +162,27 @@ const CLOUD_SYNC_MAX_DURATION_MS = 420_000; // Absolute 7-minute safety ceiling 
 let lastCloudSyncAt = 0;
 let cloudSyncInFlight: Promise<void> | null = null;
 let cloudSyncAbortController: AbortController | null = null;
+
+export async function purgeCloudCache(): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+  if (cloudSyncAbortController) {
+    try {
+      cloudSyncAbortController.abort();
+    } catch {
+      // Ignore abort errors
+    }
+    cloudSyncAbortController = null;
+  }
+  if (cloudSyncInFlight) {
+    try {
+      await cloudSyncInFlight;
+    } catch {
+      // Ignore in-flight sync errors while purging cache
+    }
+  }
+  lastCloudSyncAt = 0;
+  await clearClientDbCache();
+}
 
 function buildCloudSyncTimeoutError(): Error {
   const stage = getLastSupabaseSyncStage();
@@ -640,7 +661,10 @@ export async function handleClientApiRequest<T>(
       handlePutCompetitionTargets(ctx, { competitionId: compId, targets: body.targets })
     );
     if (useSupabase) {
-      await supabaseSyncCompetitionTargetsFromDb(db, compId);
+      const onlyKeys = (body.targets ?? [])
+        .map((t) => String(t?.participantKey || '').trim())
+        .filter(Boolean);
+      await supabaseSyncCompetitionTargetsFromDb(db, compId, onlyKeys);
       lastCloudSyncAt = Date.now();
     }
     await persistClientDb();
