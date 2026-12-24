@@ -684,6 +684,21 @@ export interface CompetitionDirectSupplyManagerDiagnosticRow {
   soldStandardQty: number;
 }
 
+export interface CompetitionDirectSupplyReconciliation {
+  sectorTotalQty: number;
+  supervisorSumQty: number;
+  supervisorDiffQty: number;
+  supervisorsMatchSectorTotal: boolean;
+  sectorManagerSumQty: number;
+  sectorManagerDiffQty: number;
+  sectorManagersMatchSectorTotal: boolean;
+  sharedStandardQty: number;
+  unlinkedStandardQty: number;
+  unclassifiedStandardQty: number;
+  supervisorNames: string[];
+  sectorManagerNames: string[];
+}
+
 export interface CompetitionAttributionDiagnostics {
   rawTotalStandardQty: number;
   uniqueSectorTotalStandardQty: number;
@@ -707,6 +722,7 @@ export interface CompetitionAttributionDiagnostics {
   unknownRepStatusCount?: number;
   unlistedRepCount?: number;
   directSupplyManagers?: CompetitionDirectSupplyManagerDiagnosticRow[];
+  directSupplyReconciliation?: CompetitionDirectSupplyReconciliation;
   supervisors: CompetitionSupervisorDiagnosticRow[];
 }
 

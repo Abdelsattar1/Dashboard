@@ -11,6 +11,7 @@ import type {
 } from '../types/bi.ts';
 import type { DepartmentManagerRule } from './dept-manager-rules.ts';
 import { normalizeRoleClient } from './client-auth.ts';
+import { canonicalCompareCode } from './normalize.ts';
 
 let cachedSupabase: SupabaseClient | null = null;
 
@@ -1565,7 +1566,7 @@ export async function syncSupabaseToLocalDb(
       rawBranches,
       (b) => `${b.branch_code}::${b.sector_name}::${b.period_key || ''}`
     ).filter((b) => canIncludeSector(b.sector_name));
-    batchReps = activeOnlyOrMerged(rawReps, (r) => r.rep_code).filter((r) => canIncludeSector(r.sector_name));
+    batchReps = activeOnlyOrMerged(rawReps, (r) => canonicalCompareCode(r.rep_code) || r.rep_code).filter((r) => canIncludeSector(r.sector_name));
     batchItems = activeOnlyOrMerged(rawItems, (it) => it.item_code);
     batchCatTargets = activeOnlyOrMerged(
       rawCatTargets,
@@ -2296,14 +2297,14 @@ export async function supabasePushCommittedBatch(
 
   const upsertReps = dedupeByKey(
     reps.map((r): Record<string, unknown> => ({ ...r, batch_id: remoteBatchId })),
-    (r) => String(r.rep_code || '')
+    (r) => canonicalCompareCode(String(r.rep_code || '')) || String(r.rep_code || '')
   );
   try {
     await upsertInChunks('sales_reps', upsertReps, 'rep_code');
   } catch {
     const legacyReps = dedupeByKey(
       reps.map(({ rep_status: _rs, ...rest }): Record<string, unknown> => ({ ...rest, batch_id: remoteBatchId })),
-      (r) => String(r.rep_code || '')
+      (r) => canonicalCompareCode(String(r.rep_code || '')) || String(r.rep_code || '')
     );
     await upsertInChunks('sales_reps', legacyReps, 'rep_code');
   }

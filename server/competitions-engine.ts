@@ -5,6 +5,7 @@ import type {
   CompetitionAttributionDiagnostics,
   CompetitionCatalogItem,
   CompetitionDirectSupplyManagerDiagnosticRow,
+  CompetitionDirectSupplyReconciliation,
   CompetitionExtraGroupDefinition,
   CompetitionExtraGroupMetric,
   CompetitionExtraGroupSummary,
@@ -901,12 +902,13 @@ export function getCompetitionAnalytics(
     sectorCategoriesMap.set(sec, catMap);
   }
 
-  // Load hierarchy metadata from active batch (strictly sector-aware)
+  // Load hierarchy metadata from active batch (strictly sector-aware; latest id wins)
   const repRows = db
     .prepare(
       `SELECT rep_code, rep_name, COALESCE(sector_name, '') AS sector_name, COALESCE(supervisor_name, '') AS supervisor_name, rep_status
        FROM sales_reps
-       WHERE batch_id = ?`
+       WHERE batch_id = ?
+       ORDER BY id DESC`
     )
     .all(batchId) as Array<{
     rep_code: string;
@@ -915,6 +917,12 @@ export function getCompetitionAnalytics(
     supervisor_name: string;
     rep_status: string | null;
   }>;
+
+  const hasExplicitRepStatusColumn = repRows.some(
+    (r) => r.rep_status !== null && r.rep_status !== undefined
+  );
+  const latestRepStatusBySecCode = new Map<string, string | null>();
+  const latestRepStatusByCode = new Map<string, string | null>();
 
   const repBySecExact = new Map<string, (typeof repRows)[number]>();
   const repBySecTrimmed = new Map<string, (typeof repRows)[number]>();
@@ -927,6 +935,15 @@ export function getCompetitionAnalytics(
     const sec = canonicalizeSectorName(r.sector_name);
     const exact = normalizeCode(r.rep_code);
     const trimmed = stripLeadingZeros(exact);
+    const canonCode = canonicalCompareCode(r.rep_code);
+    if (canonCode) {
+      if (sec && !latestRepStatusBySecCode.has(`${sec}::${canonCode}`)) {
+        latestRepStatusBySecCode.set(`${sec}::${canonCode}`, r.rep_status ?? null);
+      }
+      if (!latestRepStatusByCode.has(canonCode)) {
+        latestRepStatusByCode.set(canonCode, r.rep_status ?? null);
+      }
+    }
     if (exact) {
       if (sec) {
         if (!repBySecExact.has(`${sec}::${exact}`)) repBySecExact.set(`${sec}::${exact}`, r);
@@ -1672,16 +1689,42 @@ export function getCompetitionAnalytics(
     set.add(key);
     bucket.set(sec, set);
   };
+  const resolveCanonicalRepStatus = (
+    sec: string,
+    rk: string
+  ): { found: boolean; status: string | null } => {
+    const canonCode = canonicalCompareCode(rk);
+    if (canonCode) {
+      if (sec && latestRepStatusBySecCode.has(`${sec}::${canonCode}`)) {
+        return { found: true, status: latestRepStatusBySecCode.get(`${sec}::${canonCode}`) ?? null };
+      }
+      if (latestRepStatusByCode.has(canonCode)) {
+        return { found: true, status: latestRepStatusByCode.get(canonCode) ?? null };
+      }
+    }
+    return { found: false, status: null };
+  };
+  const isRepAllowedByStatus = (status: string | null): boolean => {
+    const statusCls = classifyRepStatus(status);
+    if (statusCls === 'active') return true;
+    if (statusCls === 'legacy_unset') return !hasExplicitRepStatusColumn;
+    return false;
+  };
   const isRepAllowedInSector = (sec: string, rk: string): boolean => {
     if (!isSectorActiveInBatch(sec)) return false;
     if (!hasActiveRepRoster) return true;
     const rosterRep = findRosterRepInSector(sec, rk);
     if (!rosterRep) {
-      recordExcludedRep(excludedUnlistedRepKeysBySec, sec, rk);
+      const globalStatus = resolveCanonicalRepStatus('', rk);
+      if (globalStatus.found && classifyRepStatus(globalStatus.status) === 'inactive') {
+        recordExcludedRep(excludedInactiveRepKeysBySec, sec, rk);
+      } else {
+        recordExcludedRep(excludedUnlistedRepKeysBySec, sec, rk);
+      }
       return false;
     }
+    if (isRepAllowedByStatus(rosterRep.rep_status)) return true;
     const statusCls = classifyRepStatus(rosterRep.rep_status);
-    if (statusCls === 'active' || statusCls === 'legacy_unset') return true;
     if (statusCls === 'inactive') {
       recordExcludedRep(excludedInactiveRepKeysBySec, sec, rosterRep.rep_code || rk);
     } else {
@@ -1695,9 +1738,11 @@ export function getCompetitionAnalytics(
     if (!sec || !authSet.has(sec) || !isSectorActiveInBatch(sec)) continue;
     const rk = normalizeCode(r.rep_code);
     if (!rk) continue;
-    // Fail-Closed: exclude reps whose explicit `rep_status` is not «نشط» (keeps historical sales totals intact)
-    const statusCls = classifyRepStatus(r.rep_status);
-    if (statusCls !== 'active' && statusCls !== 'legacy_unset') {
+    // Fail-Closed: exclude reps whose latest explicit `rep_status` is not «نشط» (keeps historical sales totals intact)
+    const canonicalStatus = resolveCanonicalRepStatus(sec, rk);
+    const effStatus = canonicalStatus.found ? canonicalStatus.status : r.rep_status;
+    if (!isRepAllowedByStatus(effStatus)) {
+      const statusCls = classifyRepStatus(effStatus);
       if (statusCls === 'inactive') {
         recordExcludedRep(excludedInactiveRepKeysBySec, sec, rk);
       } else {
@@ -2981,6 +3026,31 @@ export function getCompetitionAnalytics(
     );
   }
 
+  // Final Fail-Closed safety gate on the assembled participants list (BEFORE sorting, counting, or exporting).
+  // Guarantees NO `sales_rep` with status != «نشط» (when status column exists) or marked «غير نشط» anywhere
+  // in `sales_reps` can ever survive from saved targets, category_targets, or historical rows.
+  const finalParticipants = participants.filter((p) => {
+    if (p.roleKind !== 'sales_rep') return true;
+    if (!hasActiveRepRoster) return true;
+    const resolvedStatus = resolveCanonicalRepStatus(p.sectorName, p.employeeCode);
+    if (!resolvedStatus.found) {
+      recordExcludedRep(excludedUnlistedRepKeysBySec, p.sectorName, p.employeeCode);
+      return false;
+    }
+    const statusCls = classifyRepStatus(resolvedStatus.status);
+    if (statusCls === 'inactive') {
+      recordExcludedRep(excludedInactiveRepKeysBySec, p.sectorName, p.employeeCode);
+      return false;
+    }
+    if (hasExplicitRepStatusColumn && statusCls !== 'active') {
+      recordExcludedRep(excludedUnknownStatusRepKeysBySec, p.sectorName, p.employeeCode);
+      return false;
+    }
+    return true;
+  });
+  participants.length = 0;
+  participants.push(...finalParticipants);
+
   const roleOrder: Record<CompetitionParticipantRow['roleKind'], number> = {
     department_manager: 0,
     sector_manager: 1,
@@ -3172,6 +3242,35 @@ export function getCompetitionAnalytics(
   }
   const excludedRepCount = inactiveRepCount + unknownRepStatusCount + unlistedRepCount;
 
+  let directSupplyReconciliation: CompetitionDirectSupplyReconciliation | undefined;
+  if (directVisible) {
+    const dsSectorTotalQty = roundQty(sectorSplitMap.get(DIRECT_SUPPLY_CANON)?.total ?? 0);
+    const dsSupRows = supervisorDiagRows.filter(
+      (s) => s.sectorName === DIRECT_SUPPLY_CANON && s.mode === 'branch_assigned_both_groups'
+    );
+    const dsSupSumQty = roundQty(dsSupRows.reduce((acc, s) => acc + s.soldStandardQty, 0));
+    const dsSupDiffQty = roundQty(dsSectorTotalQty - dsSupSumQty);
+
+    const dsMgrRows = directSupplyManagerDiagRows.filter((m) => m.roleKind === 'sector_manager');
+    const dsMgrSumQty = roundQty(dsMgrRows.reduce((acc, m) => acc + m.soldStandardQty, 0));
+    const dsMgrDiffQty = roundQty(dsSectorTotalQty - dsMgrSumQty);
+
+    directSupplyReconciliation = {
+      sectorTotalQty: dsSectorTotalQty,
+      supervisorSumQty: dsSupSumQty,
+      supervisorDiffQty: dsSupDiffQty,
+      supervisorsMatchSectorTotal: Math.abs(dsSupDiffQty) <= 0.01,
+      sectorManagerSumQty: dsMgrSumQty,
+      sectorManagerDiffQty: dsMgrDiffQty,
+      sectorManagersMatchSectorTotal: Math.abs(dsMgrDiffQty) <= 0.01,
+      sharedStandardQty: roundQty(sharedStandardQty),
+      unlinkedStandardQty: roundQty(unlinkedStandardQty),
+      unclassifiedStandardQty: roundQty(directSupplyUnclassifiedQty),
+      supervisorNames: dsSupRows.map((s) => s.supervisorName),
+      sectorManagerNames: dsMgrRows.map((m) => m.employeeName),
+    };
+  }
+
   const attributionDiagnostics: CompetitionAttributionDiagnostics = {
     rawTotalStandardQty: roundedVisibleRawTotal,
     uniqueSectorTotalStandardQty: roundedSoldTotal,
@@ -3195,6 +3294,7 @@ export function getCompetitionAnalytics(
     unknownRepStatusCount,
     unlistedRepCount,
     directSupplyManagers: directSupplyManagerDiagRows,
+    ...(directSupplyReconciliation ? { directSupplyReconciliation } : {}),
     supervisors: supervisorDiagRows,
   };
 

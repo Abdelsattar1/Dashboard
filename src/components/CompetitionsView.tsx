@@ -98,6 +98,14 @@ function prefixMetricLabel(prefix: string, groupLabel: string): string {
   return `${prefix}${clean}`;
 }
 
+function compactGroupLabel(label: string): string {
+  const clean = label.replace(/\s+/g, ' ').trim();
+  const stripped = clean
+    .replace(/^(?:الأصناف|الاصناف|أصناف|اصناف|مجموعة)\s+/u, '')
+    .trim();
+  return stripped || clean;
+}
+
 function formatQty(value: number | null | undefined): string {
   return formatWholeQty(value);
 }
@@ -1162,18 +1170,29 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         itemCount: selectedGroupCounts.extraCounts[def.key] ?? serverEg?.itemCount ?? 0,
         soldQty,
         targetQty,
-        achievementPct: safeAchievementPct(soldQty, targetQty),
+        achievementPct: safeAchievementPct(Math.round(soldQty), Math.round(targetQty)),
       };
     });
 
     const extraTargetTotal = extraGroupsSummary.reduce((acc, g) => acc + g.targetQty, 0);
+    const extraSoldTotal = extraGroupsSummary.reduce((acc, g) => acc + g.soldQty, 0);
     const roundedIndTarget = roundQty(totalIndTarget);
     const roundedComTarget = roundQty(totalComTarget);
     const roundedTarget = roundQty(roundedIndTarget + roundedComTarget + extraTargetTotal);
 
     const indSoldTotal = data?.summary.totalIndustrialSoldQty ?? 0;
     const comSoldTotal = data?.summary.totalCommercialSoldQty ?? 0;
-    const soldTotal = data?.summary.totalStandardSoldQty ?? 0;
+    const serverSoldTotal = data?.summary.totalStandardSoldQty ?? 0;
+    const groupedSoldTotal = roundQty(indSoldTotal + comSoldTotal + extraSoldTotal);
+    // Keep overall sold unified with the displayed group cards whenever they cover all items
+    const soldTotal = Math.abs(groupedSoldTotal - serverSoldTotal) <= 0.05 ? groupedSoldTotal : serverSoldTotal;
+
+    const dispIndSold = Math.round(indSoldTotal);
+    const dispComSold = Math.round(comSoldTotal);
+    const dispSold = Math.round(soldTotal);
+    const dispIndTarget = Math.round(roundedIndTarget);
+    const dispComTarget = Math.round(roundedComTarget);
+    const dispTarget = Math.round(roundedTarget);
 
     return {
       totalIndustrialSoldQty: indSoldTotal,
@@ -1182,9 +1201,9 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       totalIndustrialTargetQty: roundedIndTarget,
       totalCommercialTargetQty: roundedComTarget,
       totalTargetQty: roundedTarget,
-      industrialAchievementPct: safeAchievementPct(indSoldTotal, roundedIndTarget),
-      commercialAchievementPct: safeAchievementPct(comSoldTotal, roundedComTarget),
-      overallAchievementPct: safeAchievementPct(soldTotal, roundedTarget),
+      industrialAchievementPct: safeAchievementPct(dispIndSold, dispIndTarget),
+      commercialAchievementPct: safeAchievementPct(dispComSold, dispComTarget),
+      overallAchievementPct: safeAchievementPct(dispSold, dispTarget),
       extraGroups: extraGroupsSummary,
     };
   }, [
@@ -1278,7 +1297,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
           itemCount: selectedGroupCounts.extraCounts[def.key] ?? 0,
           soldQty,
           targetQty,
-          achievementPct: safeAchievementPct(soldQty, targetQty),
+          achievementPct: safeAchievementPct(Math.round(soldQty), Math.round(targetQty)),
         };
       });
 
@@ -1346,9 +1365,9 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
         industrialTargetQty,
         commercialTargetQty,
         totalTargetQty,
-        industrialAchievementPct: safeAchievementPct(industrialSoldQty, industrialTargetQty),
-        commercialAchievementPct: safeAchievementPct(commercialSoldQty, commercialTargetQty),
-        overallAchievementPct: safeAchievementPct(totalStandardSoldQty, totalTargetQty),
+        industrialAchievementPct: safeAchievementPct(Math.round(industrialSoldQty), Math.round(industrialTargetQty)),
+        commercialAchievementPct: safeAchievementPct(Math.round(commercialSoldQty), Math.round(commercialTargetQty)),
+        overallAchievementPct: safeAchievementPct(Math.round(totalStandardSoldQty), Math.round(totalTargetQty)),
         extraGroups: buildExtraTotals(extraSoldMap, extraTargetMap),
         isDeduplicated: false,
       };
@@ -1450,9 +1469,9 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
       industrialTargetQty,
       commercialTargetQty,
       totalTargetQty,
-      industrialAchievementPct: safeAchievementPct(industrialSoldQty, industrialTargetQty),
-      commercialAchievementPct: safeAchievementPct(commercialSoldQty, commercialTargetQty),
-      overallAchievementPct: safeAchievementPct(totalStandardSoldQty, totalTargetQty),
+      industrialAchievementPct: safeAchievementPct(Math.round(industrialSoldQty), Math.round(industrialTargetQty)),
+      commercialAchievementPct: safeAchievementPct(Math.round(commercialSoldQty), Math.round(commercialTargetQty)),
+      overallAchievementPct: safeAchievementPct(Math.round(totalStandardSoldQty), Math.round(totalTargetQty)),
       extraGroups: buildExtraTotals(extraSoldMap, extraTargetMap),
       isDeduplicated: true,
     };
@@ -2895,99 +2914,140 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                 </div>
               )}
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-right">
-                <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+            <div className="w-full overflow-x-hidden">
+              {(() => {
+                const extraCount = extraGroupDefs.length;
+                const namePct = Math.max(15, 20 - extraCount * 1.5);
+                const rolePct = Math.max(9, 12 - extraCount);
+                const remPct = 100 - namePct - rolePct;
+                const groupCount = 2 + extraCount;
+                const totalWeight = groupCount * (1 + 1.15 + 1.05);
+                const soldColPct = (remPct * 1) / totalWeight;
+                const targetColPct = (remPct * 1.15) / totalWeight;
+                const achColPct = (remPct * 1.05) / totalWeight;
+                const shortG1 = compactGroupLabel(displayGroup1Label);
+                const shortG2 = compactGroupLabel(displayGroup2Label);
+                return (
+              <table className="w-full table-fixed text-xs text-right border-collapse">
+                <colgroup>
+                  <col style={{ width: `${namePct}%` }} />
+                  <col style={{ width: `${rolePct}%` }} />
+                  <col style={{ width: `${soldColPct}%` }} />
+                  <col style={{ width: `${soldColPct}%` }} />
+                  {extraGroupDefs.map((def) => (
+                    <col key={`col-sold-${def.key}`} style={{ width: `${soldColPct}%` }} />
+                  ))}
+                  <col style={{ width: `${targetColPct}%` }} />
+                  <col style={{ width: `${targetColPct}%` }} />
+                  {extraGroupDefs.map((def) => (
+                    <col key={`col-target-${def.key}`} style={{ width: `${targetColPct}%` }} />
+                  ))}
+                  <col style={{ width: `${achColPct}%` }} />
+                  <col style={{ width: `${achColPct}%` }} />
+                  {extraGroupDefs.map((def) => (
+                    <col key={`col-ach-${def.key}`} style={{ width: `${achColPct}%` }} />
+                  ))}
+                </colgroup>
+                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
                   <tr>
-                    <th className="py-3 px-4 whitespace-nowrap">الاسم</th>
-                    <th className="py-3 px-4 whitespace-nowrap">المسمى الوظيفي / الدور</th>
-                    <th className="py-3 px-4 whitespace-nowrap">
+                    <th className="py-2 px-1.5 text-right leading-tight">الاسم</th>
+                    <th className="py-2 px-1.5 text-right leading-tight">المسمى / الدور</th>
+                    <th className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('مبيعات ', displayGroup1Label)}>
                       <button
                         onClick={() => toggleSort('industrialSoldQty')}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
                       >
-                        <span>{prefixMetricLabel('مبيعات ', displayGroup1Label)}</span>
-                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span className="line-clamp-2">{`مبيعات ${shortG1}`}</span>
+                        <ArrowUpDown className="w-3 h-3 shrink-0" />
                       </button>
                     </th>
-                    <th className="py-3 px-4 whitespace-nowrap">
+                    <th className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('مبيعات ', displayGroup2Label)}>
                       <button
                         onClick={() => toggleSort('commercialSoldQty')}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
                       >
-                        <span>{prefixMetricLabel('مبيعات ', displayGroup2Label)}</span>
-                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span className="line-clamp-2">{`مبيعات ${shortG2}`}</span>
+                        <ArrowUpDown className="w-3 h-3 shrink-0" />
                       </button>
                     </th>
-                    {extraGroupDefs.map((def) => (
-                      <th key={`th-sold-${def.key}`} className="py-3 px-4 whitespace-nowrap">
-                        <button
-                          onClick={() => toggleSort(`extraSold:${def.key}`)}
-                          className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
-                        >
-                          <span>{prefixMetricLabel('مبيعات ', def.label)}</span>
-                          <ArrowUpDown className="w-3.5 h-3.5" />
-                        </button>
-                      </th>
-                    ))}
-                    <th className="py-3 px-4 whitespace-nowrap">
+                    {extraGroupDefs.map((def) => {
+                      const shortExtra = compactGroupLabel(def.label);
+                      return (
+                        <th key={`th-sold-${def.key}`} className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('مبيعات ', def.label)}>
+                          <button
+                            onClick={() => toggleSort(`extraSold:${def.key}`)}
+                            className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
+                          >
+                            <span className="line-clamp-2">{`مبيعات ${shortExtra}`}</span>
+                            <ArrowUpDown className="w-3 h-3 shrink-0" />
+                          </button>
+                        </th>
+                      );
+                    })}
+                    <th className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('هدف ', displayGroup1Label)}>
                       <button
                         onClick={() => toggleSort('industrialTargetQty')}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
                       >
-                        <span>{prefixMetricLabel('هدف ', displayGroup1Label)}</span>
-                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span className="line-clamp-2">{`هدف ${shortG1}`}</span>
+                        <ArrowUpDown className="w-3 h-3 shrink-0" />
                       </button>
                     </th>
-                    <th className="py-3 px-4 whitespace-nowrap">
+                    <th className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('هدف ', displayGroup2Label)}>
                       <button
                         onClick={() => toggleSort('commercialTargetQty')}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
                       >
-                        <span>{prefixMetricLabel('هدف ', displayGroup2Label)}</span>
-                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span className="line-clamp-2">{`هدف ${shortG2}`}</span>
+                        <ArrowUpDown className="w-3 h-3 shrink-0" />
                       </button>
                     </th>
-                    {extraGroupDefs.map((def) => (
-                      <th key={`th-target-${def.key}`} className="py-3 px-4 whitespace-nowrap">
-                        <button
-                          onClick={() => toggleSort(`extraTarget:${def.key}`)}
-                          className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
-                        >
-                          <span>{prefixMetricLabel('هدف ', def.label)}</span>
-                          <ArrowUpDown className="w-3.5 h-3.5" />
-                        </button>
-                      </th>
-                    ))}
-                    <th className="py-3 px-4 whitespace-nowrap">
+                    {extraGroupDefs.map((def) => {
+                      const shortExtra = compactGroupLabel(def.label);
+                      return (
+                        <th key={`th-target-${def.key}`} className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('هدف ', def.label)}>
+                          <button
+                            onClick={() => toggleSort(`extraTarget:${def.key}`)}
+                            className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
+                          >
+                            <span className="line-clamp-2">{`هدف ${shortExtra}`}</span>
+                            <ArrowUpDown className="w-3 h-3 shrink-0" />
+                          </button>
+                        </th>
+                      );
+                    })}
+                    <th className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('نسبة تحقيق ', displayGroup1Label)}>
                       <button
                         onClick={() => toggleSort('industrialAchievementPct')}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
                       >
-                        <span>{prefixMetricLabel('نسبة تحقيق ', displayGroup1Label)}</span>
-                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span className="line-clamp-2">{`تحقيق ${shortG1}`}</span>
+                        <ArrowUpDown className="w-3 h-3 shrink-0" />
                       </button>
                     </th>
-                    <th className="py-3 px-4 whitespace-nowrap">
+                    <th className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('نسبة تحقيق ', displayGroup2Label)}>
                       <button
                         onClick={() => toggleSort('commercialAchievementPct')}
-                        className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
+                        className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
                       >
-                        <span>{prefixMetricLabel('نسبة تحقيق ', displayGroup2Label)}</span>
-                        <ArrowUpDown className="w-3.5 h-3.5" />
+                        <span className="line-clamp-2">{`تحقيق ${shortG2}`}</span>
+                        <ArrowUpDown className="w-3 h-3 shrink-0" />
                       </button>
                     </th>
-                    {extraGroupDefs.map((def) => (
-                      <th key={`th-ach-${def.key}`} className="py-3 px-4 whitespace-nowrap">
-                        <button
-                          onClick={() => toggleSort(`extraAch:${def.key}`)}
-                          className="inline-flex items-center gap-1 cursor-pointer hover:text-slate-900"
-                        >
-                          <span>{prefixMetricLabel('نسبة تحقيق ', def.label)}</span>
-                          <ArrowUpDown className="w-3.5 h-3.5" />
-                        </button>
-                      </th>
-                    ))}
+                    {extraGroupDefs.map((def) => {
+                      const shortExtra = compactGroupLabel(def.label);
+                      return (
+                        <th key={`th-ach-${def.key}`} className="py-2 px-1.5 text-center leading-tight" title={prefixMetricLabel('نسبة تحقيق ', def.label)}>
+                          <button
+                            onClick={() => toggleSort(`extraAch:${def.key}`)}
+                            className="inline-flex items-center justify-center gap-0.5 max-w-full cursor-pointer hover:text-slate-900 leading-tight"
+                          >
+                            <span className="line-clamp-2">{`تحقيق ${shortExtra}`}</span>
+                            <ArrowUpDown className="w-3 h-3 shrink-0" />
+                          </button>
+                        </th>
+                      );
+                    })}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -3016,14 +3076,16 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                 : 'hover:bg-slate-50/70'
                             }
                           >
-                            <td className="py-2.5 px-4 whitespace-nowrap">
-                              <div className="font-semibold text-slate-900">{r.employeeName}</div>
-                              <div className="text-[11px] text-slate-500 mt-0.5">
+                            <td className="py-2 px-1.5 min-w-0">
+                              <div className="font-semibold text-slate-900 leading-tight truncate" title={r.employeeName}>
+                                {r.employeeName}
+                              </div>
+                              <div className="text-[10px] text-slate-500 mt-0.5 truncate" title={`${r.sectorName}${r.employeeCode ? ` · ${r.employeeCode}` : ''}`}>
                                 {r.sectorName}
                                 {r.employeeCode ? ` · ${r.employeeCode}` : ''}
                               </div>
                               {r.assignedCategories.length > 0 && (
-                                <div className="text-[11px] text-teal-800 mt-0.5 whitespace-normal max-w-[240px]">
+                                <div className="text-[10px] text-teal-800 mt-0.5 line-clamp-2 leading-tight" title={`الفئات: ${r.assignedCategories.join('، ')}`}>
                                   الفئات: {r.assignedCategories.join('، ')}
                                 </div>
                               )}
@@ -3036,27 +3098,31 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                       [r.participantKey]: !prev[r.participantKey],
                                     }))
                                   }
-                                  className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 hover:text-teal-900 cursor-pointer"
+                                  className="mt-0.5 inline-flex items-center gap-0.5 text-[10px] font-semibold text-teal-700 hover:text-teal-900 cursor-pointer"
                                 >
-                                  <span>أصناف القطاع المحققة ({formatNum(achievedList.length)})</span>
+                                  <span>أصناف محققة ({formatNum(achievedList.length)})</span>
                                   {isExpanded ? (
-                                    <ChevronUp className="w-3 h-3" />
+                                    <ChevronUp className="w-3 h-3 shrink-0" />
                                   ) : (
-                                    <ChevronDown className="w-3 h-3" />
+                                    <ChevronDown className="w-3 h-3 shrink-0" />
                                   )}
                                 </button>
                               )}
                             </td>
 
-                            <td className="py-2.5 px-4 whitespace-nowrap">
-                              <div className="text-xs font-semibold text-slate-800">{r.roleLabel}</div>
+                            <td className="py-2 px-1.5 min-w-0">
+                              <div className="text-[11px] font-semibold text-slate-800 leading-tight truncate" title={r.roleLabel}>
+                                {r.roleLabel}
+                              </div>
                               {r.isAutoTarget && (
-                                <div className="text-[11px] text-teal-700 mt-0.5">تجميع تلقائي لأهداف النطاق</div>
+                                <div className="text-[10px] text-teal-700 mt-0.5 leading-tight line-clamp-2">
+                                  تجميع تلقائي
+                                </div>
                               )}
                             </td>
 
                             <td
-                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                              className={`py-2 px-1.5 text-center font-num tabular-nums font-semibold truncate ${
                                 !indApplicable
                                   ? 'text-slate-400'
                                   : r.industrialSoldQty === 0
@@ -3069,7 +3135,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                             </td>
 
                             <td
-                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                              className={`py-2 px-1.5 text-center font-num tabular-nums font-semibold truncate ${
                                 !comApplicable
                                   ? 'text-slate-400'
                                   : r.commercialSoldQty === 0
@@ -3087,7 +3153,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               return (
                                 <td
                                   key={`cell-sold-${r.participantKey}-${def.key}`}
-                                  className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                  className={`py-2 px-1.5 text-center font-num tabular-nums font-semibold truncate ${
                                     !isApp
                                       ? 'text-slate-400'
                                       : m!.soldQty === 0
@@ -3101,7 +3167,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               );
                             })}
 
-                            <td className="py-2.5 px-4 whitespace-nowrap">
+                            <td className="py-2 px-1.5 text-center">
                               {!indApplicable ? (
                                 <span className="font-num tabular-nums font-semibold text-slate-400 inline-block" dir="ltr">
                                   —
@@ -3142,13 +3208,13 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                             },
                                     }));
                                   }}
-                                  className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
+                                  className="w-16 xl:w-20 max-w-full px-1.5 py-1 text-[11px] font-num tabular-nums border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white text-center"
                                   dir="ltr"
                                 />
                               )}
                             </td>
 
-                            <td className="py-2.5 px-4 whitespace-nowrap">
+                            <td className="py-2 px-1.5 text-center">
                               {!comApplicable ? (
                                 <span className="font-num tabular-nums font-semibold text-slate-400 inline-block" dir="ltr">
                                   —
@@ -3189,7 +3255,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                             },
                                     }));
                                   }}
-                                  className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
+                                  className="w-16 xl:w-20 max-w-full px-1.5 py-1 text-[11px] font-num tabular-nums border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white text-center"
                                   dir="ltr"
                                 />
                               )}
@@ -3200,7 +3266,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               const isApp = Boolean(m?.applicable);
                               const egRawSlot = def.sectorSlots?.[r.sectorName] ?? def.slot;
                               return (
-                                <td key={`cell-target-${r.participantKey}-${def.key}`} className="py-2.5 px-4 whitespace-nowrap">
+                                <td key={`cell-target-${r.participantKey}-${def.key}`} className="py-2 px-1.5 text-center">
                                   {!isApp ? (
                                     <span className="font-num tabular-nums font-semibold text-slate-400 inline-block" dir="ltr">
                                       —
@@ -3241,7 +3307,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                                 },
                                         }));
                                       }}
-                                      className="w-28 px-2.5 py-1.5 text-xs font-num tabular-nums border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white"
+                                      className="w-16 xl:w-20 max-w-full px-1.5 py-1 text-[11px] font-num tabular-nums border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-600 bg-white text-center"
                                       dir="ltr"
                                     />
                                   )}
@@ -3250,7 +3316,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                             })}
 
                             <td
-                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                              className={`py-2 px-1.5 text-center font-num tabular-nums font-semibold truncate ${
                                 !indApplicable || r.industrialAchievementPct === null
                                   ? 'text-slate-400'
                                   : r.industrialAchievementPct >= 100
@@ -3263,7 +3329,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                             </td>
 
                             <td
-                              className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                              className={`py-2 px-1.5 text-center font-num tabular-nums font-semibold truncate ${
                                 !comApplicable || r.commercialAchievementPct === null
                                   ? 'text-slate-400'
                                   : r.commercialAchievementPct >= 100
@@ -3282,7 +3348,7 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                               return (
                                 <td
                                   key={`cell-ach-${r.participantKey}-${def.key}`}
-                                  className={`py-2.5 px-4 font-num tabular-nums font-semibold whitespace-nowrap ${
+                                  className={`py-2 px-1.5 text-center font-num tabular-nums font-semibold truncate ${
                                     !isApp || pct === null
                                       ? 'text-slate-400'
                                       : pct >= 100
@@ -3298,22 +3364,22 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                           </tr>
                           {isExpanded && achievedList.length > 0 && (
                             <tr className="bg-slate-50/90">
-                              <td colSpan={8 + extraGroupDefs.length * 3} className="px-6 py-3">
+                              <td colSpan={8 + extraGroupDefs.length * 3} className="px-3 py-2">
                                 <div className="border border-slate-200 rounded-lg bg-white overflow-hidden">
-                                  <div className="px-3 py-2 bg-slate-100/80 border-b border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-between">
-                                    <span>تفاصيل أصناف المسابقة المحققة — {r.employeeName} ({r.sectorName})</span>
-                                    <span className="font-num">{formatNum(achievedList.length)} صنف</span>
+                                  <div className="px-3 py-1.5 bg-slate-100/80 border-b border-slate-200 text-[11px] font-bold text-slate-700 flex items-center justify-between">
+                                    <span className="truncate">تفاصيل أصناف المسابقة المحققة — {r.employeeName} ({r.sectorName})</span>
+                                    <span className="font-num shrink-0 mr-2">{formatNum(achievedList.length)} صنف</span>
                                   </div>
-                                  <table className="w-full text-xs text-right">
-                                    <thead className="bg-slate-50 text-[11px] text-slate-500 border-b border-slate-100">
+                                  <table className="w-full table-fixed text-[11px] text-right border-collapse">
+                                    <thead className="bg-slate-50 text-[10px] text-slate-500 border-b border-slate-100">
                                       <tr>
-                                        {r.managedSectors.length > 1 && <th className="py-1.5 px-3">القطاع</th>}
-                                        <th className="py-1.5 px-3">كود الصنف</th>
-                                        <th className="py-1.5 px-3">اسم الصنف</th>
-                                        <th className="py-1.5 px-3">المجموعة</th>
-                                        <th className="py-1.5 px-3">الكمية الفعلية</th>
-                                        <th className="py-1.5 px-3">معامل الشدة</th>
-                                        <th className="py-1.5 px-3">الكمية المعيارية</th>
+                                        {r.managedSectors.length > 1 && <th className="py-1.5 px-1.5 w-[14%]">القطاع</th>}
+                                        <th className="py-1.5 px-1.5 w-[14%]">كود الصنف</th>
+                                        <th className="py-1.5 px-1.5">اسم الصنف</th>
+                                        <th className="py-1.5 px-1.5 w-[16%]">المجموعة</th>
+                                        <th className="py-1.5 px-1.5 w-[12%] text-center">الكمية الفعلية</th>
+                                        <th className="py-1.5 px-1.5 w-[11%] text-center">معامل الشدة</th>
+                                        <th className="py-1.5 px-1.5 w-[13%] text-center">المعيارية</th>
                                       </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-100">
@@ -3322,22 +3388,22 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                                         return (
                                         <tr key={`${it.sectorName}::${it.itemCode}`}>
                                           {r.managedSectors.length > 1 && (
-                                            <td className="py-1.5 px-3 text-slate-600">{it.sectorName}</td>
+                                            <td className="py-1.5 px-1.5 text-slate-600 truncate" title={it.sectorName}>{it.sectorName}</td>
                                           )}
-                                          <td className="py-1.5 px-3 font-num text-slate-500" dir="ltr">
+                                          <td className="py-1.5 px-1.5 font-num text-slate-500 truncate" dir="ltr">
                                             {it.itemCode}
                                           </td>
-                                          <td className="py-1.5 px-3 font-medium text-slate-900">{it.itemName}</td>
-                                          <td className="py-1.5 px-3 text-slate-700">
+                                          <td className="py-1.5 px-1.5 font-medium text-slate-900 truncate" title={it.itemName}>{it.itemName}</td>
+                                          <td className="py-1.5 px-1.5 text-slate-700 truncate">
                                             {formatAssignedGroupLabel(it.itemGroup, it.classAType, itemSecLabels.g1, itemSecLabels.g2)}
                                           </td>
-                                          <td className="py-1.5 px-3 font-num tabular-nums text-slate-700" dir="ltr">
+                                          <td className="py-1.5 px-1.5 text-center font-num tabular-nums text-slate-700" dir="ltr">
                                             {formatQty(it.rawQty)}
                                           </td>
-                                          <td className="py-1.5 px-3 font-num tabular-nums text-slate-600" dir="ltr">
+                                          <td className="py-1.5 px-1.5 text-center font-num tabular-nums text-slate-600" dir="ltr">
                                             ×{formatFactor(it.equivalentFactor)}
                                           </td>
-                                            <td className="py-1.5 px-3 font-num tabular-nums font-semibold text-teal-800" dir="ltr">
+                                            <td className="py-1.5 px-1.5 text-center font-num tabular-nums font-semibold text-teal-800" dir="ltr">
                                               {formatQty(it.standardQty)}
                                             </td>
                                           </tr>
@@ -3355,51 +3421,53 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                   )}
                 </tbody>
                 {filteredRows.length > 0 && (
-                  <tfoot className="bg-sky-50 border-t-2 border-slate-300 font-bold text-slate-900">
+                  <tfoot className="bg-sky-50 border-t-2 border-slate-300 font-bold text-slate-900 text-[11px]">
                     <tr>
-                      <td colSpan={2} className="py-2.5 px-4 whitespace-nowrap">
+                      <td colSpan={2} className="py-2 px-1.5 truncate" title={exportTotals.isDeduplicated
+                          ? `الإجمالي غير المكرر (${formatNum(filteredRows.length)} مشارك)`
+                          : `الإجمالي (${formatNum(filteredRows.length)} مشارك)`}>
                         {exportTotals.isDeduplicated
                           ? `الإجمالي غير المكرر (${formatNum(filteredRows.length)} مشارك)`
                           : `الإجمالي (${formatNum(filteredRows.length)} مشارك)`}
                       </td>
-                      <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                      <td className="py-2 px-1.5 text-center font-num tabular-nums truncate" dir="ltr">
                         {formatQty(exportTotals.industrialSoldQty)}
                       </td>
-                      <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                      <td className="py-2 px-1.5 text-center font-num tabular-nums truncate" dir="ltr">
                         {formatQty(exportTotals.commercialSoldQty)}
                       </td>
                       {extraGroupDefs.map((def) => {
                         const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
                         return (
-                          <td key={`tfoot-sold-${def.key}`} className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                          <td key={`tfoot-sold-${def.key}`} className="py-2 px-1.5 text-center font-num tabular-nums truncate" dir="ltr">
                             {formatQty(m?.soldQty ?? 0)}
                           </td>
                         );
                       })}
-                      <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                      <td className="py-2 px-1.5 text-center font-num tabular-nums truncate" dir="ltr">
                         {formatQty(exportTotals.industrialTargetQty)}
                       </td>
-                      <td className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                      <td className="py-2 px-1.5 text-center font-num tabular-nums truncate" dir="ltr">
                         {formatQty(exportTotals.commercialTargetQty)}
                       </td>
                       {extraGroupDefs.map((def) => {
                         const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
                         return (
-                          <td key={`tfoot-target-${def.key}`} className="py-2.5 px-4 font-num tabular-nums whitespace-nowrap" dir="ltr">
+                          <td key={`tfoot-target-${def.key}`} className="py-2 px-1.5 text-center font-num tabular-nums truncate" dir="ltr">
                             {formatQty(m?.targetQty ?? 0)}
                           </td>
                         );
                       })}
-                      <td className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
+                      <td className="py-2 px-1.5 text-center font-num tabular-nums text-teal-900 truncate" dir="ltr">
                         {formatAchievement(exportTotals.industrialAchievementPct)}
                       </td>
-                      <td className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
+                      <td className="py-2 px-1.5 text-center font-num tabular-nums text-teal-900 truncate" dir="ltr">
                         {formatAchievement(exportTotals.commercialAchievementPct)}
                       </td>
                       {extraGroupDefs.map((def) => {
                         const m = exportTotals.extraGroups.find((eg) => eg.key === def.key);
                         return (
-                          <td key={`tfoot-ach-${def.key}`} className="py-2.5 px-4 font-num tabular-nums text-teal-900 whitespace-nowrap" dir="ltr">
+                          <td key={`tfoot-ach-${def.key}`} className="py-2 px-1.5 text-center font-num tabular-nums text-teal-900 truncate" dir="ltr">
                             {formatAchievement(m?.achievementPct ?? null)}
                           </td>
                         );
@@ -3408,6 +3476,8 @@ export const CompetitionsView: React.FC<CompetitionsViewProps> = ({
                   </tfoot>
                 )}
               </table>
+                );
+              })()}
             </div>
           </div>
         </>

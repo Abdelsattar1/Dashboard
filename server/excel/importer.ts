@@ -134,7 +134,7 @@ export function commitValidatedImport(
       }
 
       const prevReps = db
-        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ?`)
+        .prepare(`SELECT rep_code, rep_name, sector_name, supervisor_name, monthly_target, rep_status FROM sales_reps WHERE batch_id = ? ORDER BY id ASC`)
         .all(prevBatch.id) as Array<{
         rep_code: string;
         rep_name: string;
@@ -146,7 +146,8 @@ export function commitValidatedImport(
       for (const r of prevReps) {
         const key = normalizeCode(r.rep_code);
         if (!key) continue;
-        mergedRepsMap.set(key, {
+        const canonKey = canonicalCompareCode(key) || key;
+        mergedRepsMap.set(canonKey, {
           repCode: key,
           repName: r.rep_name,
           sectorName: r.sector_name ? canonicalizeSectorName(r.sector_name) : '',
@@ -241,7 +242,8 @@ export function commitValidatedImport(
     for (const r of staged.reps) {
       const key = normalizeCode(r.repCode);
       if (!key) continue;
-      mergedRepsMap.set(key, { ...r, repCode: key });
+      const canonKey = canonicalCompareCode(key) || key;
+      mergedRepsMap.set(canonKey, { ...r, repCode: key });
     }
     for (const it of staged.items) {
       const key = normalizeCode(it.itemCode);
@@ -525,7 +527,8 @@ export function commitValidatedImport(
         ? retainedHistoryLookup.resolve('rep', effectiveRepCode, '', monthKey, bDate)
         : undefined;
       const flatRepMatch = effectiveRepCode
-        ? mergedRepsMap.get(effectiveRepCode) ?? repTrimmedLookup.get(canonicalCompareCode(effectiveRepCode))
+        ? mergedRepsMap.get(canonicalCompareCode(effectiveRepCode) || effectiveRepCode) ??
+          repTrimmedLookup.get(canonicalCompareCode(effectiveRepCode))
         : undefined;
 
       const itemMatch = iCode

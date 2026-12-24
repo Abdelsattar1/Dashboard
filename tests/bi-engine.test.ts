@@ -10619,7 +10619,242 @@ async function runAsyncReliabilityTests() {
     g74Db.close();
   }
 
-  console.log('All Sales BI Engine tests PASSED (74/74 assertion groups verified).');
+  // Group 75: Re-import status update + final Fail-Closed gate for the 7 reported inactive rep codes
+  // (101572, 101325, 101172, 101069, 101377, 101694, 101316) even with saved targets, category_targets,
+  // leading-zero duplicate codes, and historical sales + Direct Supply reconciliation check + unified rounded KPI ratio.
+  {
+    const g75Db = initDatabase(':memory:');
+    g75Db
+      .prepare(
+        `INSERT INTO users (id, username, full_name, role, allowed_sectors, password_hash, must_change_password, is_active, created_at)
+         VALUES (1, 'admin', 'مدير النظام', 'admin', '[]', 'x', 0, 1, '2026-12-01T00:00:00.000Z')`
+      )
+      .run();
+    const adminUser = {
+      id: 1,
+      username: 'admin',
+      fullName: 'مدير النظام',
+      email: null,
+      role: 'admin' as const,
+      allowedSectors: ['ALL'],
+      mustChangePassword: false,
+      isActive: true,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const reportedInactive = [
+      { code: '101572', legacyCode: '0101572', name: 'إبراهيم سالم', qty: 10 },
+      { code: '101325', legacyCode: '101325', name: 'أحمد عاطف', qty: 12 },
+      { code: '101172', legacyCode: '101172', name: 'طارق الكرداسي', qty: 14 },
+      { code: '101069', legacyCode: '101069', name: 'محمد عبدالمحسن', qty: 16 },
+      { code: '101377', legacyCode: '101377', name: 'محمد عمر', qty: 18 },
+      { code: '101694', legacyCode: '101694', name: 'محمد مجدي', qty: 20 },
+      { code: '101316', legacyCode: '101316', name: 'يوسف عصام', qty: 22 },
+    ];
+
+    const buildG75Workbook = (statusVal: string, useLegacyCodes: boolean) => {
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['كود القطاع', 'اسم القطاع'],
+          ['DS', 'التوريد المباشر'],
+        ]),
+        'القطاعات'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['القطاع', 'الهدف'],
+          ['التوريد المباشر', 2800],
+        ]),
+        'أهداف القطاعات'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['كود السلسلة', 'اسم السلسلة', 'الإدارة', 'القطاع', 'اسم المشرف'],
+          ['C-MAGDY', 'سلسلة مجدي', 'إدارة مباشر', 'التوريد المباشر', 'محمد مجدي'],
+          ['C-ABDEL', 'سلسلة عبدالمحسن', 'إدارة مباشر', 'التوريد المباشر', 'محمد عبدالمحسن'],
+          ['C-SHARED', 'سلسلة مشتركة', 'إدارة مباشر', 'التوريد المباشر', 'محمد مجدي'],
+        ]),
+        'تعريف الادارات والقطاعات'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['كود الفرع', 'اسم الفرع', 'كود الادارة', 'اسم الادارة', 'القطاع', 'كود المندوب', 'اسم المندوب', 'اسم المشرف', 'هدف الفرع'],
+          ['B-1', 'فرع مجدي', 'C-MAGDY', 'سلسلة مجدي', 'التوريد المباشر', '101800', 'مندوب نشط 1', 'محمد مجدي', 0],
+          ['B-2', 'فرع عبدالمحسن', 'C-ABDEL', 'سلسلة عبدالمحسن', 'التوريد المباشر', '101801', 'مندوب نشط 2', 'محمد عبدالمحسن', 0],
+          ['B-3', 'فرع مشترك أ', 'C-SHARED', 'سلسلة مشتركة', 'التوريد المباشر', '101800', 'مندوب نشط 1', 'محمد مجدي', 0],
+          ['B-4', 'فرع مشترك ب', 'C-SHARED', 'سلسلة مشتركة', 'التوريد المباشر', '101801', 'مندوب نشط 2', 'محمد عبدالمحسن', 0],
+        ]),
+        'تعريف الفروع و الاهداف'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['كود المندوب', 'اسم المندوب', 'اسم القطاع', 'حالة المندوب'],
+          ...reportedInactive.map((r) => [
+            useLegacyCodes ? r.legacyCode : r.code,
+            r.name,
+            'التوريد المباشر',
+            statusVal,
+          ]),
+          ['101800', 'مندوب نشط 1', 'التوريد المباشر', 'نشط'],
+          ['101801', 'مندوب نشط 2', 'التوريد المباشر', 'نشط'],
+        ]),
+        'تعريف مندوبى البيع'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['كود الصنف', 'الصنف', 'التصنيف A', 'تصنيف السلاسل'],
+          ['ITM-G1', 'صنف صناعي', 'صناعى', 'بسكويت'],
+          ['ITM-G2', 'صنف تجاري', 'تجارى', 'كيك'],
+        ]),
+        'تعريف الاصناف'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['اسم المستخدم', 'الصلاحيات'],
+          ['admin', 'الكل'],
+        ]),
+        'تعريف المستخدمين'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['Sold-to Party', 'Payer', 'Billing Date', 'Sales Employee Code', 'New Total Tax', 'New Growth Value BD&T'],
+          ['B-1', 'C-MAGDY', '2026-12-01', '101800', 0, 100],
+        ]),
+        'VF05N (2)'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['Billing Dt.', 'Customer', 'Material', 'Sales Emp.', 'Qty', 'Total Tax', 'New Growth Value BD&T'],
+          ...reportedInactive.map((r) => ['2026-12-01', 'C-MAGDY', 'ITM-G1', r.code, r.qty, 0, r.qty * 10]),
+          ['2026-12-01', 'C-MAGDY', 'ITM-G1', '101800', 100, 0, 1000],
+          ['2026-12-01', 'C-ABDEL', 'ITM-G2', '101801', 200, 0, 2000],
+          ['2026-12-01', 'C-SHARED', 'ITM-G1', '101800', 50, 0, 500],
+        ]),
+        'Zsales_Price (2)'
+      );
+      XLSX.utils.book_append_sheet(
+        wb,
+        XLSX.utils.aoa_to_sheet([
+          ['اسم القطاع', 'المسمى الوظيفى', 'كود الموظف', 'اسم الموظف', 'الفئة', 'الهدف'],
+          ['التوريد المباشر', 'مشرف قطاع', 'SUP-1', 'محمد مجدي', 'بسكويت', 0],
+          ['التوريد المباشر', 'مشرف قطاع', 'SUP-2', 'محمد عبدالمحسن', 'كيك', 0],
+          ['التوريد المباشر', 'مدير قطاع', 'MGR-1', 'حازم السيد', 'بسكويت', 0],
+          ['التوريد المباشر', 'مدير قطاع', 'MGR-2', 'محمد فؤاد', 'كيك', 0],
+          ...reportedInactive.map((r) => ['التوريد المباشر', 'مندوب مبيعات', r.code, r.name, 'بسكويت', 0]),
+        ]),
+        'اهداف الفئات'
+      );
+      return wb;
+    };
+
+    // Import 1: all 7 reps initially active (with legacy leading zero '0101572')
+    const rep1 = validateExcelBuffer(
+      XLSX.write(buildG75Workbook('نشط', true), { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Group75_Batch1_Active.xlsx',
+      [],
+      g75Db
+    );
+    assert.equal(rep1.canCommit, true, `Group 75 batch 1 errors: ${JSON.stringify(rep1.errors)}`);
+    commitValidatedImport(g75Db, rep1.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+    const g75Comp = createCompetition(
+      g75Db,
+      { id: 1 },
+      {
+        name: 'مسابقة التحقق من استبعاد غير النشطين 75',
+        items: [
+          { itemCode: 'ITM-G1', itemName: 'صنف صناعي', equivalentFactor: 1, itemGroup: 1 },
+          { itemCode: 'ITM-G2', itemName: 'صنف تجاري', equivalentFactor: 1, itemGroup: 2 },
+        ],
+      }
+    );
+
+    // Save explicit competition targets for ALL 7 reps (including legacy REP::101572 format)
+    saveCompetitionTargets(
+      g75Db,
+      g75Comp.id,
+      reportedInactive.map((r) => ({
+        participantKey: `REP::التوريد المباشر::${r.code}`,
+        targetQty: 500,
+        industrialTargetQty: 300,
+        commercialTargetQty: 200,
+      }))
+    );
+
+    // Import 2: update all 7 reps to 'غير نشط' (with normalized '101572' code)
+    const rep2 = validateExcelBuffer(
+      XLSX.write(buildG75Workbook('غير نشط', false), { type: 'buffer', bookType: 'xlsx' }) as Buffer,
+      'Group75_Batch2_Inactive.xlsx',
+      ['2026-12'],
+      g75Db
+    );
+    assert.equal(rep2.canCommit, true, `Group 75 batch 2 errors: ${JSON.stringify(rep2.errors)}`);
+    commitValidatedImport(g75Db, rep2.validationToken, { id: 1, fullName: 'مدير النظام' });
+
+    // Confirm zero duplicate leading-zero rows in sales_reps after re-import
+    const activeBatchRow = g75Db
+      .prepare(`SELECT id FROM import_batches WHERE status = 'active' ORDER BY id DESC LIMIT 1`)
+      .get() as { id: number };
+    const dup101572 = g75Db
+      .prepare(`SELECT rep_code, rep_status FROM sales_reps WHERE batch_id = ? AND ltrim(rep_code, '0') = '101572'`)
+      .all(activeBatchRow.id) as Array<{ rep_code: string; rep_status: string | null }>;
+    assert.equal(dup101572.length, 1, '0101572 and 101572 must collapse into a single row on re-import');
+    assert.equal(dup101572[0].rep_status, 'غير نشط');
+
+    const g75Res = getCompetitionAnalytics(g75Db, adminUser, g75Comp.id, { sector: 'التوريد المباشر' });
+    const g75RepCodes = g75Res.participants
+      .filter((p) => p.roleKind === 'sales_rep')
+      .map((p) => p.employeeCode)
+      .sort();
+    assert.deepEqual(
+      g75RepCodes,
+      ['101800', '101801'],
+      'All 7 reported inactive reps MUST be excluded even with saved targets, category_targets, and prior active batch'
+    );
+    assert.equal(g75Res.summary.totalTeamMembers, g75Res.participants.length, 'Participant count matches filtered list');
+    // Historical sector total preserved intact: (10+12+14+16+18+20+22) + 100 + 200 + 50 = 462
+    assert.equal(g75Res.summary.totalStandardSoldQty, 462, 'Historical Direct Supply total remains intact');
+    assert.equal(g75Res.attributionDiagnostics?.inactiveRepCount, 7);
+
+    // Direct Supply supervisors (`محمد مجدي` & `محمد عبدالمحسن`) remain present as supervisors (not wiped by sales_rep status gate)
+    const dsSupNames = g75Res.participants
+      .filter((p) => p.roleKind === 'supervisor')
+      .map((p) => p.employeeName)
+      .sort();
+    assert.equal(dsSupNames.includes('محمد مجدي'), true);
+    assert.equal(dsSupNames.includes('محمد عبدالمحسن'), true);
+
+    // Verify Direct Supply reconciliation check logs exact match/mismatch and shared chain amount
+    const recon = g75Res.attributionDiagnostics?.directSupplyReconciliation;
+    assert.ok(recon, 'directSupplyReconciliation must be populated for Direct Supply');
+    console.log('[Group 75 Direct Supply Reconciliation]', JSON.stringify(recon));
+    assert.equal(recon!.sectorTotalQty, 462);
+    assert.equal(recon!.supervisorSumQty, 412, '10+12+14+16+18+20+22+100 (C-MAGDY) + 200 (C-ABDEL) = 412');
+    assert.equal(recon!.sharedStandardQty, 50, 'Shared chain C-SHARED = 50');
+    assert.equal(recon!.supervisorDiffQty, 50, 'Exact diff between sector total and supervisor rows = shared chain (50)');
+    assert.equal(recon!.supervisorsMatchSectorTotal, false);
+    assert.equal(recon!.sectorManagerSumQty, 462, 'حازم السيد (صناعي) + محمد فؤاد (تجاري) = 462');
+    assert.equal(recon!.sectorManagersMatchSectorTotal, true);
+
+    // Unified rounded KPI ratio consistency (e.g. 2,081.5 / 2,800 displayed as 2,082 / 2,800 -> 74.4%)
+    const unifiedPct = calculateQtyAchievementPct(Math.round(2081.5), Math.round(2800));
+    assert.equal(unifiedPct, 74.36);
+    assert.equal(unifiedPct!.toFixed(1), '74.4');
+
+    g75Db.close();
+  }
+
+  console.log('All Sales BI Engine tests PASSED (75/75 assertion groups verified).');
 }
 
 runTests();
